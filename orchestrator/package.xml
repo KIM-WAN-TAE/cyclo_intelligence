@@ -12,6 +12,7 @@
   <author email="kimsw@robotis.com">Seongwoo Kim</author>
   <author email="kth@robotis.com">Taehyeong Kim</author>
   <depend>rclpy</depend>
+  <depend>std_srvs</depend>
   <depend>std_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>

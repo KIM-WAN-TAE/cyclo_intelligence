@@ -72,6 +72,18 @@ class ServiceHandler:
             if not math.isfinite(control_hz) or (control_hz != 0 and control_hz < 15):
                 return self._make_response(False, "TT-RTC Control Hz must be at least 15")
 
+        initial_pose_sync_duration_s = (
+            float(getattr(request, "initial_pose_sync_duration_s", 0.0)) or 5.0
+        )
+        if (
+            not math.isfinite(initial_pose_sync_duration_s)
+            or not 1.0 <= initial_pose_sync_duration_s <= 60.0
+        ):
+            return self._make_response(
+                False,
+                "initial_pose_sync_duration_s must be between 1.0 and 60.0",
+            )
+
         response = self._requester.load_policy(request)
         if not response.success:
             return self._make_response(False, response.message)
@@ -83,6 +95,12 @@ class ServiceHandler:
             action_keys=action_keys,
             publish_to_robot=bool(getattr(request, "publish_to_robot", False)),
         )
+        rtc_max_delay_steps = int(
+            getattr(response, "rtc_max_delay_steps", 0) or 0
+        )
+        rtc_min_delay_steps = int(
+            getattr(response, "rtc_min_delay_steps", 0) or 0
+        )
         self._control_loop.configure(
             robot_type=request.robot_type,
             task_instruction=self._session.task_instruction,
@@ -92,27 +110,57 @@ class ServiceHandler:
             rlt_enabled=bool(getattr(request, "rlt_enabled", False)),
             tt_rtc_horizon=int(getattr(response, "chunk_size", 0) or 16),
             tt_rtc_action_dim=int(getattr(response, "action_dim", 0) or 19),
+            tt_rtc_min_delay_steps=(
+                rtc_min_delay_steps if rtc_max_delay_steps > 0 else None
+            ),
+            tt_rtc_max_delay_steps=(
+                rtc_max_delay_steps if rtc_max_delay_steps > 0 else None
+            ),
             control_hz=control_hz,
+            initial_pose_sync=bool(getattr(request, "initial_pose_sync", False)),
+            initial_pose_sync_duration_s=initial_pose_sync_duration_s,
+            defer_initial_pose_sync_activation=(
+                bool(getattr(request, "initial_pose_sync", False))
+                and bool(
+                    getattr(
+                        request,
+                        "initial_pose_sync_defer_activation",
+                        False,
+                    )
+                )
+            ),
         )
         return self._make_response(True, response.message or "loaded", action_keys)
 
     def _start(self, request):
         publish_to_robot = self._require_loaded_publish_mode(request)
+        sync_duration_s = self._control_loop.start(publish_to_robot=publish_to_robot)
         self._session.mark_running()
-        self._control_loop.start(publish_to_robot=publish_to_robot)
-        return self._make_response(True, "running")
+        return self._make_response(
+            True,
+            "syncing" if sync_duration_s > 0.0 else "running",
+            initial_pose_sync_duration_s=sync_duration_s,
+        )
 
     def _pause(self):
+        if not self._session.running:
+            raise RuntimeError("not running")
+        if not self._control_loop.pause():
+            return self._make_response(False, "current-pose hold failed; retry STOP")
         self._session.mark_paused()
-        self._control_loop.pause()
         return self._make_response(True, "paused")
 
     def _resume(self, request):
         publish_to_robot = self._require_loaded_publish_mode(request)
-        self._session.mark_resumed(request.task_instruction or "")
-        self._control_loop.set_task_instruction(self._session.task_instruction)
-        self._control_loop.start(publish_to_robot=publish_to_robot)
-        return self._make_response(True, "resumed")
+        task_instruction = request.task_instruction or self._session.task_instruction
+        self._control_loop.set_task_instruction(task_instruction)
+        sync_duration_s = self._control_loop.start(publish_to_robot=publish_to_robot)
+        self._session.mark_resumed(task_instruction)
+        return self._make_response(
+            True,
+            "syncing" if sync_duration_s > 0.0 else "resumed",
+            initial_pose_sync_duration_s=sync_duration_s,
+        )
 
     def _require_loaded_publish_mode(self, request) -> bool:
         """Prevent START/RESUME from bypassing Engine load-time safety checks."""
@@ -127,11 +175,17 @@ class ServiceHandler:
         return loaded
 
     def _stop(self):
+        if not self._control_loop.stop():
+            return self._make_response(False, "current-pose hold failed; retry STOP")
         self._session.mark_stopped()
-        self._control_loop.stop()
         return self._make_response(True, "stopped")
 
     def _unload(self):
+        if self._control_loop.initial_pose_sync_hold_required():
+            return self._make_response(
+                False,
+                "current-pose hold is pending; retry STOP before UNLOAD",
+            )
         self._control_loop.deconfigure()
         response = self._requester.unload_policy()
         self._session.mark_unloaded()
@@ -171,9 +225,11 @@ class ServiceHandler:
         success: bool,
         message: str = "",
         action_keys: Optional[List[str]] = None,
+        initial_pose_sync_duration_s: float = 0.0,
     ):
         return self._response_factory(
             success=bool(success),
             message=str(message),
             action_keys=list(action_keys) if action_keys else [],
+            initial_pose_sync_duration_s=float(initial_pose_sync_duration_s),
         )

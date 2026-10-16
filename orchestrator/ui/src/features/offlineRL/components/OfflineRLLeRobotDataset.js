@@ -14,6 +14,7 @@ import {
   getOfflineRLDatasetInfo,
   getOfflineRLDatasets,
   getOfflineRLStatus,
+  relabelOfflineRLDatasetEpisodes,
 } from '../../../utils/offlineRlApi';
 import {
   selectOfflineRLConversionDestinationPath,
@@ -33,8 +34,15 @@ const CAMERA_PRESENTATION = [
   ['cam_right_wrist', 'Right wrist'],
 ];
 
+// Both supported LeRobot formats can be selected.  Legacy v2.1 roots are
+// converted into a cached v3-compatible training copy by the supervisor API.
+const SELECTABLE_DATASET_VERSIONS = new Set(['v2.1', 'v3.0']);
+
 const cameraPresentation = (cameraKey) => {
   const normalized = String(cameraKey || '');
+  if (normalized === 'cam_head' || normalized.endsWith('.cam_head')) {
+    return { order: 1, label: 'Head' };
+  }
   const matchIndex = CAMERA_PRESENTATION.findIndex(([suffix]) => (
     normalized === suffix || normalized.endsWith(`.${suffix}`)
   ));
@@ -244,6 +252,7 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
   const [snapshot, setSnapshot] = useState(() => emptySnapshot());
   const [loading, setLoading] = useState(false);
   const [deletingIndex, setDeletingIndex] = useState(null);
+  const [relabelingIndex, setRelabelingIndex] = useState(null);
   const [selectedEpisode, setSelectedEpisode] = useState(null);
   const [selectedEpisodeData, setSelectedEpisodeData] = useState({
     data: null,
@@ -359,7 +368,7 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
 
   const toggleTrainingDataset = useCallback((dataset) => {
     const selection = selectionFromDataset(dataset);
-    if (!selection.path || selection.version !== 'v3.0') return;
+    if (!selection.path || !SELECTABLE_DATASET_VERSIONS.has(selection.version)) return;
     const selected = datasetSelectionsRef.current;
     const included = selected.some((item) => item.path === selection.path);
     const next = included
@@ -486,10 +495,74 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
     snapshot.totalCount,
   ]);
 
+  const handleRelabel = useCallback(async (episodeIndex, outcome) => {
+    if (
+      relabelingIndex !== null ||
+      deletingIndex !== null ||
+      !snapshot.loaded ||
+      snapshot.path !== datasetPath ||
+      snapshot.version !== 'v2.1' ||
+      conversionStatus === 'running' ||
+      !['success', 'failure'].includes(outcome)
+    ) return false;
+
+    setRelabelingIndex(episodeIndex);
+    try {
+      const trainingStatus = await getOfflineRLStatus();
+      const normalizedStatus = String(trainingStatus?.status || '').trim().toLowerCase();
+      const lineagePaths = Array.isArray(trainingStatus?.dataset_paths) &&
+        trainingStatus.dataset_paths.length
+        ? trainingStatus.dataset_paths
+        : [trainingStatus?.dataset_path].filter(Boolean);
+      if (
+        ['starting', 'running', 'complete', 'completed'].includes(normalizedStatus) &&
+        lineagePaths.includes(datasetPath)
+      ) {
+        toast.error(
+          normalizedStatus === 'starting' || normalizedStatus === 'running'
+            ? 'This Data Epoch is in use by the current training job'
+            : 'This Data Epoch is part of a completed checkpoint lineage and must remain immutable'
+        );
+        return false;
+      }
+
+      await relabelOfflineRLDatasetEpisodes(
+        datasetPath,
+        [episodeIndex],
+        outcome === 'success'
+      );
+      const nextSnapshot = await readDataset(datasetPath);
+      setSnapshot(nextSnapshot);
+      await refreshInventory();
+      toast.success(
+        `LeRobot episode_${String(episodeIndex).padStart(3, '0')} marked ${
+          outcome === 'success' ? 'Success' : 'Fail'
+        }`
+      );
+      return true;
+    } catch (error) {
+      toast.error(error?.message || 'LeRobot episode outcome update failed');
+      return false;
+    } finally {
+      setRelabelingIndex(null);
+    }
+  }, [
+    conversionStatus,
+    datasetPath,
+    deletingIndex,
+    readDataset,
+    refreshInventory,
+    relabelingIndex,
+    snapshot.loaded,
+    snapshot.path,
+    snapshot.version,
+  ]);
+
   const snapshotMatches = snapshot.path === datasetPath;
   const episodes = snapshotMatches ? snapshot.episodes : [];
   const totalCount = snapshotMatches ? snapshot.totalCount : 0;
   const datasetEditable = snapshotMatches && ['v2.1', 'v3.0'].includes(snapshot.version);
+  const datasetRelabelable = snapshotMatches && snapshot.version === 'v2.1';
   const selectedMedia = useMemo(() => buildLeRobotEpisodeMedia(
     datasetPath,
     selectedEpisode,
@@ -520,7 +593,10 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
             error={snapshotMatches ? snapshot.error : ''}
             onDelete={snapshotMatches && snapshot.loaded && datasetEditable ? handleDelete : null}
             deletingIndex={deletingIndex}
-            deleteDisabled={conversionStatus === 'running'}
+            deleteDisabled={conversionStatus === 'running' || relabelingIndex !== null}
+            onRelabel={snapshot.loaded && datasetRelabelable ? handleRelabel : null}
+            relabelingIndex={relabelingIndex}
+            relabelDisabled={conversionStatus === 'running' || deletingIndex !== null}
             onOpen={openSelectedEpisode}
             datasetLabel="LeRobot episodes"
             listLabel="LeRobot Dataset episodes"
@@ -574,7 +650,7 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
                   const selection = selectionFromDataset(dataset);
                   const included = selectedPathSet.has(selection.path);
                   const previewing = selection.path === datasetPath;
-                  const isV30 = selection.version === 'v3.0';
+                  const isSelectable = SELECTABLE_DATASET_VERSIONS.has(selection.version);
                   const epochLabel = selection.dataEpochProvenance?.epoch_name || (
                     selection.dataEpoch == null
                       ? dataset.name
@@ -597,13 +673,15 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
                     >
                       <span
                         className="grid h-full w-8 shrink-0 place-items-center border-r border-[#ded7cb]"
-                        title={isV30 ? 'Include in training' : 'v3.0 is required for training'}
+                        title={isSelectable
+                          ? 'Include in training'
+                          : 'Unsupported LeRobot dataset version'}
                       >
                         <input
                           type="checkbox"
                           aria-label={`Include ${epochLabel} ${selection.version} in training`}
                           checked={included}
-                          disabled={!isActive || conversionStatus === 'running' || !isV30}
+                          disabled={!isActive || conversionStatus === 'running' || !isSelectable}
                           onChange={() => toggleTrainingDataset(dataset)}
                           className="h-4 w-4 shrink-0 accent-[#4c7055] disabled:opacity-40"
                         />

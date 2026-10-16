@@ -28,6 +28,17 @@ sys.modules[SPEC.name] = service
 SPEC.loader.exec_module(service)
 
 
+def test_success_only_scope_is_rejected_outside_actor_warmup():
+    with pytest.raises(ValueError, match="only for Actor warmup"):
+        service.RLTStage2StartRequest(
+            training_phase="critic_warmup",
+            actor_warmup_data_scope="success_only",
+            initialization_mode="resume",
+            dataset_paths=["/workspace/lerobot/data"],
+            rlt_bundle_path="/workspace/checkpoint/rlt/stage2/parent",
+        )
+
+
 class FakeProcess:
     def __init__(self, *, stdout=(), returncode=0):
         self.stdout = list(stdout)
@@ -86,6 +97,92 @@ def _write_v30(path: Path, *, outcomes: bool = True) -> Path:
     return path
 
 
+def _write_execution_verification(path: Path, actor_sha256: str) -> Path:
+    action_file = path / "data" / "chunk-000" / "episode_000000.parquet"
+    action_file.parent.mkdir(parents=True, exist_ok=True)
+    action_file.write_bytes(b"verified-action-data")
+    unsigned = {
+        "format": service._EXECUTION_VERIFICATION_FORMAT,
+        "execution_verified": True,
+        "episode_count": 2,
+        "success_episode_count": 1,
+        "failure_episode_count": 1,
+        "actor_sha256": [actor_sha256],
+        "action_data_files": [
+            {
+                "relative_path": action_file.relative_to(path).as_posix(),
+                "byte_count": action_file.stat().st_size,
+                "sha256": service._file_sha256(action_file),
+            }
+        ],
+        "episodes": [
+            {
+                "episode_index": 0,
+                "execution_verified": True,
+                "episode_success": True,
+                "verification_fingerprint": "1" * 64,
+            },
+            {
+                "episode_index": 1,
+                "execution_verified": True,
+                "episode_success": False,
+                "verification_fingerprint": "2" * 64,
+            },
+        ],
+    }
+    payload = {
+        **unsigned,
+        "verification_fingerprint": service._canonical_fingerprint(unsigned),
+    }
+    output = path / "rlt" / "execution_verification.json"
+    output.parent.mkdir(parents=True)
+    output.write_text(json.dumps(payload), encoding="utf-8")
+    return output
+
+
+def _write_execution_verification(path: Path, actor_sha256: str) -> Path:
+    action_file = path / "data" / "chunk-000" / "episode_000000.parquet"
+    action_file.parent.mkdir(parents=True, exist_ok=True)
+    action_file.write_bytes(b"verified-action-data")
+    unsigned = {
+        "format": service._EXECUTION_VERIFICATION_FORMAT,
+        "execution_verified": True,
+        "episode_count": 2,
+        "success_episode_count": 1,
+        "failure_episode_count": 1,
+        "actor_sha256": [actor_sha256],
+        "action_data_files": [
+            {
+                "relative_path": action_file.relative_to(path).as_posix(),
+                "byte_count": action_file.stat().st_size,
+                "sha256": service._file_sha256(action_file),
+            }
+        ],
+        "episodes": [
+            {
+                "episode_index": 0,
+                "execution_verified": True,
+                "episode_success": True,
+                "verification_fingerprint": "1" * 64,
+            },
+            {
+                "episode_index": 1,
+                "execution_verified": True,
+                "episode_success": False,
+                "verification_fingerprint": "2" * 64,
+            },
+        ],
+    }
+    payload = {
+        **unsigned,
+        "verification_fingerprint": service._canonical_fingerprint(unsigned),
+    }
+    output = path / "rlt" / "execution_verification.json"
+    output.parent.mkdir(parents=True)
+    output.write_text(json.dumps(payload), encoding="utf-8")
+    return output
+
+
 def _write_groot(path: Path) -> Path:
     path.mkdir(parents=True)
     (path / "config.json").write_text(
@@ -125,6 +222,10 @@ def _write_stage2_bundle(
     root: Path,
     *,
     groot_checkpoint: str = "/workspace/model/groot/showroom_groot",
+    reference_horizon: int = 16,
+    action_dim: int = 19,
+    schema_version: int = 2,
+    dataset_roots: list[str] | None = None,
 ) -> Path:
     encoder = root / "artifacts" / "rl_token_encoder.pt"
     actor = root / "artifacts" / "rlt_actor.pt"
@@ -138,16 +239,18 @@ def _write_stage2_bundle(
         "reference_contract_fingerprint": "c" * 64,
         "rl_token_artifact_fingerprint": "b" * 64,
         "rl_token_dim": 64,
-        "proprio_dim": 19,
-        "reference_horizon": 16,
+        "proprio_dim": action_dim,
+        "reference_horizon": reference_horizon,
         "chunk_length": 10,
-        "action_dim": 19,
+        "action_dim": action_dim,
         "action_hz": 15.0,
         "action_normalization_id": "showroom-normalized-19d",
         "action_codec_id": "normalized-chunk-10x19",
         "model_domain": "normalized",
-        "schema_version": 1,
+        "schema_version": schema_version,
     }
+    if schema_version == 2:
+        spec["reference_offset_steps"] = 6
     spec_fingerprint = service._canonical_fingerprint(spec)
     replay_root = root / "replay_cache"
     replay_root.mkdir()
@@ -177,6 +280,8 @@ def _write_stage2_bundle(
             "reference_extraction": reference_extraction,
         },
     }
+    if dataset_roots is not None:
+        replay_manifest["metadata"]["dataset_roots"] = list(dataset_roots)
     replay_manifest_path = replay_root / "manifest.json"
     replay_manifest_path.write_text(json.dumps(replay_manifest), encoding="utf-8")
     training_round_unsigned = {
@@ -252,6 +357,10 @@ def _write_stage2_bundle(
         "training_round": training_round,
         "artifacts": artifacts,
         "qualification": service._STAGE2_QUALIFICATION,
+        "phase_state": {
+            "training_phase": "rl",
+            "completed_phases": ["actor_warmup", "critic_warmup", "rl"],
+        },
     }
     manifest = {
         **unsigned,
@@ -345,17 +454,21 @@ def _job(tmp_path: Path, **overrides):
         "total_steps": 100,
         "batch_size": 64,
         "save_freq": 25,
+        "training_phase": "rl",
     }
     values.update(overrides)
     return service._RLTStage2Job(**values)
 
 
-def test_routes_are_dedicated_to_stage2():
+def test_routes_are_dedicated_to_stage2(roots):
     supervisor = _supervisor()
     assert {route.path for route in supervisor.router.routes} == {
         "/rlt-stage2/start",
+        "/rlt-stage2/start-iterative",
         "/rlt-stage2/status",
         "/rlt-stage2/stop",
+        "/rlt-stage2/validate-data",
+        "/rlt-stage2/validate-data/{validation_id}",
     }
     assert supervisor.status().status == "idle"
     assert supervisor.status().ready is True
@@ -367,7 +480,7 @@ def test_restart_recovers_newest_verified_completed_stage2(roots):
         stage2_root / f"steps_{100:07d}_{'a' * 12}"
     )
     newer = _write_stage2_bundle(
-        stage2_root / f"steps_{100:07d}_{'b' * 12}"
+        stage2_root / f"steps_{100:07d}_{'b' * 12}_20260923070102"
     )
     os.utime(older / "manifest.json", ns=(1, 1))
     os.utime(newer / "manifest.json", ns=(2, 2))
@@ -391,6 +504,67 @@ def test_restart_recovers_newest_verified_completed_stage2(roots):
     assert status.save_freq == 0
     assert status.average_reward == pytest.approx(0.5)
     assert "Recovered" in status.message
+
+
+@pytest.mark.parametrize(
+    ("training_phase", "weight_label"),
+    [
+        ("actor_warmup", "actor_warmup"),
+        ("critic_warmup", "critic_warmup"),
+        ("rl", "rl_training"),
+    ],
+)
+def test_output_path_identifies_dataset_weight_type_and_kst(
+    roots,
+    monkeypatch,
+    training_phase,
+    weight_label,
+):
+    dataset_root, *_, stage2_root, _ = roots
+    monkeypatch.setattr(
+        service,
+        "_kst_run_timestamp",
+        lambda: "20260923070102",
+    )
+    dataset = dataset_root / "data_epoch_0001" / "task_lerobot_v30"
+
+    output = service._output_path(
+        "a" * 32,
+        100,
+        [dataset],
+        training_phase,
+    )
+
+    assert output == stage2_root / (
+        "data-data_epoch_0001--task_lerobot_v30__"
+        f"rlt_stage2_{weight_label}_weights__"
+        "steps_0000100_aaaaaaaaaaaa_KST_20260923070102"
+    )
+
+
+def test_output_path_rejects_unknown_weight_type(roots):
+    dataset_root, *_ = roots
+    with pytest.raises(HTTPException, match="training phase is invalid"):
+        service._output_path(
+            "a" * 32,
+            100,
+            [dataset_root / "selected"],
+            "unknown",
+        )
+
+
+def test_restart_recovers_dual_arm_32x16_stage2_bundle(roots):
+    *_, stage2_root, _ = roots
+    bundle = _write_stage2_bundle(
+        stage2_root / f"steps_{100:07d}_{'c' * 12}",
+        reference_horizon=32,
+        action_dim=16,
+    )
+
+    status = _supervisor().status()
+
+    assert status.status == "completed"
+    assert status.output_dir == str(bundle.resolve())
 
 
 def test_restart_skips_newer_tampered_stage2_bundle(roots):
@@ -447,7 +621,7 @@ def test_repository_root_uses_live_container_mount(tmp_path, monkeypatch):
     assert service._repository_root() == tmp_path
 
 
-def test_missing_runtime_keeps_status_available_but_blocks_start():
+def test_missing_runtime_keeps_status_available_but_blocks_start(roots):
     supervisor = _supervisor(
         readiness=lambda: (
             False,
@@ -462,6 +636,7 @@ def test_missing_runtime_keeps_status_available_but_blocks_start():
     with pytest.raises(HTTPException, match="not ready") as error:
         supervisor.start(
             service.RLTStage2StartRequest(
+                training_phase="actor_warmup",
                 dataset_paths=["/not-inspected"],
                 groot_checkpoint="/not-inspected",
                 rl_token_encoder_path="/not-inspected",
@@ -601,6 +776,132 @@ def test_resume_rejects_tampered_training_round_replay_artifact(roots):
         service._resolve_resume_bundle(str(bundle))
 
 
+def test_resume_accepts_legacy_8ecc_schema_v1_bundle(roots):
+    *_, stage2_root, _ = roots
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-v1",
+        reference_horizon=32,
+        action_dim=16,
+        schema_version=1,
+    )
+
+    assert service._resolve_resume_bundle(str(bundle)) == bundle.resolve()
+
+
+def test_iterative_replay_appends_only_parent_actor_verified_data(roots):
+    dataset_root, _model, _stage1, stage2_root, _logs = roots
+    parent_dataset = _write_v21(dataset_root / "parent")
+    rollout_dataset = _write_v21(dataset_root / "rollout")
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-1",
+        reference_horizon=32,
+        action_dim=16,
+        schema_version=1,
+        dataset_roots=[str(parent_dataset)],
+    )
+    actor_sha256 = service._file_sha256(bundle / "artifacts" / "rlt_actor.pt")
+    _write_execution_verification(rollout_dataset, actor_sha256)
+
+    paths = service._iterative_dataset_paths(bundle, [str(rollout_dataset)])
+
+    assert paths == [str(parent_dataset.resolve()), str(rollout_dataset.resolve())]
+
+
+def test_iterative_replay_rejects_rollout_from_another_actor(roots):
+    dataset_root, _model, _stage1, stage2_root, _logs = roots
+    parent_dataset = _write_v21(dataset_root / "parent")
+    rollout_dataset = _write_v21(dataset_root / "rollout")
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-1",
+        dataset_roots=[str(parent_dataset)],
+    )
+    _write_execution_verification(rollout_dataset, "f" * 64)
+
+    with pytest.raises(HTTPException, match="selected parent actor"):
+        service._iterative_dataset_paths(bundle, [str(rollout_dataset)])
+
+
+def test_iterative_replay_rejects_actions_changed_after_verification(roots):
+    dataset_root, _model, _stage1, stage2_root, _logs = roots
+    parent_dataset = _write_v21(dataset_root / "parent")
+    rollout_dataset = _write_v21(dataset_root / "rollout")
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-1",
+        dataset_roots=[str(parent_dataset)],
+    )
+    actor_sha256 = service._file_sha256(bundle / "artifacts" / "rlt_actor.pt")
+    _write_execution_verification(rollout_dataset, actor_sha256)
+    (rollout_dataset / "data/chunk-000/episode_000000.parquet").write_bytes(
+        b"mutated"
+    )
+
+    with pytest.raises(HTTPException, match="changed after execution verification"):
+        service._iterative_dataset_paths(bundle, [str(rollout_dataset)])
+
+
+def test_resume_accepts_legacy_8ecc_schema_v1_bundle(roots):
+    *_, stage2_root, _ = roots
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-v1",
+        reference_horizon=32,
+        action_dim=16,
+        schema_version=1,
+    )
+
+    assert service._resolve_resume_bundle(str(bundle)) == bundle.resolve()
+
+
+def test_iterative_replay_appends_only_parent_actor_verified_data(roots):
+    dataset_root, _model, _stage1, stage2_root, _logs = roots
+    parent_dataset = _write_v21(dataset_root / "parent")
+    rollout_dataset = _write_v21(dataset_root / "rollout")
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-1",
+        reference_horizon=32,
+        action_dim=16,
+        schema_version=1,
+        dataset_roots=[str(parent_dataset)],
+    )
+    actor_sha256 = service._file_sha256(bundle / "artifacts" / "rlt_actor.pt")
+    _write_execution_verification(rollout_dataset, actor_sha256)
+
+    paths = service._iterative_dataset_paths(bundle, [str(rollout_dataset)])
+
+    assert paths == [str(parent_dataset.resolve()), str(rollout_dataset.resolve())]
+
+
+def test_iterative_replay_rejects_rollout_from_another_actor(roots):
+    dataset_root, _model, _stage1, stage2_root, _logs = roots
+    parent_dataset = _write_v21(dataset_root / "parent")
+    rollout_dataset = _write_v21(dataset_root / "rollout")
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-1",
+        dataset_roots=[str(parent_dataset)],
+    )
+    _write_execution_verification(rollout_dataset, "f" * 64)
+
+    with pytest.raises(HTTPException, match="selected parent actor"):
+        service._iterative_dataset_paths(bundle, [str(rollout_dataset)])
+
+
+def test_iterative_replay_rejects_actions_changed_after_verification(roots):
+    dataset_root, _model, _stage1, stage2_root, _logs = roots
+    parent_dataset = _write_v21(dataset_root / "parent")
+    rollout_dataset = _write_v21(dataset_root / "rollout")
+    bundle = _write_stage2_bundle(
+        stage2_root / "round-1",
+        dataset_roots=[str(parent_dataset)],
+    )
+    actor_sha256 = service._file_sha256(bundle / "artifacts" / "rlt_actor.pt")
+    _write_execution_verification(rollout_dataset, actor_sha256)
+    (rollout_dataset / "data/chunk-000/episode_000000.parquet").write_bytes(
+        b"mutated"
+    )
+
+    with pytest.raises(HTTPException, match="changed after execution verification"):
+        service._iterative_dataset_paths(bundle, [str(rollout_dataset)])
+
+
 def test_new_and_resume_commands_have_disjoint_sources(tmp_path):
     supervisor = _supervisor()
     new_job = _job(tmp_path)
@@ -619,6 +920,12 @@ def test_new_and_resume_commands_have_disjoint_sources(tmp_path):
     assert f"HF_HUB_CACHE={service.RLT_STAGE2_HF_HUB_CACHE}" in runtime_environment
     assert f"HUGGINGFACE_HUB_CACHE={service.RLT_STAGE2_HF_HUB_CACHE}" in runtime_environment
     assert f"TRANSFORMERS_CACHE={service.RLT_STAGE2_HF_HUB_CACHE}" in runtime_environment
+    assert "USER=cyclo_rlt" in runtime_environment
+    assert "LOGNAME=cyclo_rlt" in runtime_environment
+    assert (
+        f"TORCHINDUCTOR_CACHE_DIR={service.RLT_STAGE2_CACHE_ROOT}/torchinductor"
+        in runtime_environment
+    )
     assert "HF_HUB_OFFLINE=1" in runtime_environment
     assert "TRANSFORMERS_OFFLINE=1" in runtime_environment
     assert "GROOT_HF_LOCAL_FIRST=1" in runtime_environment
@@ -684,6 +991,110 @@ def test_monitor_requires_exact_self_contained_bundle(tmp_path):
     assert status.actor_artifact_path == str(actor)
 
 
+def test_monitor_publishes_bundle_bound_shadow_metrics(tmp_path):
+    output = _write_stage2_bundle(tmp_path / "stage2-output")
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    shadow_unsigned = {
+        "format": "cyclo.groot.rlt.shadow_qualification/v1",
+        "bundle_manifest_fingerprint": manifest["manifest_fingerprint"],
+        "evaluation": {
+            "format": "cyclo.groot.rlt.shadow_evaluation/v1",
+            "structural_pass": True,
+            "correction_abs_mean": 0.02,
+            "correction_abs_p99": 0.08,
+        },
+    }
+    shadow = {
+        **shadow_unsigned,
+        "qualification_fingerprint": service._canonical_fingerprint(
+            shadow_unsigned
+        ),
+    }
+    shadow_path = output / "evaluation" / "shadow_evaluation.json"
+    shadow_path.parent.mkdir()
+    shadow_path.write_text(json.dumps(shadow), encoding="utf-8")
+    lines = [
+        json.dumps(
+            {
+                "event": "stage2_training_result",
+                "status": "completed",
+                "actor_artifact": str(output / "artifacts/rlt_actor.pt"),
+                "encoder_artifact": str(output / "artifacts/rl_token_encoder.pt"),
+                "checkpoint": str(output / "training_state/rlt_stage2.pt"),
+                "bundle_manifest": str(output / "manifest.json"),
+                "shadow_evaluation": str(shadow_path),
+                "shadow_structural_pass": True,
+                "shadow_correction_abs_mean": 0.02,
+                "shadow_correction_abs_p99": 0.08,
+            }
+        ) + "\n"
+    ]
+    job = _job(tmp_path, output_dir=str(output), process=FakeProcess(stdout=lines))
+    supervisor = _supervisor()
+    supervisor._job = job
+
+    supervisor._monitor(job)
+    status = supervisor.status()
+
+    assert status.status == "completed"
+    assert status.shadow_evaluation_path == str(shadow_path)
+    assert status.shadow_structural_pass is True
+    assert status.shadow_correction_abs_mean == pytest.approx(0.02)
+    assert status.shadow_correction_abs_p99 == pytest.approx(0.08)
+
+
+def test_monitor_publishes_bundle_bound_shadow_metrics(tmp_path):
+    output = _write_stage2_bundle(tmp_path / "stage2-output")
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    shadow_unsigned = {
+        "format": "cyclo.groot.rlt.shadow_qualification/v1",
+        "bundle_manifest_fingerprint": manifest["manifest_fingerprint"],
+        "evaluation": {
+            "format": "cyclo.groot.rlt.shadow_evaluation/v1",
+            "structural_pass": True,
+            "correction_abs_mean": 0.02,
+            "correction_abs_p99": 0.08,
+        },
+    }
+    shadow = {
+        **shadow_unsigned,
+        "qualification_fingerprint": service._canonical_fingerprint(
+            shadow_unsigned
+        ),
+    }
+    shadow_path = output / "evaluation" / "shadow_evaluation.json"
+    shadow_path.parent.mkdir()
+    shadow_path.write_text(json.dumps(shadow), encoding="utf-8")
+    lines = [
+        json.dumps(
+            {
+                "event": "stage2_training_result",
+                "status": "completed",
+                "actor_artifact": str(output / "artifacts/rlt_actor.pt"),
+                "encoder_artifact": str(output / "artifacts/rl_token_encoder.pt"),
+                "checkpoint": str(output / "training_state/rlt_stage2.pt"),
+                "bundle_manifest": str(output / "manifest.json"),
+                "shadow_evaluation": str(shadow_path),
+                "shadow_structural_pass": True,
+                "shadow_correction_abs_mean": 0.02,
+                "shadow_correction_abs_p99": 0.08,
+            }
+        ) + "\n"
+    ]
+    job = _job(tmp_path, output_dir=str(output), process=FakeProcess(stdout=lines))
+    supervisor = _supervisor()
+    supervisor._job = job
+
+    supervisor._monitor(job)
+    status = supervisor.status()
+
+    assert status.status == "completed"
+    assert status.shadow_evaluation_path == str(shadow_path)
+    assert status.shadow_structural_pass is True
+    assert status.shadow_correction_abs_mean == pytest.approx(0.02)
+    assert status.shadow_correction_abs_p99 == pytest.approx(0.08)
+
+
 def test_monitor_preserves_cli_failure_detail(tmp_path):
     failure = "PermissionError: [Errno 13] Permission denied: '/root/.cache'"
     lines = [
@@ -713,9 +1124,14 @@ def test_start_new_and_resume_validate_then_launch(roots, monkeypatch):
     dataset = _write_v21(dataset_root / "selected")
     groot = _write_groot(model_root / "showroom_groot")
     encoder = _write_stage1_encoder(stage1_root / "run", groot)
+    actor_replay = dataset / "rlt/tt_rtc_actor_hold_v1/replay_cache"
+    actor_replay.mkdir(parents=True)
+    (actor_replay / "manifest.json").write_text("{}", encoding="utf-8")
     bundle = _write_stage2_bundle(
         stage2_root / "round-1",
         groot_checkpoint=str(groot.resolve()),
+        schema_version=1,
+        dataset_roots=[str(dataset.resolve())],
     )
     captured = []
 
@@ -735,6 +1151,7 @@ def test_start_new_and_resume_validate_then_launch(roots, monkeypatch):
     supervisor = _supervisor()
     new_status = supervisor.start(
         service.RLTStage2StartRequest(
+            training_phase="actor_warmup",
             initialization_mode="new",
             dataset_paths=[str(dataset)],
             groot_checkpoint=str(groot),
@@ -747,6 +1164,7 @@ def test_start_new_and_resume_validate_then_launch(roots, monkeypatch):
     supervisor._job.status = "completed"
     resume_status = supervisor.start(
         service.RLTStage2StartRequest(
+            training_phase="rl",
             initialization_mode="resume",
             dataset_paths=[str(dataset)],
             expected_groot_checkpoint=str(groot),
@@ -784,6 +1202,7 @@ def test_resume_rejects_bundle_from_different_selected_groot(roots, monkeypatch)
     with pytest.raises(HTTPException, match="does not match") as error:
         supervisor.start(
             service.RLTStage2StartRequest(
+                training_phase="rl",
                 initialization_mode="resume",
                 dataset_paths=[str(dataset)],
                 expected_groot_checkpoint=str(selected_groot),
@@ -803,6 +1222,7 @@ def test_modes_reject_ambiguous_sources(roots):
     with pytest.raises(HTTPException, match="must not include"):
         supervisor.start(
             service.RLTStage2StartRequest(
+                training_phase="actor_warmup",
                 initialization_mode="new",
                 dataset_paths=[str(dataset)],
                 groot_checkpoint="/missing",
@@ -813,6 +1233,7 @@ def test_modes_reject_ambiguous_sources(roots):
     with pytest.raises(HTTPException, match="accepts only"):
         supervisor.start(
             service.RLTStage2StartRequest(
+                training_phase="rl",
                 initialization_mode="resume",
                 dataset_paths=[str(dataset)],
                 groot_checkpoint="/ambiguous",
@@ -826,6 +1247,7 @@ def test_conflict_is_checked_before_paths():
     with pytest.raises(HTTPException, match="GPU training is busy"):
         supervisor.start(
             service.RLTStage2StartRequest(
+                training_phase="actor_warmup",
                 dataset_paths=["/missing"],
                 groot_checkpoint="/missing",
                 rl_token_encoder_path="/missing",

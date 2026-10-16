@@ -23,7 +23,7 @@ const GUIDE_ITEMS = [
   {
     icon: MdSwapHoriz,
     title: 'Conversion outputs',
-    body: 'LeRobot v3.0 output can be selected for training. LeRobot v2.1 remains available for compatibility and dataset preview.',
+    body: 'LeRobot v2.1 and v3.0 outputs can be selected for training. When a v2.1 Data Epoch is used, the supervisor creates a cached v3-compatible copy without modifying the original dataset.',
   },
   {
     icon: MdCheckCircle,

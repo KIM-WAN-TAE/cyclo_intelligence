@@ -50,6 +50,7 @@ from cyclo_brain.model.common import (
 )
 
 from .rlt_adapter import _rec_to_dtype
+from .camera_mapping import resolve_camera_feature_sources
 from .rlt_lerobot_v30 import (
     read_dataset_json,
     read_dataset_jsonl,
@@ -73,6 +74,26 @@ _DATASET_SNAPSHOT_FORMAT = "cyclo.groot.rlt.dataset_snapshot/v1"
 
 class RLTStage2DatasetError(ValueError):
     """Raised when recorded data cannot satisfy the active RLT contract."""
+
+
+def _downsample_stride(recorded_fps: float, expected_fps: float) -> int:
+    """Return an exact integer decimation stride for the requested control rate."""
+
+    if (
+        not math.isfinite(recorded_fps)
+        or recorded_fps <= 0.0
+        or not math.isfinite(expected_fps)
+        or expected_fps <= 0.0
+    ):
+        raise RLTStage2DatasetError("LeRobot fps metadata is invalid")
+    ratio = recorded_fps / expected_fps
+    stride = round(ratio)
+    if stride < 1 or not math.isclose(ratio, stride, rel_tol=0.0, abs_tol=1e-6):
+        raise RLTStage2DatasetError(
+            "RLT Stage 2 requires "
+            f"{expected_fps:g} Hz data or an exact integer-rate source; got {recorded_fps:g}"
+        )
+    return stride
 
 
 @dataclass(frozen=True)
@@ -131,6 +152,7 @@ class RLTStage2RawEpisode:
     task_indices: tuple[int, ...]
     state_groups: Mapping[str, np.ndarray]
     action_groups: Mapping[str, np.ndarray]
+    source_frame_indices: tuple[int, ...] = ()
 
 
 ParquetReader = Callable[[Path], Mapping[str, Sequence[Any]]]
@@ -225,13 +247,11 @@ class RLTStage2LeRobotV21Source:
         if not isinstance(info, dict) or info.get("codebase_version") != "v2.1":
             raise RLTStage2DatasetError("GR00T RLT Stage 2 requires LeRobot v2.1")
         try:
-            self.fps = float(info["fps"])
+            self.recorded_fps = float(info["fps"])
         except (KeyError, TypeError, ValueError) as error:
             raise RLTStage2DatasetError("LeRobot v2.1 fps metadata is invalid") from error
-        if not math.isclose(self.fps, float(expected_fps), rel_tol=0.0, abs_tol=1e-6):
-            raise RLTStage2DatasetError(
-                f"RLT Stage 2 requires {float(expected_fps):g} Hz data; got {self.fps:g}"
-            )
+        self.fps = float(expected_fps)
+        self._frame_stride = _downsample_stride(self.recorded_fps, self.fps)
         self._data_pattern = str(info.get("data_path", ""))
         self._video_pattern = str(info.get("video_path", ""))
         try:
@@ -254,20 +274,21 @@ class RLTStage2LeRobotV21Source:
         )
         self._action_indices = self._group_indices(features.get("action"), "action", action_dim)
 
-        self._camera_features: dict[str, str] = {}
-        for camera in CAMERA_KEYS:
-            matches = [
-                key
-                for key, value in features.items()
-                if str(key).endswith(f".{camera}")
-                and isinstance(value, Mapping)
-                and value.get("dtype") == "video"
-            ]
-            if len(matches) != 1:
-                raise RLTStage2DatasetError(
-                    f"LeRobot dataset must contain exactly one {camera} video"
-                )
-            self._camera_features[camera] = str(matches[0])
+        video_features = [
+            str(key)
+            for key, value in features.items()
+            if isinstance(value, Mapping) and value.get("dtype") == "video"
+        ]
+        try:
+            self._camera_features = resolve_camera_feature_sources(
+                CAMERA_KEYS,
+                video_features,
+            )
+        except RuntimeError as error:
+            raise RLTStage2DatasetError(
+                "LeRobot camera features cannot satisfy the GR00T RLT contract: "
+                f"{error}"
+            ) from error
 
         try:
             self._tasks = {
@@ -317,7 +338,10 @@ class RLTStage2LeRobotV21Source:
             ) from error
 
     def __len__(self) -> int:
-        return sum(episode.length for episode in self._episodes)
+        return sum(
+            len(range(0, episode.length, self._frame_stride))
+            for episode in self._episodes
+        )
 
     def content_snapshot(self) -> dict[str, Any]:
         """Hash every dataset file that can affect Stage-2 materialization."""
@@ -456,20 +480,26 @@ class RLTStage2LeRobotV21Source:
             unknown_tasks = sorted(set(task_indices).difference(self._tasks))
             if unknown_tasks:
                 raise RLTStage2DatasetError("LeRobot task_index is unknown")
+            source_frame_indices = tuple(range(0, metadata.length, self._frame_stride))
             yield RLTStage2RawEpisode(
                 dataset_root=self.root,
                 episode_index=metadata.index,
-                length=metadata.length,
+                length=len(source_frame_indices),
                 successful=successful,
-                task_indices=task_indices,
+                task_indices=tuple(task_indices[index] for index in source_frame_indices),
                 state_groups={
-                    group: state[:, indices].astype(np.float32, copy=False)
+                    group: state[:: self._frame_stride][:, indices].astype(
+                        np.float32, copy=False
+                    )
                     for group, indices in self._state_indices.items()
                 },
                 action_groups={
-                    group: action[:, indices].astype(np.float32, copy=False)
+                    group: action[:: self._frame_stride][:, indices].astype(
+                        np.float32, copy=False
+                    )
                     for group, indices in self._action_indices.items()
                 },
+                source_frame_indices=source_frame_indices,
             )
 
     def iter_observation_batches(
@@ -491,7 +521,14 @@ class RLTStage2LeRobotV21Source:
             value for value in self._episodes if value.index == episode.episode_index
         )
         _parquet, video_paths = self._paths(metadata)
-        selected_set = set(selected)
+        source_frame_indices = episode.source_frame_indices or tuple(range(episode.length))
+        if len(source_frame_indices) != episode.length:
+            raise ValueError("RLT episode source-frame mapping is invalid")
+        source_to_frame = {
+            source_index: frame_index
+            for frame_index, source_index in enumerate(source_frame_indices)
+            if frame_index in selected
+        }
         pending: list[tuple[int, dict[str, np.ndarray], dict[str, np.ndarray], str]] = []
         with ExitStack() as stack:
             iterators: dict[str, Iterator[np.ndarray]] = {}
@@ -501,7 +538,7 @@ class RLTStage2LeRobotV21Source:
                 if callable(close):
                     stack.callback(close)
                 iterators[camera] = iterator
-            for frame_index in range(episode.length):
+            for source_frame_index in range(metadata.length):
                 try:
                     images = {
                         camera: np.asarray(next(iterator), dtype=np.uint8)
@@ -516,7 +553,8 @@ class RLTStage2LeRobotV21Source:
                     for image in images.values()
                 ):
                     raise RLTStage2DatasetError("LeRobot videos must contain RGB frames")
-                if frame_index not in selected_set:
+                frame_index = source_to_frame.get(source_frame_index)
+                if frame_index is None:
                     continue
                 states = {
                     group: values[frame_index]
@@ -577,13 +615,15 @@ class RLTStage2LeRobotV30Source:
         self._layout = RLTLeRobotV30Layout(
             self.root,
             camera_keys=CAMERA_KEYS,
-            expected_fps=expected_fps,
+            expected_fps=None,
             require_outcomes=True,
             parquet_rows_reader=parquet_rows_reader,
             parquet_slice_reader=parquet_slice_reader,
             video_segment_reader=video_segment_reader,
         )
-        self.fps = self._layout.fps
+        self.recorded_fps = self._layout.fps
+        self.fps = float(expected_fps)
+        self._frame_stride = _downsample_stride(self.recorded_fps, self.fps)
         self._state_indices = RLTStage2LeRobotV21Source._group_indices(
             self._layout.features.get("observation.state"),
             "observation.state",
@@ -596,7 +636,10 @@ class RLTStage2LeRobotV30Source:
         )
 
     def __len__(self) -> int:
-        return self._layout.total_frames
+        return sum(
+            len(range(0, episode.length, self._frame_stride))
+            for episode in self._layout.episodes
+        )
 
     @property
     def episode_count(self) -> int:
@@ -684,20 +727,26 @@ class RLTStage2LeRobotV30Source:
                 )
             if set(task_indices).difference(self._layout.tasks):
                 raise RLTStage2DatasetError("LeRobot task_index is unknown")
+            source_frame_indices = tuple(range(0, metadata.length, self._frame_stride))
             yield RLTStage2RawEpisode(
                 dataset_root=self.root,
                 episode_index=metadata.index,
-                length=metadata.length,
+                length=len(source_frame_indices),
                 successful=successful,
-                task_indices=task_indices,
+                task_indices=tuple(task_indices[index] for index in source_frame_indices),
                 state_groups={
-                    group: state[:, indices].astype(np.float32, copy=False)
+                    group: state[:: self._frame_stride][:, indices].astype(
+                        np.float32, copy=False
+                    )
                     for group, indices in self._state_indices.items()
                 },
                 action_groups={
-                    group: action[:, indices].astype(np.float32, copy=False)
+                    group: action[:: self._frame_stride][:, indices].astype(
+                        np.float32, copy=False
+                    )
                     for group, indices in self._action_indices.items()
                 },
+                source_frame_indices=source_frame_indices,
             )
 
     def iter_observation_batches(
@@ -716,7 +765,14 @@ class RLTStage2LeRobotV30Source:
         if not selected:
             return
         metadata = self._layout.episodes[episode.episode_index]
-        selected_set = set(selected)
+        source_frame_indices = episode.source_frame_indices or tuple(range(episode.length))
+        if len(source_frame_indices) != episode.length:
+            raise ValueError("RLT episode source-frame mapping is invalid")
+        source_to_frame = {
+            source_index: frame_index
+            for frame_index, source_index in enumerate(source_frame_indices)
+            if frame_index in selected
+        }
         pending: list[tuple[int, dict[str, np.ndarray], dict[str, np.ndarray], str]] = []
         with ExitStack() as stack:
             iterators: dict[str, Iterator[np.ndarray]] = {}
@@ -726,7 +782,7 @@ class RLTStage2LeRobotV30Source:
                 if callable(close):
                     stack.callback(close)
                 iterators[camera] = iterator
-            for frame_index in range(episode.length):
+            for source_frame_index in range(metadata.length):
                 try:
                     images = {
                         camera: np.asarray(next(iterator), dtype=np.uint8)
@@ -741,7 +797,8 @@ class RLTStage2LeRobotV30Source:
                     for image in images.values()
                 ):
                     raise RLTStage2DatasetError("LeRobot videos must contain RGB frames")
-                if frame_index not in selected_set:
+                frame_index = source_to_frame.get(source_frame_index)
+                if frame_index is None:
                     continue
                 states = {
                     group: values[frame_index]
@@ -961,6 +1018,16 @@ class RLTStage2FeatureReplay:
         *,
         metadata: Mapping[str, Any],
     ) -> None:
+        self.replay_role = metadata.get("replay_role", "transition")
+        if self.replay_role not in {"transition", "tt_rtc_actor/v1", "tt_rtc_transition/v1"}:
+            raise ValueError("Unknown RLT replay role")
+        self.actor_only = self.replay_role == "tt_rtc_actor/v1"
+        self.tt_rtc = self.replay_role != "transition"
+        if self.replay_role == "tt_rtc_transition/v1":
+            self._TENSOR_NAMES = self._TENSOR_NAMES + ("committed_prefix", "imitation_mask", "next_committed_prefix")
+        if self.actor_only:
+            self._TENSOR_NAMES = ("z_rl", "proprio", "reference_actions", "executed_actions",
+                                  "committed_prefix", "imitation_mask")
         if set(tensors) != set(self._TENSOR_NAMES):
             raise ValueError("RLT Stage 2 replay tensor fields are invalid")
         count = int(tensors["z_rl"].shape[0]) if tensors["z_rl"].ndim else 0
@@ -977,15 +1044,23 @@ class RLTStage2FeatureReplay:
             "next_proprio": (count, spec.proprio_dim),
             "next_reference_actions": (count, spec.chunk_length, spec.action_dim),
         }
+        if self.tt_rtc:
+            if metadata.get("prefix_length") != 6:
+                raise ValueError("TT-RTC Actor replay requires prefix_length=6")
+            shapes.update(committed_prefix=(count, 6, spec.action_dim),
+                          imitation_mask=(count, spec.chunk_length),
+                          next_committed_prefix=(count, 6, spec.action_dim))
         self.spec = spec
         self.spec_fingerprint = stage2_spec_fingerprint(spec)
         self.tensors = {
             name: _validate_replay_tensor(tensors[name], name=name, shape=shapes[name])
             for name in self._TENSOR_NAMES
         }
-        if bool((self.tensors["bootstrap_discount"] < 0).any()) or bool(
+        if self.tt_rtc and not bool(((self.tensors["imitation_mask"] == 0) | (self.tensors["imitation_mask"] == 1)).all()):
+            raise ValueError("Human imitation mask must contain only 0/1")
+        if not self.actor_only and (bool((self.tensors["bootstrap_discount"] < 0).any()) or bool(
             (self.tensors["bootstrap_discount"] > 1).any()
-        ):
+        )):
             raise ValueError("RLT Stage 2 replay bootstrap discounts are invalid")
         self.metadata = dict(metadata)
 
@@ -994,7 +1069,8 @@ class RLTStage2FeatureReplay:
 
     @property
     def average_reward(self) -> float:
-        return float(self.tensors["reward"].mean().item())
+        # Actor-only artifacts contain no TD rewards; zero is a display placeholder.
+        return 0.0 if self.actor_only else float(self.tensors["reward"].mean().item())
 
     def batch(
         self,
@@ -1013,7 +1089,38 @@ class RLTStage2FeatureReplay:
             name: tensor.index_select(0, index).to(device=target, dtype=dtype)
             for name, tensor in self.tensors.items()
         }
-        return RLTStage2Batch(spec_fingerprint=self.spec_fingerprint, **values)
+        if self.tt_rtc:
+            values["imitation_mask"] = values["imitation_mask"].bool()
+            values["replay_role"] = self.replay_role
+        episode_success = None
+        provenance = self.metadata.get("row_provenance")
+        if provenance is not None:
+            if not isinstance(provenance, list) or len(provenance) != len(self):
+                raise ValueError(
+                    "RLT Stage 2 row_provenance must cover every replay transition"
+                )
+            flags = []
+            for replay_index in index.tolist():
+                row = provenance[replay_index]
+                if (
+                    not isinstance(row, Mapping)
+                    or type(row.get("episode_success")) is not bool
+                ):
+                    raise ValueError(
+                        "RLT Stage 2 row_provenance requires boolean episode_success"
+                    )
+                flags.append(row["episode_success"])
+            episode_success = torch.tensor(
+                flags,
+                dtype=torch.bool,
+                device=target,
+            )
+        return RLTStage2Batch(
+            spec_fingerprint=self.spec_fingerprint,
+            episode_success=episode_success,
+            mlp_normalization_id=self.metadata.get("mlp_normalization_id"),
+            **values,
+        )
 
     def save(self, root: str | Path) -> Path:
         directory = Path(root).expanduser().absolute()

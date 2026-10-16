@@ -32,12 +32,13 @@ Follows the HfApiWorker pattern using multiprocessing.Process.
 Output structure:
     /workspace/rosbag2/{task}/                        # Source dataset (input)
     ├── 0/                    # Original episode
-    ├── 0_converted/          # Stage 1 intermediate (MP4) — auto-cleaned
+    └── 1/
+    /workspace/lerobot/.conversion_cache/{task}/      # Stage 1 intermediates
+    ├── 0_converted/          # MP4-augmented rosbag — auto-cleaned
     │   ├── episode.mcap
     │   ├── cam_*.mp4
     │   ├── robot.urdf
     │   └── meshes/
-    ├── 1/
     └── 1_converted/
     /workspace/lerobot/{task}_lerobot_v21/            # Stage 2 output (v2.1)
     /workspace/lerobot/{task}_lerobot_v30/            # Stage 3 output (v3.0)
@@ -59,12 +60,10 @@ from typing import Dict, List, Optional
 import uuid
 
 
-# Where converted LeRobot datasets land. Kept separate from the rosbag2 source
-# tree so the source folder stays clean (only original episodes + auto-cleaned
-# *_converted/ intermediates). Created on demand inside each conversion stage
-# (mkdir parents=True, exist_ok=True), so a fresh deploy doesn't need any
-# manual setup.
+# Where converted LeRobot datasets and their temporary staging data land. Both
+# are kept outside rosbag2 so conversion never writes into the source tree.
 LEROBOT_OUTPUT_ROOT = Path('/workspace/lerobot')
+LEROBOT_INTERMEDIATE_DIRNAME = '.conversion_cache'
 
 
 def resolve_lerobot_output_root(value: Optional[str] = None) -> Path:
@@ -93,6 +92,15 @@ def resolve_lerobot_output_root(value: Optional[str] = None) -> Path:
     if resolved.exists() and not resolved.is_dir():
         raise ValueError(f'lerobot_output_root is not a directory: {resolved}')
     return resolved
+
+
+def lerobot_intermediate_path(dataset_path: Path, output_root: Path) -> Path:
+    """Return the private Stage 1 workspace for one source dataset."""
+    return (
+        Path(output_root)
+        / LEROBOT_INTERMEDIATE_DIRNAME
+        / Path(dataset_path).name
+    )
 
 
 def _load_conversion_info(info_path: Path) -> dict:
@@ -945,6 +953,12 @@ class Mp4ConversionWorker:
                         selected_joints = list(data.get('selected_joints', []) or [])
 
                         logger.info(f'Processing chained conversion for: {dataset_path}')
+                        intermediate_path = lerobot_intermediate_path(
+                            Path(dataset_path), lerobot_output_root
+                        )
+                        logger.info(
+                            f'LeRobot intermediate workspace: {intermediate_path}'
+                        )
                         if selected_cameras or camera_rotations or image_resize:
                             logger.info(
                                 f'  selected_cameras={selected_cameras or "<all>"} '
@@ -1005,6 +1019,7 @@ class Mp4ConversionWorker:
                             selected_cameras=selected_cameras,
                             camera_rotations=camera_rotations,
                             image_resize=image_resize,
+                            intermediate_path=intermediate_path,
                         )
                         if not success:
                             logger.error(f'Stage 1 failed: {message}')
@@ -1034,6 +1049,7 @@ class Mp4ConversionWorker:
                                 selected_joints=selected_joints,
                                 source_rosbags=source_folders or [Path(dataset_path).name],
                                 output_root=lerobot_output_root,
+                                converted_path=intermediate_path,
                             )
                             if not success:
                                 logger.error(f'Shared LeRobot conversion failed: {message}')
@@ -1064,6 +1080,7 @@ class Mp4ConversionWorker:
                                 selected_joints=selected_joints,
                                 source_rosbags=source_folders or [Path(dataset_path).name],
                                 output_root=lerobot_output_root,
+                                converted_path=intermediate_path,
                             )
                             if not success:
                                 logger.error(f'Stage {stage_idx} failed: {message}')
@@ -1096,6 +1113,7 @@ class Mp4ConversionWorker:
                                 selected_joints=selected_joints,
                                 source_rosbags=source_folders or [Path(dataset_path).name],
                                 output_root=lerobot_output_root,
+                                converted_path=intermediate_path,
                             )
                             if not success:
                                 logger.error(f'Stage {stage_idx} failed: {message}')
@@ -1106,22 +1124,23 @@ class Mp4ConversionWorker:
                         elif not convert_v30:
                             logger.info('Skipping LeRobot v3.0 (not selected)')
 
-                        # Cleanup intermediate Stage 1 outputs ({episode}_converted).
+                        # Cleanup the private Stage 1 workspace after every
+                        # requested LeRobot output has been written.
                         try:
                             import shutil as _shutil
-                            removed = 0
-                            for d in Path(dataset_path).rglob('*'):
-                                if d.is_dir() and d.name.endswith('_converted'):
-                                    _shutil.rmtree(str(d))
-                                    removed += 1
-                            if removed:
+                            if intermediate_path.exists():
+                                _shutil.rmtree(str(intermediate_path))
                                 logger.info(
-                                    f'Cleaned up {removed} *_converted '
-                                    f'intermediate folder(s) under {dataset_path}'
+                                    'Cleaned up LeRobot intermediate workspace: '
+                                    f'{intermediate_path}'
                                 )
+                            cache_root = intermediate_path.parent
+                            if cache_root.is_dir() and not any(cache_root.iterdir()):
+                                cache_root.rmdir()
                         except Exception as cleanup_err:
                             logger.warning(
-                                f'Failed to remove *_converted folders: {cleanup_err}'
+                                'Failed to remove LeRobot intermediate workspace: '
+                                f'{cleanup_err}'
                             )
 
                         # Cleanup writer-local video stitching caches after
@@ -1297,6 +1316,7 @@ class Mp4ConversionWorker:
         selected_cameras: Optional[List[str]] = None,
         camera_rotations: Optional[Dict[str, int]] = None,
         image_resize: Optional[tuple] = None,
+        intermediate_path: Optional[Path] = None,
     ) -> tuple:
         """
         Convert all episodes in a dataset to MP4 format.
@@ -1308,6 +1328,8 @@ class Mp4ConversionWorker:
             selected_cameras: Camera-name subset to encode (empty = all).
             camera_rotations: Per-camera rotation degrees (0/90/180/270).
             image_resize: Output (height, width) or None for native res.
+            intermediate_path: Stage 1 output directory. Defaults to the
+                legacy source-adjacent layout for direct/internal callers.
 
         Returns:
             Tuple of (success: bool, message: str).
@@ -1316,6 +1338,13 @@ class Mp4ConversionWorker:
             dataset_path = Path(dataset_path)
             if not dataset_path.exists():
                 return False, f'Dataset path does not exist: {dataset_path}'
+
+            converted_root = (
+                Path(intermediate_path)
+                if intermediate_path is not None
+                else dataset_path
+            )
+            converted_root.mkdir(parents=True, exist_ok=True)
 
             episode_dirs = Mp4ConversionWorker._collect_raw_bag_paths(dataset_path)
 
@@ -1359,7 +1388,7 @@ class Mp4ConversionWorker:
             episode_tasks = []
             for episode_dir in episode_dirs:
                 episode_id = Mp4ConversionWorker._episode_display_id(episode_dir)
-                output_dir = dataset_path / (
+                output_dir = converted_root / (
                     Mp4ConversionWorker._converted_dir_name(episode_dir)
                 )
                 episode_tasks.append((episode_dir, output_dir, episode_id))
@@ -1684,6 +1713,11 @@ class Mp4ConversionWorker:
             'action_topics': config.action_topics,
             'apply_trim': config.apply_trim,
             'apply_exclude_regions': config.apply_exclude_regions,
+            'trim_stationary_edges': config.trim_stationary_edges,
+            'stationary_action_delta_threshold': (
+                config.stationary_action_delta_threshold
+            ),
+            'stationary_context_seconds': config.stationary_context_seconds,
             'quality_warning_multiplier': config.quality_warning_multiplier,
             'quality_error_multiplier': config.quality_error_multiplier,
             'selected_cameras': list(config.selected_cameras),
@@ -1748,6 +1782,7 @@ class Mp4ConversionWorker:
         selected_joints: Optional[List[str]] = None,
         source_rosbags: Optional[List[str]] = None,
         output_root: Optional[Path] = None,
+        converted_path: Optional[Path] = None,
     ) -> tuple:
         """Shared parse path for v2.1 + v3.0 conversion."""
         try:
@@ -1770,9 +1805,12 @@ class Mp4ConversionWorker:
             v21_output_dir = root / f'{dataset_path.name}_lerobot_v21'
             v30_output_dir = root / f'{dataset_path.name}_lerobot_v30'
 
-            bag_paths = Mp4ConversionWorker._collect_converted_bag_paths(dataset_path)
+            converted_root = Path(converted_path or dataset_path)
+            bag_paths = Mp4ConversionWorker._collect_converted_bag_paths(
+                converted_root
+            )
             if not bag_paths:
-                return False, f'No _converted folders found in {dataset_path}'
+                return False, f'No _converted folders found in {converted_root}'
 
             progress_queue.put({
                 'current': 0,
@@ -1787,6 +1825,7 @@ class Mp4ConversionWorker:
                 repo_id=repo_id,
                 output_dir=v21_output_dir,
                 fps=fps,
+                trim_stationary_edges=True,
                 robot_config_path=robot_config_path if robot_config_path else None,
                 selected_cameras=list(selected_cameras or []),
                 camera_rotations=dict(camera_rotations or {}),
@@ -1830,6 +1869,7 @@ class Mp4ConversionWorker:
                 repo_id=repo_id,
                 output_dir=v30_output_dir,
                 fps=fps,
+                trim_stationary_edges=True,
                 robot_config_path=robot_config_path if robot_config_path else None,
                 selected_cameras=list(selected_cameras or []),
                 camera_rotations=dict(camera_rotations or {}),
@@ -1882,6 +1922,7 @@ class Mp4ConversionWorker:
         selected_joints: Optional[List[str]] = None,
         source_rosbags: Optional[List[str]] = None,
         output_root: Optional[Path] = None,
+        converted_path: Optional[Path] = None,
     ) -> tuple:
         """
         Stage 2: Convert _converted folders to LeRobot v2.1 format.
@@ -1908,10 +1949,13 @@ class Mp4ConversionWorker:
             output_dir = root / f'{dataset_path.name}_lerobot_v21'
             repo_id = dataset_path.name
 
-            bag_paths = Mp4ConversionWorker._collect_converted_bag_paths(dataset_path)
+            converted_root = Path(converted_path or dataset_path)
+            bag_paths = Mp4ConversionWorker._collect_converted_bag_paths(
+                converted_root
+            )
 
             if not bag_paths:
-                return False, f'No _converted folders found in {dataset_path}'
+                return False, f'No _converted folders found in {converted_root}'
 
             logger.info(
                 f'Found {len(bag_paths)} converted episodes for LeRobot v2.1'
@@ -1931,6 +1975,7 @@ class Mp4ConversionWorker:
                 repo_id=repo_id,
                 output_dir=output_dir,
                 fps=fps,
+                trim_stationary_edges=True,
                 robot_config_path=robot_config_path if robot_config_path else None,
                 selected_cameras=list(selected_cameras or []),
                 camera_rotations=dict(camera_rotations or {}),
@@ -1982,6 +2027,7 @@ class Mp4ConversionWorker:
         selected_joints: Optional[List[str]] = None,
         source_rosbags: Optional[List[str]] = None,
         output_root: Optional[Path] = None,
+        converted_path: Optional[Path] = None,
     ) -> tuple:
         """
         Stage 3: Convert rosbag _converted/ folders to LeRobot v3.0 in-process.
@@ -2028,10 +2074,13 @@ class Mp4ConversionWorker:
             repo_id = dataset_path.name
 
             # Same input as Stage 2 — _converted/ folders from Stage 1.
-            bag_paths = Mp4ConversionWorker._collect_converted_bag_paths(dataset_path)
+            converted_root = Path(converted_path or dataset_path)
+            bag_paths = Mp4ConversionWorker._collect_converted_bag_paths(
+                converted_root
+            )
 
             if not bag_paths:
-                return False, f'No _converted folders found in {dataset_path}'
+                return False, f'No _converted folders found in {converted_root}'
 
             logger.info(
                 f'Found {len(bag_paths)} converted episodes for LeRobot v3.0'
@@ -2051,6 +2100,7 @@ class Mp4ConversionWorker:
                 repo_id=repo_id,
                 output_dir=output_dir,
                 fps=fps,
+                trim_stationary_edges=True,
                 robot_config_path=robot_config_path if robot_config_path else None,
                 selected_cameras=list(selected_cameras or []),
                 camera_rotations=dict(camera_rotations or {}),

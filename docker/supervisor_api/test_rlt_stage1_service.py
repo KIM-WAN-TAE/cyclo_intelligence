@@ -87,8 +87,10 @@ def _write_completed_stage1_run(
     groot: Path,
     steps: int,
     job_id: str,
+    timestamp: str = "",
 ) -> Path:
-    output = output_root / f"steps_{steps:06d}_{job_id[:12]}"
+    suffix = f"_{timestamp}" if timestamp else ""
+    output = output_root / f"steps_{steps:06d}_{job_id[:12]}{suffix}"
     encoder = output / "artifacts" / "rl_token_encoder.pt"
     checkpoint = output / "training_state" / "rlt_stage1.pt"
     encoder.parent.mkdir(parents=True)
@@ -170,7 +172,7 @@ def _job(tmp_path: Path, **overrides):
     return service._RLTStage1Job(**values)
 
 
-def test_routes_are_dedicated_to_stage1():
+def test_routes_are_dedicated_to_stage1(roots):
     supervisor = _supervisor()
     paths = {route.path for route in supervisor.router.routes}
     assert paths == {
@@ -198,6 +200,7 @@ def test_restart_recovers_newest_verified_completed_stage1(roots):
         groot=groot,
         steps=200,
         job_id="b" * 32,
+        timestamp="20260923070102",
     )
     os.utime(older / "training_state/rlt_stage1.pt.run.json", ns=(1, 1))
     os.utime(newer / "training_state/rlt_stage1.pt.run.json", ns=(2, 2))
@@ -355,7 +358,48 @@ def test_output_rejects_symlink_component(roots, tmp_path, monkeypatch):
     monkeypatch.setattr(service, "RLT_STAGE1_OUTPUT_ROOT", linked / "stage1")
 
     with pytest.raises(HTTPException, match="symbolic links"):
-        service._output_path("a" * 32, 100)
+        service._output_path("a" * 32, 100, [tmp_path / "dataset"])
+
+
+def test_output_path_identifies_dataset_weight_type_and_kst(roots, monkeypatch):
+    dataset_root, *_, output_root, _ = roots
+    monkeypatch.setattr(
+        service,
+        "_kst_run_timestamp",
+        lambda: "20260923070102",
+    )
+    dataset = dataset_root / "data_epoch_0001" / "task_lerobot_v30"
+
+    output = service._output_path("a" * 32, 100, [dataset])
+
+    assert output == output_root / (
+        "data-data_epoch_0001--task_lerobot_v30__"
+        "rlt_stage1_rl_token_encoder_weights__"
+        "steps_000100_aaaaaaaaaaaa_KST_20260923070102"
+    )
+    assert service._STAGE1_OUTPUT_PATTERN.fullmatch(output.name)
+
+
+def test_run_timestamp_timezone_is_kst():
+    assert service._KST.utcoffset(None) == service.timedelta(hours=9)
+    assert service._KST.tzname(None) == "KST"
+
+
+def test_dataset_path_label_records_multiple_paths_and_bounds_long_names(roots):
+    dataset_root, *_ = roots
+    datasets = [
+        dataset_root / "epoch_0001" / "success_lerobot_v30",
+        dataset_root / "epoch_0002" / "failure_lerobot_v30",
+    ]
+
+    assert service._dataset_path_label(datasets) == (
+        "epoch_0001--success_lerobot_v30+epoch_0002--failure_lerobot_v30"
+    )
+
+    long_paths = [dataset_root / ("dataset_" + "x" * 120)]
+    label = service._dataset_path_label(long_paths)
+    assert len(label) <= service._DATASET_LABEL_MAX_LENGTH
+    assert "--set-1-" in label
 
 
 def test_command_uses_one_shot_groot_stage1_cli(tmp_path):
@@ -382,6 +426,12 @@ def test_command_uses_one_shot_groot_stage1_cli(tmp_path):
     assert f"HF_HUB_CACHE={service.RLT_STAGE1_HF_HUB_CACHE}" in runtime_environment
     assert f"HUGGINGFACE_HUB_CACHE={service.RLT_STAGE1_HF_HUB_CACHE}" in runtime_environment
     assert f"TRANSFORMERS_CACHE={service.RLT_STAGE1_HF_HUB_CACHE}" in runtime_environment
+    assert "USER=cyclo_rlt" in runtime_environment
+    assert "LOGNAME=cyclo_rlt" in runtime_environment
+    assert (
+        f"TORCHINDUCTOR_CACHE_DIR={service.RLT_STAGE1_CACHE_ROOT}/torchinductor"
+        in runtime_environment
+    )
     assert "HF_HUB_OFFLINE=1" in runtime_environment
     assert "TRANSFORMERS_OFFLINE=1" in runtime_environment
     assert "GROOT_HF_LOCAL_FIRST=1" in runtime_environment

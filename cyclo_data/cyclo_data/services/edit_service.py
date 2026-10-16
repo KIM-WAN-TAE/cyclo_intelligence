@@ -31,6 +31,7 @@ _MODE_NAMES = {
     EditDataset.Request.MERGE: 'MERGE',
     EditDataset.Request.DELETE: 'DELETE',
     EditDataset.Request.PRUNE_OLDEST: 'PRUNE_OLDEST',
+    EditDataset.Request.RELABEL: 'RELABEL',
 }
 
 
@@ -67,6 +68,7 @@ class EditService:
             info = DatasetInfo()
             info.robot_type = task_info.robot_type
             info.task_instruction = task_info.task_instruction
+            info.subtask_instruction = task_info.subtask_instruction
             info.episode_count = int(task_info.episode_count)
             info.total_duration_s = float(task_info.total_duration_s)
             info.fps = int(task_info.fps)
@@ -141,6 +143,20 @@ class EditService:
                     response.message = (
                         f'Deleted oldest episodes {selected} from {result.task_dir} '
                         f'(remaining={result.remaining_count}, indices preserved)'
+                    )
+
+                elif request.mode == EditDataset.Request.RELABEL:
+                    result = self._editor.relabel_rosbag_episodes(
+                        Path(request.relabel_task_dir),
+                        [int(i) for i in request.relabel_episode_num],
+                        episode_success=bool(request.relabel_success),
+                    )
+                    response.success = True
+                    response.affected_count = int(result.updated_count)
+                    outcome = 'Success' if result.episode_success else 'Fail'
+                    response.message = (
+                        f'Relabeled episodes {result.episode_indices} as '
+                        f'{outcome} in {result.task_dir}'
                     )
 
             self._publish_status(

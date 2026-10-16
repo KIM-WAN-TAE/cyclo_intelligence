@@ -18,6 +18,7 @@ resumable training checkpoint, not a deployable robot policy.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -56,8 +58,14 @@ RLT_STAGE1_MAX_JSON_BYTES = 2 * 1024 * 1024
 RLT_STAGE1_DISCOVERY_LIMIT = 256
 
 _STAGE1_RUN_FORMAT = "cyclo.groot.rlt.stage1_run/v1"
-_STAGE1_OUTPUT_PATTERN = re.compile(r"steps_([0-9]+)_([0-9a-f]{12})")
+_STAGE1_OUTPUT_PATTERN = re.compile(
+    r"(?:data-[A-Za-z0-9][A-Za-z0-9._+~-]{0,127}__"
+    r"rlt_stage1_rl_token_encoder_weights__)?"
+    r"steps_([0-9]+)_([0-9a-f]{12})(?:_(?:KST_)?([0-9]{14}))?"
+)
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+_KST = timezone(timedelta(hours=9), name="KST")
+_DATASET_LABEL_MAX_LENGTH = 96
 
 _has_symlink_component = _rlt_common.has_symlink_component
 _resolve_existing_path = _rlt_common.resolve_existing_path
@@ -232,7 +240,39 @@ def _resolve_groot_checkpoint(raw_path: str) -> Path:
     return checkpoint
 
 
-def _output_path(job_id: str, steps: int) -> Path:
+def _kst_run_timestamp() -> str:
+    """Return a filesystem-safe timestamp in Korea Standard Time."""
+    return datetime.now(_KST).strftime("%Y%m%d%H%M%S")
+
+
+def _dataset_path_label(datasets: list[Path]) -> str:
+    """Encode the selected dataset paths into one bounded path component."""
+    labels: list[str] = []
+    for dataset in datasets:
+        relative = None
+        for root in RLT_STAGE1_DATASET_ROOTS:
+            try:
+                relative = dataset.relative_to(root.resolve(strict=False))
+                break
+            except (OSError, ValueError):
+                continue
+        parts = (relative or Path(dataset.name)).parts
+        raw_label = "--".join(parts)
+        label = re.sub(r"[^A-Za-z0-9._~-]+", "-", raw_label).strip("-._~")
+        labels.append(label or "dataset")
+
+    combined = "+".join(labels)
+    if len(combined) <= _DATASET_LABEL_MAX_LENGTH:
+        return combined
+    fingerprint = hashlib.sha256(
+        "\0".join(str(path) for path in datasets).encode("utf-8")
+    ).hexdigest()[:8]
+    suffix = f"--set-{len(datasets)}-{fingerprint}"
+    prefix = combined[: _DATASET_LABEL_MAX_LENGTH - len(suffix)].rstrip("-._+~")
+    return prefix + suffix
+
+
+def _output_path(job_id: str, steps: int, datasets: list[Path]) -> Path:
     root = RLT_STAGE1_OUTPUT_ROOT
     raw_checkpoint_root = next(
         (candidate for candidate in RLT_STAGE1_GROOT_ROOTS if root.is_relative_to(candidate)),
@@ -257,7 +297,11 @@ def _output_path(job_id: str, steps: int) -> Path:
             checkpoint_root = parent.resolve(strict=True)
         except OSError as exc:
             raise HTTPException(500, "RLT Stage 1 output parent is unavailable") from exc
-    output = root / f"steps_{steps:06d}_{job_id[:12]}"
+    dataset_label = _dataset_path_label(datasets)
+    output = root / (
+        f"data-{dataset_label}__rlt_stage1_rl_token_encoder_weights__"
+        f"steps_{steps:06d}_{job_id[:12]}_KST_{_kst_run_timestamp()}"
+    )
     if output.exists() or output.is_symlink():
         raise HTTPException(409, f"RLT Stage 1 output already exists: {output}")
     try:
@@ -501,6 +545,10 @@ class RLTStage1Supervisor:
             "--env",
             "HOME=/tmp",
             "--env",
+            "USER=cyclo_rlt",
+            "--env",
+            "LOGNAME=cyclo_rlt",
+            "--env",
             f"XDG_CACHE_HOME={RLT_STAGE1_CACHE_ROOT}",
             "--env",
             f"HF_HOME={RLT_STAGE1_CACHE_ROOT}/huggingface",
@@ -512,6 +560,8 @@ class RLTStage1Supervisor:
             f"TRANSFORMERS_CACHE={RLT_STAGE1_HF_HUB_CACHE}",
             "--env",
             f"TORCH_HOME={RLT_STAGE1_CACHE_ROOT}/torch",
+            "--env",
+            f"TORCHINDUCTOR_CACHE_DIR={RLT_STAGE1_CACHE_ROOT}/torchinductor",
             "--env",
             f"TRITON_CACHE_DIR={RLT_STAGE1_CACHE_ROOT}/triton",
             "--env",
@@ -781,7 +831,7 @@ class RLTStage1Supervisor:
             datasets = _resolve_datasets(request.dataset_paths)
             checkpoint = _resolve_groot_checkpoint(request.groot_checkpoint)
             job_id = uuid.uuid4().hex
-            output = _output_path(job_id, request.steps)
+            output = _output_path(job_id, request.steps, datasets)
             _prepare_output(output)
             RLT_STAGE1_LOG_ROOT.mkdir(parents=True, exist_ok=True)
         except Exception:

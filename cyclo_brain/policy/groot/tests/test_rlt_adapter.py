@@ -27,6 +27,7 @@ from runtime.rlt_adapter import (  # noqa: E402
     is_deployment_qualified,
     resolve_rlt_bundle,
 )
+from runtime.tt_rtc import TTRTCCapability, TTRTCContractError  # noqa: E402
 
 
 class RLTBundleResolverTests(unittest.TestCase):
@@ -201,6 +202,7 @@ class _Shadow:
         chunk_length=10,
         action_dim=19,
         proprio_dim=19,
+        schema_version=1,
         rl_token_artifact_fingerprint='e' * 64,
     )
 
@@ -232,6 +234,57 @@ class _Shadow:
 
 
 class RLTInferenceAdapterTests(unittest.TestCase):
+    @staticmethod
+    def _tt_rtc_capability(*, horizon=16, action_dim=19):
+        return TTRTCCapability(
+            source=Path("tt_rtc_manifest.json"),
+            payload={
+                "training_time_rtc": {
+                    "action_horizon": horizon,
+                    "action_dimension": action_dim,
+                    "max_delay_steps": 6,
+                }
+            },
+        )
+
+    def test_tt_rtc_capability_binds_model_contract_to_stage2_actor(self):
+        adapter = GR00TRLTInferenceAdapter(
+            _Policy(),
+            _Shadow(),
+            SimpleNamespace(root=Path("."), encoder=Path("e"), actor=Path("a")),
+        )
+        capability = self._tt_rtc_capability()
+
+        bound = adapter.bind_tt_rtc_capability(capability)
+
+        self.assertIs(bound, capability)
+        self.assertIs(adapter.require_tt_rtc_capability(), capability)
+
+    def test_tt_rtc_capability_rejects_incompatible_stage2_actor(self):
+        adapter = GR00TRLTInferenceAdapter(
+            _Policy(),
+            _Shadow(),
+            SimpleNamespace(root=Path("."), encoder=Path("e"), actor=Path("a")),
+        )
+
+        with self.assertRaisesRegex(
+            TTRTCContractError,
+            "rlt_bundle.reference_horizon",
+        ):
+            adapter.bind_tt_rtc_capability(
+                self._tt_rtc_capability(horizon=32, action_dim=16)
+            )
+
+    def test_tt_rtc_capability_is_required_before_adapter_execution(self):
+        adapter = GR00TRLTInferenceAdapter(
+            _Policy(),
+            _Shadow(),
+            SimpleNamespace(root=Path("."), encoder=Path("e"), actor=Path("a")),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "was not bound"):
+            adapter.require_tt_rtc_capability()
+
     def test_async_training_requires_completed_bundle_before_enabling(self):
         with tempfile.TemporaryDirectory() as directory:
             adapter = GR00TRLTInferenceAdapter(_Policy(), _Shadow(), SimpleNamespace(root=Path(directory)))
@@ -457,7 +510,7 @@ class RLTInferenceAdapterTests(unittest.TestCase):
         )
         adapter.require_tt_rtc_capability = lambda: None
 
-        action = adapter.get_action_tt_rtc(
+        action, info = adapter.get_action_tt_rtc(
             {},
             committed_action_prefix=np.zeros((1, 6, 19), dtype=np.float32),
             delay_steps=6,
@@ -465,6 +518,10 @@ class RLTInferenceAdapterTests(unittest.TestCase):
         )
 
         self.assertEqual(action["action"].shape, (1, 10, 19))
+        np.testing.assert_array_equal(
+            info["tt_rtc_vla_reference_action"]["action"],
+            shadow.reference_slice.numpy(),
+        )
         self.assertTrue(policy.tt_kwargs["return_rlt_context"])
         self.assertEqual(shadow.reference_offset_steps, 6)
         torch.testing.assert_close(
@@ -484,10 +541,14 @@ class RLTInferenceAdapterTests(unittest.TestCase):
                 adapter = GR00TRLTInferenceAdapter(policy, shadow,
                     SimpleNamespace(root=Path("."), encoder=Path("e"), actor=Path("a")))
                 adapter.require_tt_rtc_capability = lambda: None
-                action = adapter.get_action_tt_rtc({},
+                action, info = adapter.get_action_tt_rtc({},
                     committed_action_prefix=np.zeros((1, delay, 16), dtype=np.float32),
                     delay_steps=delay, action_horizon=32, capture_context=True)
                 self.assertEqual(action["action"].shape, (1, 10, 16))
+                self.assertEqual(
+                    info["tt_rtc_vla_reference_action"]["action"].shape,
+                    (1, 10, 16),
+                )
                 torch.testing.assert_close(shadow.reference_slice,
                                            shadow.reference[:, delay:delay+10])
                 self.assertEqual(adapter.recording_context["reference_actions"].shape, (1, 32, 16))
@@ -550,11 +611,17 @@ class RLTInferenceAdapterTests(unittest.TestCase):
             committed_action_prefix=np.zeros((1, 6, 19), dtype=np.float32),
             delay_steps=6, action_horizon=16,
         )
-        action = adapter.get_action_tt_rtc({}, capture_context=True, **kwargs)
+        action, info = adapter.get_action_tt_rtc(
+            {}, capture_context=True, **kwargs
+        )
         recorded = adapter.recording_context
         np.testing.assert_array_equal(recorded['z_rl'], shadow.tokens.mean(dim=1))
         np.testing.assert_array_equal(recorded['mlp_reference'], shadow.reference[:, 6:16])
         np.testing.assert_array_equal(recorded['action_mean'], action['action'])
+        np.testing.assert_array_equal(
+            info['tt_rtc_vla_reference_action']['action'],
+            shadow.reference_slice.numpy(),
+        )
         self.assertEqual(recorded['reference_actions'].shape, (1, 16, 19))
         self.assertTrue(all(isinstance(value, np.ndarray) for value in recorded.values()))
         adapter.get_action_tt_rtc({}, **kwargs)

@@ -15,13 +15,13 @@ const RLT_TRAINABLE_GROUPS = [
   {
     id: 'rl_token_encoder',
     label: 'RL Token Encoder',
-    detail: 'Language features → 2,048D RL token',
+    detail: 'Frozen VLA features → RL token',
     trainable: false,
   },
   {
     id: 'action_mlp',
     label: 'Action MLP',
-    detail: 'RL token + reference action → action chunk',
+    detail: 'RL token + state + VLA reference 10 actions → 10 actions',
     trainable: true,
   },
 ];
@@ -61,7 +61,7 @@ function StageNode({ group }) {
   );
 }
 
-function RLTQCriticDiagram() {
+function RLTQCriticDiagram({ trainable }) {
   return (
     <div
       className="flex min-w-0 flex-col border-t border-[#e3ddd3] pt-3 lg:border-l lg:border-t-0 lg:pl-4 lg:pt-0"
@@ -95,11 +95,11 @@ function RLTQCriticDiagram() {
             <div
               key={label}
               className="flex min-h-[58px] min-w-0 flex-col items-center justify-center rounded-lg border border-[#afa8bd] bg-[#f2f0f6] px-2 text-center text-[#514b61]"
-              aria-label={`${label}: Trainable`}
+              aria-label={`${label}: ${trainable ? 'Trainable' : 'Frozen'}`}
             >
               <span className="text-[12px] font-semibold">{label}</span>
               <span className="mt-1 rounded-full bg-[#746b86] px-2 py-0.5 text-[11px] font-bold uppercase tracking-[0.05em] text-white">
-                Fire · Trainable
+                {trainable ? 'Fire · Trainable' : 'Frozen'}
               </span>
             </div>
           ))}
@@ -124,6 +124,7 @@ function RLTQCriticDiagram() {
  */
 export default function RLTArchitectureDiagram({
   policyLabel,
+  trainingPhase = 'rl',
 }) {
   return (
     <div
@@ -164,24 +165,24 @@ export default function RLTArchitectureDiagram({
           </div>
 
           <StageNode
-            group={RLT_TRAINABLE_GROUPS[1]}
+            group={{ ...RLT_TRAINABLE_GROUPS[1], trainable: trainingPhase !== 'critic_warmup' }}
           />
 
           <div
             className="flex items-center justify-center text-[#aaa295]"
             role="img"
-            aria-label="Action MLP to 10 by 19 action chunk"
+            aria-label="Action MLP to 10 by D action chunk"
           >
             <MdArrowDownward size={15} aria-hidden="true" />
           </div>
 
           <div className="flex min-h-[44px] items-center justify-center rounded-lg border border-[#9faf9f] bg-white px-3 text-[12px] font-semibold text-[#47604c]">
-            10 × 19 action chunk
+            10 × D action chunk
           </div>
         </div>
       </div>
 
-      <RLTQCriticDiagram />
+      <RLTQCriticDiagram trainable={trainingPhase !== 'actor_warmup'} />
     </div>
   );
 }

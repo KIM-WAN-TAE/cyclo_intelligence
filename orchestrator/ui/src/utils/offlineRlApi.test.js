@@ -11,8 +11,11 @@ import {
   getOfflineRLDatasets,
   getOfflineRLStatus,
   getRLTStage1Status,
+  getRLTStage2ReplayStatus,
   getRLTStage2Status,
+  prepareRLTStage2Replay,
   reserveOfflineRLDataEpoch,
+  relabelOfflineRLDatasetEpisodes,
   startACTTD3CriticWarmup,
   startFlowSDEPPOValueWarmup,
   startFlowSDEPPOPolicyRollout,
@@ -20,6 +23,7 @@ import {
   startImitationLearningTraining,
   startOfflineRLTraining,
   startRLTStage1Training,
+  startRLTStage2IterativeTraining,
   startRLTStage2Training,
   stopImitationLearningTraining,
   stopACTTD3CriticWarmup,
@@ -28,6 +32,7 @@ import {
   stopFlowSDEPPOUpdate,
   stopOfflineRLTraining,
   stopRLTStage1Training,
+  stopRLTStage2Replay,
   stopRLTStage2Training,
   submitFlowSDEPPOPolicyRolloutOutcome,
 } from './offlineRlApi';
@@ -372,6 +377,28 @@ describe('offline RL API', () => {
     });
   });
 
+  test('starts iterative RLT only through the verified rollout endpoint', async () => {
+    global.fetch.mockResolvedValue(jsonResponse({
+      status: 'starting',
+      job_id: 'rlt-iterative-123',
+    }));
+    const request = {
+      rlt_bundle_path: '/workspace/checkpoint/rlt/stage2/steps_0005000_8ecc280cf524',
+      new_dataset_paths: ['/workspace/lerobot/mlp_rollout_01'],
+      steps: 5000,
+      batch_size: 16,
+      save_freq: 1000,
+    };
+
+    await startRLTStage2IterativeTraining(request);
+
+    expect(global.fetch).toHaveBeenCalledWith('/api/rlt-stage2/start-iterative', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+  });
+
   test('reads RLT Stage 2 status without browser caching', async () => {
     global.fetch.mockResolvedValue(jsonResponse({
       status: 'running',
@@ -403,6 +430,37 @@ describe('offline RL API', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ job_id: 'rlt-stage2-job-123' }),
+    });
+  });
+
+  test('prepares and monitors dataset-owned RLT Stage 2 replay', async () => {
+    const request = {
+      dataset_paths: ['/workspace/lerobot/fresh'],
+      groot_checkpoint: '/workspace/model/groot/showroom',
+      rl_token_encoder_path: '/workspace/checkpoint/rlt/stage1/seed/artifacts/rl_token_encoder.pt',
+      feature_batch_size: 2,
+    };
+    global.fetch
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', job_id: 'replay-job' }))
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', percentage: 50 }))
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', phase: 'stopping' }));
+
+    await prepareRLTStage2Replay(request);
+    await getRLTStage2ReplayStatus();
+    await stopRLTStage2Replay('replay-job');
+
+    expect(global.fetch).toHaveBeenNthCalledWith(1, '/api/rlt-stage2/replay/prepare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(global.fetch).toHaveBeenNthCalledWith(2, '/api/rlt-stage2/replay/status', {
+      cache: 'no-store',
+    });
+    expect(global.fetch).toHaveBeenNthCalledWith(3, '/api/rlt-stage2/replay/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_id: 'replay-job' }),
     });
   });
 
@@ -628,6 +686,25 @@ describe('offline RL API', () => {
         body: JSON.stringify({
           dataset_path: '/workspace/lerobot/task',
           episode_indices: [1],
+        }),
+      }
+    );
+  });
+
+  test('requests transactional LeRobot episode relabeling', async () => {
+    global.fetch.mockResolvedValue(jsonResponse({ ok: true }));
+
+    await relabelOfflineRLDatasetEpisodes('/workspace/lerobot/task', [1], true);
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      '/api/offline-rl/dataset/relabel-episodes',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dataset_path: '/workspace/lerobot/task',
+          episode_indices: [1],
+          episode_success: true,
         }),
       }
     );

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="610" viewBox="0 0 1400 610">
+  <style>.t{font-family:'Noto Sans CJK KR',sans-serif;fill:#10233f}.h{font-size:30px;font-weight:700}.b{font-size:23px}.s{font-size:18px;fill:#516078}.tick{font-size:17px;fill:#66758d}.axis{stroke:#94a3b8;stroke-width:3}.grid{stroke:#dbe2eb;stroke-width:2}</style>
+  <rect width="1400" height="610" rx="28" fill="#f5f8fc"/>
+  <text x="55" y="60" class="t h">15 Hz에서 prefix 길이가 제공하는 추론 시간 예산</text>
+  <text x="55" y="98" class="t s">계산식: prefix budget = d / 15 Hz, 권장 d = ceil((p99 latency + 안전 여유) × 15)</text>
+  <line x1="160" y1="500" x2="1290" y2="500" class="axis"/>
+  <g class="t tick" text-anchor="middle">
+    <text x="160" y="535">0</text><text x="348" y="535">100</text><text x="537" y="535">200</text><text x="725" y="535">300</text><text x="913" y="535">400</text><text x="1102" y="535">500</text><text x="1290" y="535">600 ms</text>
+  </g>
+  <g class="grid"><line x1="348" y1="135" x2="348" y2="500"/><line x1="537" y1="135" x2="537" y2="500"/><line x1="725" y1="135" x2="725" y2="500"/><line x1="913" y1="135" x2="913" y2="500"/><line x1="1102" y1="135" x2="1102" y2="500"/><line x1="1290" y1="135" x2="1290" y2="500"/></g>
+  <text x="55" y="182" class="t b" font-weight="700">실측 VLA 범위</text>
+  <rect x="902" y="145" width="301" height="58" rx="14" fill="#e07171" opacity="0.9"/>
+  <text x="1052" y="183" text-anchor="middle" fill="white" class="t b">394–554 ms</text>
+  <text x="55" y="292" class="t b" font-weight="700">현재 prefix 6</text>
+  <rect x="160" y="255" width="753" height="58" rx="14" fill="#efb24d"/>
+  <text x="885" y="294" text-anchor="end" class="t b">400 ms</text>
+  <text x="55" y="402" class="t b" font-weight="700">권장 prefix 9</text>
+  <rect x="160" y="365" width="1130" height="58" rx="14" fill="#3aa675"/>
+  <text x="1260" y="404" text-anchor="end" fill="white" class="t b">600 ms</text>
+  <line x1="913" y1="125" x2="913" y2="485" stroke="#c07c16" stroke-width="4" stroke-dasharray="10 8"/>
+  <text x="913" y="575" text-anchor="middle" class="t s">prefix 6은 관측 상단 지연을 덮지 못한다. 6을 유지하려면 end-to-end p99 ≤ 350 ms가 필요하다.</text>
+</svg>

@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 
+from .camera_mapping import resolve_camera_feature_sources
 from .rlt_provenance import RLT_ACTION_GROUP_NAMES, RLT_CAMERA_KEYS, rlt_action_group_names
 from .rlt_lerobot_v30 import (
     read_dataset_json,
@@ -135,20 +136,20 @@ class RLTStage1LeRobotV21Source:
                 "LeRobot state does not contain the SG2 arm/gripper/odometry fields"
             ) from error
 
-        self._camera_features: dict[str, str] = {}
-        for output_key in CAMERA_KEYS:
-            matches = [
-                key
-                for key, value in features.items()
-                if key.endswith(f".{output_key}")
-                and isinstance(value, dict)
-                and value.get("dtype") == "video"
-            ]
-            if len(matches) != 1:
-                raise RLTStage1DatasetError(
-                    f"LeRobot dataset must contain exactly one {output_key} video"
-                )
-            self._camera_features[output_key] = matches[0]
+        video_features = [
+            key
+            for key, value in features.items()
+            if isinstance(value, dict) and value.get("dtype") == "video"
+        ]
+        try:
+            self._camera_features = resolve_camera_feature_sources(
+                CAMERA_KEYS,
+                video_features,
+            )
+        except RuntimeError as error:
+            raise RLTStage1DatasetError(
+                f"LeRobot camera features cannot satisfy the GR00T RLT contract: {error}"
+            ) from error
 
         task_rows = _read_jsonl(self.root / "meta/tasks.jsonl")
         try:

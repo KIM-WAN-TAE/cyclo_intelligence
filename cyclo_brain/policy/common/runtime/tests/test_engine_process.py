@@ -52,6 +52,8 @@ class FakeEngine:
             "action_chunk": np.arange(6, dtype=np.float64),
             "chunk_size": 2,
             "action_dim": 3,
+            "rtc_reference_chunk_size": 2,
+            "rtc_reference_action_chunk": 10.0 + np.arange(6, dtype=np.float64),
         }
 
     def cleanup(self) -> None:
@@ -74,12 +76,22 @@ class EngineWorkerTests(unittest.TestCase):
         self.assertEqual(accepted.message, 'queued')
         self.assertEqual(accepted.seq_id, 52)
 
-    def test_load_response_carries_model_shape_without_new_message_fields(self):
+    def test_load_response_carries_model_shape_and_tt_rtc_delay_profile(self):
         engine = FakeEngine()
-        engine.load_policy = lambda _request: {"success": True, "chunk_size": 32, "action_dim": 16}
+        engine.load_policy = lambda _request: {
+            "success": True,
+            "chunk_size": 20,
+            "action_dim": 16,
+            "rtc_min_delay_steps": 6,
+            "rtc_max_delay_steps": 8,
+        }
         response = EngineWorker(engine).handle(EngineCommandRequest(command=CMD_LOAD_POLICY))
         self.assertTrue(response.success)
-        self.assertEqual((response.chunk_size, response.action_dim), (32, 16))
+        self.assertEqual((response.chunk_size, response.action_dim), (20, 16))
+        self.assertEqual(
+            (response.rtc_min_delay_steps, response.rtc_max_delay_steps),
+            (6, 8),
+        )
 
     def test_tt_rtc_protocol_round_trip_preserves_prefix(self) -> None:
         request = EngineCommandRequest(
@@ -159,6 +171,11 @@ class EngineWorkerTests(unittest.TestCase):
         self.assertEqual(response.chunk_size, 2)
         self.assertEqual(response.action_dim, 3)
         self.assertEqual(response.action_list, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertEqual(response.rtc_reference_chunk_size, 2)
+        self.assertEqual(
+            response.rtc_reference_action_list,
+            [10.0, 11.0, 12.0, 13.0, 14.0, 15.0],
+        )
         self.assertIsInstance(engine.action_requested_with, SimpleNamespace)
         self.assertEqual(engine.action_requested_with.task_instruction, "move")
         self.assertEqual(engine.action_requested_with.action_policy_mode, "rlt")

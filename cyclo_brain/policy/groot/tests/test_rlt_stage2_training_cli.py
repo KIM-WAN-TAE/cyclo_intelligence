@@ -22,6 +22,7 @@ from runtime.rlt_stage2_training_cli import (  # noqa: E402
     _bind_training_round_with_lineage,
     _sample_indices,
     _spec_from_encoder,
+    _training_sample_pool,
     build_parser,
 )
 from runtime.rlt_provenance import GR00TRLTProvenance  # noqa: E402
@@ -92,6 +93,7 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
         ]
         new = build_parser().parse_args(
             [
+                "--training-phase", "actor_warmup",
                 "--initialization-mode",
                 "new",
                 "--groot-checkpoint",
@@ -103,6 +105,7 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
         )
         resumed = build_parser().parse_args(
             [
+                "--training-phase", "actor_warmup",
                 "--initialization-mode",
                 "resume",
                 "--rlt-bundle",
@@ -113,6 +116,55 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
         self.assertEqual(new.initialization_mode, "new")
         self.assertEqual(resumed.initialization_mode, "resume")
         self.assertEqual(new.batch_size, 4)
+        self.assertEqual(new.actor_warmup_data_scope, "all")
+
+    def test_actor_warmup_success_only_pool_uses_row_provenance(self) -> None:
+        class Replay:
+            spec = SimpleNamespace(chunk_length=10)
+            metadata = {
+                "row_provenance": [
+                    {
+                        "episode_success": True,
+                        "action_sources": ["human"] * 10,
+                    },
+                    {
+                        "episode_success": False,
+                        "action_sources": ["human"] * 10,
+                    },
+                    {
+                        "episode_success": True,
+                        "action_sources": ["vla"] * 10,
+                    },
+                ]
+            }
+
+            def __len__(self):
+                return 3
+
+        replay = Replay()
+
+        pool, record = _training_sample_pool(
+            replay,
+            training_phase="actor_warmup",
+            actor_warmup_data_scope="success_only",
+        )
+
+        # Successful human and VLA behavior remain equally eligible. Their
+        # stored executed_actions determine the warmup label, not the source.
+        self.assertEqual(pool, (0, 2))
+        self.assertEqual(record["scope"], "success_only")
+        self.assertEqual(record["replay_transition_count"], 3)
+        self.assertEqual(record["eligible_transition_count"], 2)
+        self.assertRegex(record["eligible_indices_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_success_only_scope_is_rejected_for_rl(self) -> None:
+        replay = type("Replay", (), {"__len__": lambda self: 1})()
+        with self.assertRaisesRegex(ValueError, "only for Actor warmup"):
+            _training_sample_pool(
+                replay,
+                training_phase="rl",
+                actor_warmup_data_scope="success_only",
+            )
 
     def test_sampler_is_deterministic_and_spec_is_10x19(self) -> None:
         first = list(_sample_indices(5, 3, 4, seed=7))
@@ -156,7 +208,8 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
 
     def test_main_reports_machine_readable_error_event(self) -> None:
         argv = [
-            "--initialization-mode",
+            "--training-phase", "actor_warmup",
+                "--initialization-mode",
             "new",
             "--dataset-root",
             "/workspace/lerobot/a-v21",

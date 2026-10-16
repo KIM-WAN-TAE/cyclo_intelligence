@@ -305,6 +305,7 @@ export default function TrainingReplayBufferCard({
   capacityEpisodes = DEFAULT_TRAINING_REPLAY_CAPACITY,
   onInspectDataset = null,
   className = '',
+  dataValidation = null,
 }) {
   const normalizedDatasets = useMemo(
     () => normalizeTrainingReplayDatasets(datasets),
@@ -338,6 +339,41 @@ export default function TrainingReplayBufferCard({
           {normalizedDatasets.length} dataset{normalizedDatasets.length === 1 ? '' : 's'}
         </span>
       </div>
+
+      {dataValidation && (
+        <div className="mt-3 border-t border-[#eee9df] pt-3">
+          <button
+            type="button"
+            onClick={dataValidation.run}
+            disabled={dataValidation.disabled || dataValidation.busy}
+            className="w-full rounded-lg border border-[#839582] bg-[#edf2eb] px-3 py-2 text-sm font-semibold text-[#435b43] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {dataValidation.busy ? '검증 중…' : '데이터 검증'}
+          </button>
+          <div role="status" aria-live="polite" className="mt-2 max-h-36 overflow-y-auto break-words text-xs text-[#625b50]">
+            {dataValidation.result?.message || (dataValidation.attempted ? '선택 항목이 변경되었습니다. 다시 검증해 주세요.' : '')}
+            {dataValidation.result?.issues?.map((issue, index) => <p key={index} className="mt-1">{issue.message}</p>)}
+          </div>
+          {dataValidation.result?.mlp_normalization && (
+            <details className="mt-2 text-xs" data-testid="rlt-mlp-normalization-summary">
+              <summary className="cursor-pointer font-semibold">MLP 관절별 정규화 · 마진 5%</summary>
+              <p className="my-1">왼팔 고정 · 오른쪽 gripper 0.9 · 종료 유지 {dataValidation.result.synthetic_hold_count || 0}개 구간</p>
+              <div className="max-h-56 overflow-auto">
+                <table className="w-full text-left tabular-nums">
+                  <thead><tr><th>Joint</th><th>State min / max</th><th>Action min / max</th></tr></thead>
+                  <tbody>{dataValidation.result.mlp_normalization.joint_names.map((name, index) => (
+                    <tr key={name}><td>{name}</td>
+                      <td>{dataValidation.result.mlp_normalization.state.lower[index].toFixed(4)} / {dataValidation.result.mlp_normalization.state.upper[index].toFixed(4)}</td>
+                      <td>{dataValidation.result.mlp_normalization.action.lower[index].toFixed(4)} / {dataValidation.result.mlp_normalization.action.upper[index].toFixed(4)}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            </details>
+          )}
+          {dataValidation.ready && <p className="mt-1 text-xs font-semibold text-[#435b43]">학습 데이터에 적용됨</p>}
+        </div>
+      )}
 
       <div className="mt-2 flex min-h-0 items-center justify-center">
         <TrainingReplayBufferCylinder

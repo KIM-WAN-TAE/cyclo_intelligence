@@ -97,6 +97,13 @@ def test_sh5_urdf_path_and_mesh_assets_resolve():
 def test_f2_config_uses_realsense_head_camera_layout():
     section = robot_schema.load_robot_section("f2")
 
+    assert robot_schema.get_joystick_topics(section) == {
+        "trigger_topic": "/leader/joystick_controller/tact_trigger",
+        "mode_topic": "",
+        "middle_pedal_topic": "/leader/foot_switch/middle_pedal",
+        "require_middle_pedal": True,
+    }
+
     assert robot_schema.get_image_topics(section) == {
         "cam_head": {
             "topic": "/camera_head/camera_head/color/image_raw/compressed",
@@ -135,6 +142,26 @@ def test_f2_state_and_action_dimensions_match_layout():
 
     assert state_dim == 22
     assert action_dim == 22
+
+
+def test_f2_arm_actions_route_through_command_source_arbiter():
+    section = robot_schema.load_robot_section("f2")
+    actions = robot_schema.get_action_groups(section)
+
+    assert actions["arm_left"]["topic"] == "/intervention/policy/arm_left"
+    assert actions["arm_right"]["topic"] == "/intervention/policy/arm_right"
+    assert actions["arm_left"]["record_topic"] == (
+        "/command_source_arbiter/executed/arm_left"
+    )
+    assert actions["arm_right"]["record_topic"] == (
+        "/command_source_arbiter/executed/arm_right"
+    )
+    recorded = robot_schema.get_mcap_record_topics(section)
+    assert "/intervention/policy/arm_left" not in recorded
+    assert "/intervention/policy/arm_right" not in recorded
+    assert "/command_source_arbiter/executed/arm_left" in recorded
+    assert "/command_source_arbiter/executed/arm_right" in recorded
+    assert "/leader/intervention_mode" in recorded
 
 
 def test_f2_urdf_path_and_mesh_assets_resolve():

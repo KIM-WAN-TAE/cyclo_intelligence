@@ -20,6 +20,7 @@ from runtime.tt_rtc import (  # noqa: E402
     load_tt_rtc_capability,
     parse_tt_rtc_request,
     validate_tt_rtc_model_contract,
+    validate_tt_rtc_rlt_binding,
 )
 
 
@@ -101,7 +102,124 @@ def _write_training_checkpoint(root: Path) -> None:
     }}))
 
 
+def _write_20x16_training_checkpoint(root: Path) -> None:
+    payload = _manifest(include_rlt=False)
+    payload["schema"] = "cyclo.tt-rtc-training/v1"
+    rtc = payload["training_time_rtc"]
+    rtc.update(
+        action_horizon=20,
+        action_dimension=16,
+        min_delay_steps=6,
+        max_delay_steps=8,
+        min_postfix_steps=12,
+        state_timestep="sampled_flow_time",
+        delay_sampling={
+            "type": "uniform_integer",
+            "min_inclusive": 6,
+            "max_inclusive": 8,
+        },
+    )
+    for key in (
+        "action_hz",
+        "num_inference_timesteps",
+        "num_timestep_buckets",
+        "processor_action_horizon",
+        "processor_action_dimension",
+    ):
+        rtc.pop(key)
+    (root / "experiment_cfg").mkdir()
+    (root / "experiment_cfg/tt_rtc_training_manifest.json").write_text(
+        json.dumps(payload)
+    )
+    (root / "config.json").write_text(json.dumps({
+        "training_time_rtc": True,
+        "tt_rtc_logical_action_horizon": 20,
+        "tt_rtc_logical_action_dim": 16,
+        "tt_rtc_min_delay_steps": 6,
+        "tt_rtc_max_delay_steps": 8,
+        "tt_rtc_min_postfix_steps": 12,
+        "action_horizon": 40,
+        "max_action_dim": 132,
+        "num_inference_timesteps": 4,
+        "num_timestep_buckets": 1000,
+    }))
+    (root / "processor_config.json").write_text(json.dumps({"processor_kwargs": {
+        "max_action_horizon": 40,
+        "max_action_dim": 132,
+        "modality_configs": {
+            "new_embodiment": {
+                "action": {"delta_indices": list(range(20))},
+            },
+        },
+    }}))
+
+
 class ExternalTrainingMetadataTests(unittest.TestCase):
+    def test_uniform_choice_training_record_is_adapted_to_uniform_integer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_training_checkpoint(root)
+            path = root / "experiment_cfg/tt_rtc_training_manifest.json"
+            payload = json.loads(path.read_text())
+            payload["schema"] = "cyclo.tt-rtc-training/v1"
+            payload["training_time_rtc"].update(
+                min_delay_steps=0,
+                min_postfix_steps=26,
+                delay_sampling={
+                    "type": "uniform_choice",
+                    "values": list(range(7)),
+                    "probabilities": [1.0 / 7.0] * 7,
+                },
+            )
+            config = json.loads((root / "config.json").read_text())
+            config.update(
+                tt_rtc_min_delay_steps=0,
+                tt_rtc_min_postfix_steps=26,
+            )
+            path.write_text(json.dumps(payload))
+            (root / "config.json").write_text(json.dumps(config))
+
+            capability = load_tt_rtc_capability(root)
+
+            self.assertEqual(
+                capability.payload["training_time_rtc"]["delay_sampling"],
+                {
+                    "type": "uniform_integer",
+                    "min_inclusive": 0,
+                    "max_inclusive": 6,
+                },
+            )
+
+    def test_20x16_training_record_schema_is_adapted_with_delay_range(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_20x16_training_checkpoint(root)
+
+            capability = load_tt_rtc_capability(root)
+
+            rtc = capability.payload["training_time_rtc"]
+            self.assertEqual(capability.payload["schema"], "cyclo.training-time-rtc/v1")
+            self.assertEqual(
+                capability.payload["training_record_schema"],
+                "cyclo.tt-rtc-training/v1",
+            )
+            self.assertEqual(
+                (rtc["action_horizon"], rtc["action_dimension"]),
+                (20, 16),
+            )
+            self.assertEqual(
+                (rtc["min_delay_steps"], rtc["max_delay_steps"]),
+                (6, 8),
+            )
+            validate_tt_rtc_model_contract(
+                capability,
+                _loaded_contract(
+                    max_delay_steps=8,
+                    action_horizon=20,
+                    action_dimension=16,
+                ),
+            )
+
     def test_training_manifest_32x16_is_adapted_without_rewriting_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -148,6 +266,37 @@ class ExternalTrainingMetadataTests(unittest.TestCase):
 
 
 class TTRTCRequestTests(unittest.TestCase):
+    def test_20x16_profile_accepts_bootstrap_and_trained_delay_range_only(self):
+        for delay in (0, 6, 8):
+            with self.subTest(delay=delay):
+                parsed = parse_tt_rtc_request(
+                    SimpleNamespace(
+                        action_request_mode="tt_rtc",
+                        rtc_delay_steps=delay,
+                        rtc_action_dim=16,
+                        rtc_prefix_action_list=[0.0] * (delay * 16),
+                    ),
+                    action_dim=16,
+                    min_delay_steps=6,
+                    max_delay_steps=8,
+                )
+                self.assertEqual(parsed.delay_steps, delay)
+
+        for delay in (1, 5, 9):
+            with self.subTest(delay=delay):
+                with self.assertRaisesRegex(TTRTCContractError, "6..8"):
+                    parse_tt_rtc_request(
+                        SimpleNamespace(
+                            action_request_mode="tt_rtc",
+                            rtc_delay_steps=delay,
+                            rtc_action_dim=16,
+                            rtc_prefix_action_list=[0.0] * (delay * 16),
+                        ),
+                        action_dim=16,
+                        min_delay_steps=6,
+                        max_delay_steps=8,
+                    )
+
     def test_normal_modes_do_not_create_a_tt_rtc_request(self) -> None:
         for mode in ("", "sync", "async"):
             with self.subTest(mode=mode):
@@ -216,6 +365,46 @@ class TTRTCRequestTests(unittest.TestCase):
 
 
 class TTRTCManifestTests(unittest.TestCase):
+    def test_validated_checkpoint_binds_to_matching_stage2_spec(self) -> None:
+        capability = TTRTCCapability(Path("tt_rtc_manifest.json"), _manifest())
+        spec = SimpleNamespace(
+            reference_horizon=16,
+            action_dim=19,
+            proprio_dim=19,
+            chunk_length=10,
+            reference_offset_steps=6,
+        )
+
+        validate_tt_rtc_rlt_binding(capability, spec)
+
+        for field, value in (
+            ("reference_horizon", 32),
+            ("action_dim", 16),
+            ("proprio_dim", 16),
+            ("chunk_length", 9),
+            ("reference_offset_steps", 5),
+        ):
+            with self.subTest(field=field):
+                incompatible = SimpleNamespace(**vars(spec))
+                setattr(incompatible, field, value)
+                with self.assertRaisesRegex(
+                    TTRTCContractError,
+                    f"rlt_bundle.{field}",
+                ):
+                    validate_tt_rtc_rlt_binding(capability, incompatible)
+
+    def test_schema_v1_stage2_actor_keeps_caller_selected_reference_slice(self) -> None:
+        capability = TTRTCCapability(Path("tt_rtc_manifest.json"), _manifest())
+        legacy_spec = SimpleNamespace(
+            reference_horizon=16,
+            action_dim=19,
+            proprio_dim=19,
+            chunk_length=10,
+            schema_version=1,
+        )
+
+        validate_tt_rtc_rlt_binding(capability, legacy_spec)
+
     def test_dedicated_manifest_and_rlt_binding_are_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

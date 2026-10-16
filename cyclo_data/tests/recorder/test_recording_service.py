@@ -180,7 +180,7 @@ def test_ensure_data_manager_reuses_same_task_without_candidate_scan(
 ):
     service, _ = _service_with_logger()
     service._session_lock = RLock()
-    service.DEFAULT_SAVE_ROOT_PATH = tmp_path
+    service.RECORDING_ROOT_PATH = tmp_path
     updates = []
     existing = SimpleNamespace(
         _save_repo_name="Task_42_pick_MCAP",
@@ -209,6 +209,51 @@ def test_ensure_data_manager_reuses_same_task_without_candidate_scan(
 
     assert service._ensure_data_manager(task_info, "ffw_sg2_rev1") is existing
     assert updates == [task_info]
+
+
+def test_ensure_data_manager_separates_recording_and_legacy_roots(
+    monkeypatch,
+    tmp_path,
+):
+    service, _ = _service_with_logger()
+    service._session_lock = RLock()
+    service._data_manager = None
+    service.DEFAULT_SAVE_ROOT_PATH = tmp_path / "hf"
+    service.RECORDING_ROOT_PATH = tmp_path / "rosbag2"
+    selected = service.RECORDING_ROOT_PATH / "Task_42_pick_MCAP"
+    task_info = SimpleNamespace(
+        task_num="42",
+        task_name="pick",
+        recording_folder=str(selected),
+    )
+    constructor_args = {}
+
+    class CapturingDataManager:
+        @classmethod
+        def _make_save_repo_name(cls, recording_root_path, received_task_info):
+            assert recording_root_path == service.RECORDING_ROOT_PATH
+            assert received_task_info is task_info
+            return selected.name
+
+        def __init__(self, **kwargs):
+            constructor_args.update(kwargs)
+            self._save_repo_name = selected.name
+
+    monkeypatch.setattr(
+        recording_service_module,
+        "DataManager",
+        CapturingDataManager,
+    )
+
+    manager = service._ensure_data_manager(task_info, "ffw_sg2_rev1")
+
+    assert manager._save_repo_name == selected.name
+    assert constructor_args == {
+        "save_root_path": service.DEFAULT_SAVE_ROOT_PATH,
+        "robot_type": "ffw_sg2_rev1",
+        "task_info": task_info,
+        "recording_root_path": service.RECORDING_ROOT_PATH,
+    }
 
 
 def test_validate_active_segment_rejects_stale_segment_request():

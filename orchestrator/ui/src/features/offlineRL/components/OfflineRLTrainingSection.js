@@ -5,6 +5,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
+import useRLTDataValidation from '../useRLTDataValidation';
 import toast from 'react-hot-toast';
 import { shallowEqual, useSelector } from 'react-redux';
 import {
@@ -25,7 +26,9 @@ import {
   getOfflineRLDatasetInfo,
   getOfflineRLStatus,
   getRLTStage1Status,
+  getRLTStage2ReplayStatus,
   getRLTStage2Status,
+  prepareRLTStage2Replay,
   startACTTD3CriticWarmup,
   startFlowSDEPPOValueWarmup,
   startImitationLearningTraining,
@@ -37,8 +40,10 @@ import {
   stopImitationLearningTraining,
   stopOfflineRLTraining,
   stopRLTStage1Training,
+  stopRLTStage2Replay,
   stopRLTStage2Training,
 } from '../../../utils/offlineRlApi';
+import { mapWorkspacePathToContainer } from '../../../utils/workspacePath';
 import { selectInferenceTaskInfo } from '../../tasks/taskSlice';
 import {
   selectOfflineRLDatasetSelections,
@@ -57,8 +62,15 @@ import PI05ArchitectureDiagram from './PI05ArchitectureDiagram';
 import RLTArchitectureDiagram from './RLTArchitectureDiagram';
 import TD3ArchitectureDiagram from './TD3ArchitectureDiagram';
 import TrainingLossChart from './TrainingLossChart';
+import { RLT_TRAINING_PHASES, rltPhaseBlockedReason } from '../rltTrainingPhase';
 
 const POLL_INTERVAL_MS = 2000;
+const RLT_STAGE2_BUNDLE_ROOT = '/workspace/checkpoint/rlt/stage2';
+
+const isRltStage2BundlePath = (value) => {
+  const bundlePath = mapWorkspacePathToContainer(value);
+  return bundlePath.startsWith(`${RLT_STAGE2_BUNDLE_ROOT}/`);
+};
 
 // Schedule after each response so slow requests never overlap.
 function pollTrainingStatus(request, sequence, activeRequest) {
@@ -392,18 +404,29 @@ function RLTokenStage1TrainingCard({
 
 function RLTStage2TrainingCard({
   policyLabel,
+  trainingPhase,
+  onTrainingPhaseChange,
+  actorWarmupDataScope,
+  onActorWarmupDataScopeChange,
+  onSourceModeChange,
+  phaseBlockedReason,
   sourceMode,
   sourcePath,
-  candidateBundlePath,
   steps,
   onStepsChange,
   batchSize,
   onBatchSizeChange,
   saveFreq,
   onSaveFreqChange,
+  replayBundlePath,
+  onReplayBundlePathChange,
+  replayPreparationStatus,
+  replayPreparationRunning,
+  replayPreparationDisabled,
+  onPrepareReplay,
+  onStopReplayPreparation,
   disabled,
 }) {
-  const isResume = sourceMode === 'resume';
   const hasSource = Boolean(String(sourcePath || '').trim());
   const inputClassName = clsx(
     'h-8 w-full min-w-0 rounded-lg border border-[#d9d2c5] px-2.5 text-[14px]',
@@ -421,6 +444,7 @@ function RLTStage2TrainingCard({
       <div className="min-w-0 xl:col-span-1">
         <RLTArchitectureDiagram
           policyLabel={policyLabel}
+          trainingPhase={trainingPhase}
         />
       </div>
 
@@ -441,54 +465,102 @@ function RLTStage2TrainingCard({
           </span>
         </div>
 
-        <div className="mt-3">
-          <div className="mb-1 text-[12px] font-semibold uppercase tracking-[0.12em] text-[#696256]">
-            RLT Source
+        <label className="mt-3 block text-[12px] font-semibold text-[#696256]">
+          Training purpose
+          <select aria-label="RLT training purpose" value={trainingPhase}
+            onChange={(event) => onTrainingPhaseChange(event.target.value)} disabled={disabled}
+            className={inputClassName}>
+            {RLT_TRAINING_PHASES.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        {trainingPhase === 'actor_warmup' && (
+          <label className="mt-3 block text-[12px] font-semibold text-[#696256]">
+            Actor warmup data
+            <select
+              aria-label="RLT Actor warmup data"
+              value={actorWarmupDataScope}
+              onChange={(event) => onActorWarmupDataScopeChange(event.target.value)}
+              disabled={disabled}
+              className={inputClassName}
+            >
+              <option value="all">All replay</option>
+              <option value="success_only">Success only</option>
+            </select>
+          </label>
+        )}
+        <label className="mt-3 block text-[12px] font-semibold text-[#696256]">
+          Weight initialization
+          <select aria-label="RLT weight initialization" value={sourceMode}
+            onChange={(event) => onSourceModeChange(event.target.value)} disabled={disabled}
+            className={inputClassName}>
+            <option value="new">New — RL Token Seed</option>
+            <option value="resume">Resume — Inference Bundle</option>
+          </select>
+        </label>
+        <output
+          aria-label="RLT training source"
+          className={clsx(
+            'mt-1.5 block truncate font-mono text-[12px]',
+            hasSource ? 'text-[#657266]' : 'text-[#a56e50]'
+          )}
+          title={sourcePath || ''}
+        >
+          {sourcePath || 'No model selected'}
+        </output>
+        {phaseBlockedReason && <p role="status" className="mt-2 text-[12px] text-[#a56e50]">{phaseBlockedReason}</p>}
+        <label className="mt-3 block text-[12px] font-semibold text-[#696256]">
+          Saved replay source bundle
+          <input aria-label="RLT saved replay bundle" value={replayBundlePath || ''}
+            onChange={(event) => onReplayBundlePathChange(event.target.value)} disabled={disabled}
+            placeholder="/workspace/checkpoint/rlt/stage2/..." className={inputClassName} />
+        </label>
+        <div className="mt-2 rounded-lg border border-[#ddd6ca] bg-[#faf8f4] p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[12px] font-semibold text-[#5f584e]">
+                {trainingPhase === 'actor_warmup' ? 'TT-RTC Actor replay' : 'TT-RTC Critic/RL replay'}
+              </div>
+              <output
+                aria-label="RLT replay preparation status"
+                className="mt-0.5 block truncate text-[12px] text-[#786f63]"
+                title={replayPreparationStatus?.message || ''}
+              >
+                {replayPreparationStatus?.message || (trainingPhase === 'actor_warmup'
+                  ? 'Prefix 6 · target 10 · success terminal hold'
+                  : 'Full 10-action chunks · next inputs after 4 actions')}
+              </output>
+            </div>
+            <button
+              type="button"
+              aria-label={replayPreparationRunning ? 'Stop Stage 2 replay preparation' : 'Prepare Stage 2 replay'}
+              onClick={replayPreparationRunning ? onStopReplayPreparation : onPrepareReplay}
+              disabled={replayPreparationRunning ? false : replayPreparationDisabled}
+              className={clsx(
+                'h-8 shrink-0 rounded-lg border px-3 text-[12px] font-semibold',
+                replayPreparationRunning
+                  ? 'border-[#b77a70] bg-[#fff7f5] text-[#a45f55] hover:bg-[#f7e4df]'
+                  : replayPreparationDisabled
+                    ? 'cursor-not-allowed border-[#d9d2c5] bg-[#e9e5dc] text-[#9b9387]'
+                    : 'border-[#5f7965] bg-[#69866f] text-white hover:bg-[#5f7965]'
+              )}
+            >
+              {replayPreparationRunning ? 'Stop preparing' : 'Prepare replay'}
+            </button>
           </div>
           <div
-            className={clsx(
-              'rounded-xl border px-3 py-2.5',
-              hasSource
-                ? 'border-[#cfd8cd] bg-[#eef3ec]'
-                : 'border-[#e1cdbd] bg-[#faf1e7]'
-            )}
-            aria-label="RLT automatic source"
-            data-source-mode={sourceMode}
+            className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#e8e2d8]"
+            role="progressbar"
+            aria-label="RLT replay preparation progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow={boundedPercentage(replayPreparationStatus?.percentage)}
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[14px] font-semibold text-[#4f5f50]">
-                {isResume ? 'Current Inference Bundle' : 'RL Token Seed Bundle'}
-              </span>
-              <span className="rounded-full bg-white px-2 py-0.5 text-[12px] font-bold uppercase tracking-[0.08em] text-[#647664]">
-                {isResume ? 'Resume' : 'New'}
-              </span>
-            </div>
-            <output
-              aria-label="RLT training source"
-              className={clsx(
-                'mt-1.5 block truncate font-mono text-[12px]',
-                hasSource ? 'text-[#657266]' : 'text-[#a56e50]'
-              )}
-              title={sourcePath || ''}
-            >
-              {sourcePath || 'Train an RL Token Seed for the selected GR00T first'}
-            </output>
+            <div
+              className="h-full rounded-full bg-[#69866f] transition-[width]"
+              style={{ width: `${boundedPercentage(replayPreparationStatus?.percentage)}%` }}
+            />
           </div>
         </div>
-
-        <div className="mt-2 rounded-lg border border-[#dfd8cd] bg-[#f7f4ed] px-3 py-2">
-          <div className="text-[12px] font-semibold uppercase tracking-[0.1em] text-[#91897d]">
-            Candidate RLT Bundle
-          </div>
-          <output
-            aria-label="Candidate RLT Bundle"
-            className="mt-1 block truncate font-mono text-[12px] text-[#70695f]"
-            title={candidateBundlePath || ''}
-          >
-            {candidateBundlePath || 'Created as an immutable bundle after training'}
-          </output>
-        </div>
-
         <div className="mt-3 grid grid-cols-3 gap-2">
           <label className="min-w-0 text-[12px] font-semibold text-[#776b62]">
             Training steps
@@ -787,8 +859,21 @@ function WorkflowTrainingView({
   rltStage1SaveFreq,
   setRltStage1SaveFreq,
   rltSourceMode,
+  setRltSourceMode,
+  rltTrainingPhase,
+  rltActorWarmupDataScope,
+  rltReplayBundlePath,
+  onRltReplayBundlePathChange,
+  rltReplayPreparationStatus,
+  rltReplayPreparationRunning,
+  rltReplayPreparationDisabled,
+  onPrepareRltReplay,
+  onStopRltReplayPreparation,
+  setRltTrainingPhase,
+  setRltActorWarmupDataScope,
+  rltPhaseError,
+  rltDataValidation,
   rltSourcePath,
-  rltCandidateBundlePath,
   rltStage2Steps,
   setRltStage2Steps,
   rltStage2BatchSize,
@@ -1028,7 +1113,7 @@ function WorkflowTrainingView({
     (isFlowSdePpo && !flowSdePpoReady)
   );
   const invalidDatasetVersion = datasetSelections.find(
-    (selection) => selection.version && selection.version !== 'v3.0'
+    (selection) => selection.version && !['v2.1', 'v3.0'].includes(selection.version)
   )?.version;
   const reportedCriticCheckpointPath = String(
     statusValue(jobStatus, 'checkpoint_path') || ''
@@ -1477,6 +1562,7 @@ function WorkflowTrainingView({
           />
         ) : (
           <PolicyTrainingLoopLayout
+            dataValidation={isRltStage2 ? rltDataValidation : null}
             regionLabel={sharedLoopRegionLabel}
             testId="policy-training-loop"
             trainingMode={trainingMethod}
@@ -1568,8 +1654,20 @@ function WorkflowTrainingView({
             <RLTStage2TrainingCard
               policyLabel={selectedPolicyLabel}
               sourceMode={rltSourceMode}
+              onSourceModeChange={setRltSourceMode}
+              replayBundlePath={rltReplayBundlePath}
+              onReplayBundlePathChange={onRltReplayBundlePathChange}
+              replayPreparationStatus={rltReplayPreparationStatus}
+              replayPreparationRunning={rltReplayPreparationRunning}
+              replayPreparationDisabled={rltReplayPreparationDisabled}
+              onPrepareReplay={onPrepareRltReplay}
+              onStopReplayPreparation={onStopRltReplayPreparation}
+              trainingPhase={rltTrainingPhase}
+              onTrainingPhaseChange={setRltTrainingPhase}
+              actorWarmupDataScope={rltActorWarmupDataScope}
+              onActorWarmupDataScopeChange={setRltActorWarmupDataScope}
+              phaseBlockedReason={rltPhaseError}
               sourcePath={rltSourcePath}
-              candidateBundlePath={rltCandidateBundlePath}
               steps={rltStage2Steps}
               onStepsChange={setRltStage2Steps}
               batchSize={rltStage2BatchSize}
@@ -1910,8 +2008,25 @@ export default function OfflineRLTrainingSection({
   const [rltSeedBundlePath, setRltSeedBundlePath] = useState('');
   const [rltSeedGrootCheckpoint, setRltSeedGrootCheckpoint] = useState('');
   const [rltStage2Steps, setRltStage2Steps] = useState('10000');
+  const [rltReplayBundlePath, setRltReplayBundlePath] = useState('');
+  const [rltTrainingPhase, setRltTrainingPhase] = useState('actor_warmup');
+  const [rltActorWarmupDataScope, setRltActorWarmupDataScope] = useState('all');
+  const [rltInitializationMode, setRltInitializationMode] = useState('new');
   const [rltStage2BatchSize, setRltStage2BatchSize] = useState('1');
   const [rltStage2SaveFreq, setRltStage2SaveFreq] = useState('1000');
+  const [rltReplayPreparationStatus, setRltReplayPreparationStatus] = useState({
+    status: 'idle',
+    percentage: 0,
+  });
+  const [rltReplayPreparationReady, setRltReplayPreparationReady] = useState(false);
+  const [isPreparingRltReplay, setIsPreparingRltReplay] = useState(false);
+  const [isStoppingRltReplay, setIsStoppingRltReplay] = useState(false);
+
+  useEffect(() => {
+    if (rltTrainingPhase !== 'actor_warmup' && rltActorWarmupDataScope !== 'all') {
+      setRltActorWarmupDataScope('all');
+    }
+  }, [rltActorWarmupDataScope, rltTrainingPhase]);
   const [criticWarmupUpdates, setCriticWarmupUpdates] = useState(
     String(DEFAULT_ACT_CRITIC_WARMUP_UPDATES)
   );
@@ -1929,6 +2044,7 @@ export default function OfflineRLTrainingSection({
   const [isStopping, setIsStopping] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const lastAnnouncedStatus = useRef('idle');
+  const lastAnnouncedReplayPreparationStatus = useRef('idle');
   const statusRequestSequence = useRef(0);
   const activeStatusRequest = useRef(null);
   const isStartingRef = useRef(false);
@@ -1949,6 +2065,8 @@ export default function OfflineRLTrainingSection({
   const pendingFreshRltJobRef = useRef('');
   const warmupStatusRequestSequence = useRef(0);
   const activeWarmupStatusRequest = useRef(null);
+  const replayPreparationStatusSequence = useRef(0);
+  const activeReplayPreparationStatusRequest = useRef(null);
   const lastObservedInferenceModelKeyRef = useRef(inferenceModelKey);
   const isRltStage1Selection = (
     trainingMethod === 'imitation' &&
@@ -1960,35 +2078,74 @@ export default function OfflineRLTrainingSection({
     selectedPolicyModel === 'groot' &&
     algorithm === 'rlt'
   );
-  const configuredInferenceRltBundle = normalizeContractPath(
-    inferenceTaskInfo.rltBundlePath
+  const configuredInferenceRltBundle = mapWorkspacePathToContainer(
+    normalizeContractPath(inferenceTaskInfo.rltBundlePath)
   );
   const hasCompatibleInferenceRltBundle = Boolean(
     inferencePolicyModel === 'groot' &&
     String(inferenceTaskInfo.policyType || '').trim().toLowerCase() === 'n17' &&
-    configuredInferenceRltBundle
+    isRltStage2BundlePath(configuredInferenceRltBundle)
   );
-  const useInferenceRltBundle = Boolean(
-    hasCompatibleInferenceRltBundle && !forceFreshLineage
+  const selectedRltGrootCheckpoint = mapWorkspacePathToContainer(
+    normalizeContractPath(actCheckpoint)
+  );
+  const seedRltGrootCheckpoint = mapWorkspacePathToContainer(
+    normalizeContractPath(rltSeedGrootCheckpoint)
   );
   const hasCompatibleRltSeed = Boolean(
     rltTokenSource.trim() &&
     rltSeedBundlePath.trim() &&
-    normalizeContractPath(rltSeedGrootCheckpoint) === normalizeContractPath(actCheckpoint)
+    seedRltGrootCheckpoint &&
+    (!selectedRltGrootCheckpoint || seedRltGrootCheckpoint === selectedRltGrootCheckpoint)
   );
-  const effectiveRltInitializationMode = useInferenceRltBundle ? 'resume' : 'new';
-  const effectiveRltBundlePath = useInferenceRltBundle
-    ? configuredInferenceRltBundle
-    : '';
+  const rltPhaseRequiresResume = ['critic_warmup', 'rl'].includes(rltTrainingPhase);
+  const effectiveRltInitializationMode = rltPhaseRequiresResume
+    ? 'resume'
+    : (forceFreshLineage ? 'new' : rltInitializationMode);
+  const completedRltBundlePath = mapWorkspacePathToContainer(
+    normalizeContractPath(jobStatus?.output_dir)
+  );
+  const completedRltPhases = Array.isArray(jobStatus?.phase_state?.completed_phases)
+    ? jobStatus.phase_state.completed_phases
+    : [];
+  const completedRltBundleSupportsPhase = Boolean(
+    String(jobStatus?.status || '').toLowerCase() === 'completed' &&
+    isRltStage2BundlePath(completedRltBundlePath) &&
+    (
+      (rltTrainingPhase === 'critic_warmup' && completedRltPhases.includes('actor_warmup')) ||
+      (rltTrainingPhase === 'rl' && completedRltPhases.includes('critic_warmup'))
+    )
+  );
+  const useCompletedRltBundle = Boolean(
+    effectiveRltInitializationMode === 'resume' && completedRltBundleSupportsPhase
+  );
+  const useInferenceRltBundle = Boolean(
+    effectiveRltInitializationMode === 'resume' &&
+    !useCompletedRltBundle &&
+    hasCompatibleInferenceRltBundle &&
+    !forceFreshLineage
+  );
+  const effectiveRltBundlePath = useCompletedRltBundle
+    ? completedRltBundlePath
+    : (useInferenceRltBundle ? configuredInferenceRltBundle : '');
   const effectiveRltTokenSource = (
     effectiveRltInitializationMode === 'new' && hasCompatibleRltSeed
   ) ? rltTokenSource.trim() : '';
+  // A completed Stage-1 Seed is already cryptographically tied to its frozen
+  // GR00T checkpoint. Requiring the user to select that same model again made
+  // Start appear broken when Inference Settings had no active policy.
+  const effectiveRltGrootCheckpoint = selectedRltGrootCheckpoint || (
+    effectiveRltInitializationMode === 'new' && hasCompatibleRltSeed
+      ? seedRltGrootCheckpoint
+      : ''
+  );
   const effectiveRltSourcePath = effectiveRltInitializationMode === 'resume'
     ? effectiveRltBundlePath
     : (hasCompatibleRltSeed ? rltSeedBundlePath.trim() : '');
   const isRltStage2BackendReady = (
     !isRltStage2Selection || jobStatus?.ready !== false
   );
+  const rltPhaseError = rltPhaseBlockedReason(jobStatus, rltTrainingPhase, effectiveRltInitializationMode);
 
   useEffect(() => {
     onTrainingMethodStateChange?.(trainingMethod);
@@ -2144,17 +2301,71 @@ export default function OfflineRLTrainingSection({
     }
   }, []);
 
+  const requestReplayPreparationStatus = useCallback(async ({
+    isCancelled = () => false,
+  } = {}) => {
+    if (activeReplayPreparationStatusRequest.current !== null) return null;
+    const requestSequence = ++replayPreparationStatusSequence.current;
+    activeReplayPreparationStatusRequest.current = requestSequence;
+    try {
+      const status = await getRLTStage2ReplayStatus();
+      if (
+        isCancelled() ||
+        requestSequence !== replayPreparationStatusSequence.current
+      ) {
+        return null;
+      }
+      setRltReplayPreparationStatus(status || { status: 'idle', percentage: 0 });
+      setRltReplayPreparationReady(true);
+      return status;
+    } catch {
+      if (
+        !isCancelled() &&
+        requestSequence === replayPreparationStatusSequence.current
+      ) {
+        setRltReplayPreparationReady(false);
+      }
+      return null;
+    } finally {
+      if (activeReplayPreparationStatusRequest.current === requestSequence) {
+        activeReplayPreparationStatusRequest.current = null;
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!isActive) return undefined;
     return pollTrainingStatus(requestStatus, statusRequestSequence, activeStatusRequest);
   }, [isActive, requestStatus, statusScopeRevision]);
 
+  useEffect(() => {
+    if (!isActive || !isRltStage2Selection) {
+      replayPreparationStatusSequence.current += 1;
+      activeReplayPreparationStatusRequest.current = null;
+      setRltReplayPreparationReady(false);
+      return undefined;
+    }
+    return pollTrainingStatus(
+      requestReplayPreparationStatus,
+      replayPreparationStatusSequence,
+      activeReplayPreparationStatusRequest
+    );
+  }, [isActive, isRltStage2Selection, requestReplayPreparationStatus]);
+
   const normalizedStatus = String(jobStatus?.status || 'idle').toLowerCase();
   const jobOperation = String(jobStatus?.operation || 'combined').toLowerCase();
   const isRunning = isStarting || RUNNING_STATUSES.has(normalizedStatus);
+  const normalizedReplayPreparationStatus = String(
+    rltReplayPreparationStatus?.status || 'idle'
+  ).toLowerCase();
+  const replayPreparationRunning = Boolean(
+    isPreparingRltReplay || RUNNING_STATUSES.has(normalizedReplayPreparationStatus)
+  );
   const isFailed = normalizedStatus === 'failed' || normalizedStatus === 'error';
   const isConversionRunning = conversionStatus === 'running';
-  const interactionLocked = !statusReady || isRunning || isCancelling;
+  const interactionLocked = (
+    !statusReady || isRunning || isCancelling || replayPreparationRunning
+  );
   const isReinforcementLearning = trainingMethod === 'reinforcement';
   const isImitationLearning = trainingMethod === 'imitation';
   const isCriticWarmup = trainingMethod === 'critic';
@@ -2240,7 +2451,9 @@ export default function OfflineRLTrainingSection({
   // A status channel can be temporarily unavailable after changing methods.
   // Keep configuration and Start locked until it recovers, but never trap the
   // user in that method. Only a confirmed launch may lock method/model tabs.
-  const selectionLocked = isRunning || isCancelling || warmupIsRunning || !isActive;
+  const selectionLocked = (
+    isRunning || isCancelling || warmupIsRunning || replayPreparationRunning || !isActive
+  );
   const warmupIsComplete = COMPLETE_STATUSES.has(normalizedWarmupStatus);
   const warmupBundlePath = String(
     statusValue(warmupStatus, 'bundle_path') || ''
@@ -2349,11 +2562,28 @@ export default function OfflineRLTrainingSection({
   const trainabilityError = validateActorTrainableGroups(effectiveActorTrainableGroups);
   const trainabilityValid = trainabilityError === '';
   const datasetPaths = useMemo(
-    () => datasetSelections.map((selection) => String(selection.path || '').trim()).filter(Boolean),
+    () => datasetSelections
+      .map((selection) => mapWorkspacePathToContainer(selection.path))
+      .filter(Boolean),
     [datasetSelections]
   );
+  const rltDataValidationEnabled = Boolean(isRltStage2Selection && datasetPaths.length &&
+    !interactionLocked && !isConversionRunning && isActive &&
+    (effectiveRltInitializationMode === 'new'
+      ? effectiveRltTokenSource && effectiveRltGrootCheckpoint : effectiveRltBundlePath));
+  const rltDataValidation = useRLTDataValidation({
+    initialization_mode: effectiveRltInitializationMode,
+    training_phase: rltTrainingPhase,
+    actor_warmup_data_scope: rltActorWarmupDataScope,
+    dataset_paths: datasetPaths,
+    groot_checkpoint: effectiveRltInitializationMode === 'new' ? effectiveRltGrootCheckpoint : '',
+    expected_groot_checkpoint: effectiveRltInitializationMode === 'resume' ? selectedRltGrootCheckpoint : '',
+    rl_token_encoder_path: effectiveRltInitializationMode === 'new' ? effectiveRltTokenSource : '',
+    rlt_bundle_path: effectiveRltInitializationMode === 'resume' ? effectiveRltBundlePath : '',
+    replay_bundle_path: mapWorkspacePathToContainer(rltReplayBundlePath),
+  }, rltDataValidationEnabled);
   const selectedDatasetVersionInvalid = datasetSelections.some(
-    (selection) => selection.version && selection.version !== 'v3.0'
+    (selection) => selection.version && !['v2.1', 'v3.0'].includes(selection.version)
   );
   const flowTaskInstruction = useMemo(() => {
     const instructions = inferenceTaskInfo?.taskInstruction;
@@ -2645,7 +2875,11 @@ export default function OfflineRLTrainingSection({
             artifactPath &&
             seedBundlePath &&
             grootCheckpoint &&
-            normalizeContractPath(grootCheckpoint) === normalizeContractPath(actCheckpoint)
+            (
+              !selectedRltGrootCheckpoint ||
+              mapWorkspacePathToContainer(normalizeContractPath(grootCheckpoint)) ===
+                selectedRltGrootCheckpoint
+            )
           ) {
             setRltTokenSource(artifactPath);
             setRltSeedBundlePath(seedBundlePath);
@@ -2669,6 +2903,7 @@ export default function OfflineRLTrainingSection({
     actCheckpoint,
     hasCompatibleRltSeed,
     isRltStage2Selection,
+    selectedRltGrootCheckpoint,
     useInferenceRltBundle,
   ]);
 
@@ -2681,6 +2916,13 @@ export default function OfflineRLTrainingSection({
     const reportedSteps = Number(statusValue(jobStatus, 'total_steps', 'steps'));
     const reportedBatchSize = Number(jobStatus?.batch_size);
     const reportedSaveFreq = Number(jobStatus?.save_freq);
+    if (RUNNING_STATUSES.has(normalizedStatus) && jobStatus?.training_phase) {
+      setRltTrainingPhase(jobStatus.training_phase);
+      setRltInitializationMode(jobStatus.initialization_mode);
+      if (['all', 'success_only'].includes(jobStatus.actor_warmup_data_scope)) {
+        setRltActorWarmupDataScope(jobStatus.actor_warmup_data_scope);
+      }
+    }
     if (Number.isInteger(reportedSteps) && reportedSteps >= 1 && reportedSteps <= 1000000) {
       setRltStage2Steps(String(reportedSteps));
     }
@@ -2776,8 +3018,17 @@ export default function OfflineRLTrainingSection({
   }, [normalizedStatus]);
 
   useEffect(() => {
-    if (onRunningChange) onRunningChange(interactionLocked || warmupIsRunning);
-  }, [interactionLocked, onRunningChange, warmupIsRunning]);
+    if (!RUNNING_STATUSES.has(normalizedReplayPreparationStatus)) {
+      setIsPreparingRltReplay(false);
+      setIsStoppingRltReplay(false);
+    }
+  }, [normalizedReplayPreparationStatus]);
+
+  useEffect(() => {
+    if (onRunningChange) {
+      onRunningChange(interactionLocked || warmupIsRunning || replayPreparationRunning);
+    }
+  }, [interactionLocked, onRunningChange, replayPreparationRunning, warmupIsRunning]);
 
   useEffect(() => {
     if (normalizedStatus === lastAnnouncedStatus.current) return;
@@ -2807,6 +3058,26 @@ export default function OfflineRLTrainingSection({
     normalizedStatus,
   ]);
 
+  useEffect(() => {
+    if (
+      normalizedReplayPreparationStatus ===
+      lastAnnouncedReplayPreparationStatus.current
+    ) return;
+    if (normalizedReplayPreparationStatus === 'completed') {
+      toast.success('Stage 2 replay preparation completed');
+      setRltReplayBundlePath('');
+    }
+    if (['failed', 'error'].includes(normalizedReplayPreparationStatus)) {
+      toast.error(
+        rltReplayPreparationStatus?.message || 'Stage 2 replay preparation failed'
+      );
+    }
+    if (normalizedReplayPreparationStatus === 'stopped') {
+      toast.success('Stage 2 replay preparation stopped');
+    }
+    lastAnnouncedReplayPreparationStatus.current = normalizedReplayPreparationStatus;
+  }, [normalizedReplayPreparationStatus, rltReplayPreparationStatus?.message]);
+
   const progress = boundedPercentage(
     statusValue(jobStatus, 'percentage', 'progress_percentage', 'progress')
   );
@@ -2825,7 +3096,7 @@ export default function OfflineRLTrainingSection({
   ) ? normalizeContractPath(jobStatus?.groot_checkpoint) : '';
   const rltCandidateMatchesSelectedBase = Boolean(
     rltCandidateBasePolicyPath &&
-    rltCandidateBasePolicyPath === normalizeContractPath(actCheckpoint)
+    rltCandidateBasePolicyPath === normalizeContractPath(effectiveRltGrootCheckpoint)
   );
 
   useEffect(() => {
@@ -2963,7 +3234,7 @@ export default function OfflineRLTrainingSection({
       return '';
     }
     if (isConversionRunning) return 'Wait for dataset conversion to finish';
-    if (!datasetPaths.length) return 'Include at least one LeRobot v3 Data Epoch';
+    if (!datasetPaths.length) return 'Include at least one LeRobot v2.1 or v3.0 Data Epoch';
     if (selectedDatasetVersionInvalid) {
       const trainingLabel = isImitationLearning
         ? (isRltStage1Selection
@@ -2972,9 +3243,13 @@ export default function OfflineRLTrainingSection({
         : (isCriticWarmup
           ? `${isDiffusionCriticWarmup ? 'Diffusion' : 'ACT'} critic warm-up`
           : 'TD3');
-      return `${trainingLabel} requires LeRobot v3.0`;
+      return `${trainingLabel} requires a supported LeRobot v2.1 or v3.0 dataset`;
     }
     if (isRltStage2Selection) {
+      if (rltDataValidation.attempted && !rltDataValidation.ready) {
+        return rltDataValidation.busy ? '데이터 검증이 진행 중입니다.' : 'Dataset에서 데이터 검증을 완료해 주세요.';
+      }
+      if (rltPhaseError) return rltPhaseError;
       if (!isRltStage2BackendReady) {
         return jobStatus?.message || 'RLT Stage 2 backend is not ready';
       }
@@ -2982,9 +3257,14 @@ export default function OfflineRLTrainingSection({
         return 'RLT settings require valid steps, batch size, and save frequency';
       }
       if (effectiveRltInitializationMode === 'new') {
-        if (!actCheckpoint.trim()) return 'Select the frozen GR00T checkpoint';
         if (!effectiveRltTokenSource) {
           return 'Train an RL Token Seed for the selected GR00T first';
+        }
+        if (!effectiveRltGrootCheckpoint) {
+          return 'The RL Token Seed does not report its frozen GR00T checkpoint';
+        }
+        if (!String(rltReplayBundlePath || '').trim() && !selectedReplayAlreadyPrepared && !rltDataValidation.ready) {
+          return 'Prepare Stage 2 replay for the selected datasets, or select a saved replay source bundle';
         }
         return '';
       }
@@ -3064,7 +3344,7 @@ export default function OfflineRLTrainingSection({
     ? jobStatus.dataset_paths.map((path) => String(path || '').trim()).filter(Boolean)
     : [String(jobStatus?.dataset_path || '').trim()].filter(Boolean);
   const completedBaseActCheckpoint = String(jobStatus?.act_checkpoint || '').trim();
-  const selectedActCheckpoint = actCheckpoint.trim();
+  const selectedActCheckpoint = mapWorkspacePathToContainer(actCheckpoint);
   const selectedModelMatchesCompletedLineage = (
     selectedActCheckpoint === completedBaseActCheckpoint ||
     selectedActCheckpoint === modelPath.trim()
@@ -3130,6 +3410,75 @@ export default function OfflineRLTrainingSection({
     : isCriticWarmup ? 'Critic Warm-up'
     : isFlowSdePpo ? 'Flow-SDE PPO' : 'Offline RL';
 
+  const preparedReplayDatasets = Array.isArray(
+    rltReplayPreparationStatus?.resolved_dataset_paths
+  ) ? rltReplayPreparationStatus.resolved_dataset_paths.map(normalizeContractPath) : [];
+  const replayPreparationMatchesSelection = Boolean(
+    preparedReplayDatasets.length === datasetPaths.length &&
+    preparedReplayDatasets.every((path, index) => (
+      path === normalizeContractPath(datasetPaths[index])
+    ))
+  );
+  const selectedReplayAlreadyPrepared = Boolean(
+    normalizedReplayPreparationStatus === 'completed' &&
+    (rltReplayPreparationStatus?.replay_mode || 'legacy') ===
+      (rltTrainingPhase === 'actor_warmup' ? 'tt_rtc_actor' : 'tt_rtc_rl') &&
+    replayPreparationMatchesSelection &&
+    (effectiveRltInitializationMode === 'resume'
+      ? normalizeContractPath(rltReplayPreparationStatus?.rlt_bundle_path) === normalizeContractPath(effectiveRltBundlePath)
+      : normalizeContractPath(rltReplayPreparationStatus?.groot_checkpoint) === normalizeContractPath(effectiveRltGrootCheckpoint) &&
+        normalizeContractPath(rltReplayPreparationStatus?.rl_token_encoder_path) === normalizeContractPath(effectiveRltTokenSource))
+  );
+  const rltReplayPreparationDisabled = Boolean(
+    !isRltStage2Selection ||
+    !datasetPaths.length ||
+    (effectiveRltInitializationMode === 'resume'
+      ? !effectiveRltBundlePath : (!effectiveRltTokenSource || !effectiveRltGrootCheckpoint)) ||
+    !rltReplayPreparationReady ||
+    isRunning ||
+    isStoppingRltReplay ||
+    selectedReplayAlreadyPrepared
+  );
+
+  const handlePrepareRltReplay = async () => {
+    if (rltReplayPreparationDisabled) return;
+    setIsPreparingRltReplay(true);
+    try {
+      const result = await prepareRLTStage2Replay({
+        dataset_paths: datasetPaths,
+        ...(effectiveRltInitializationMode === 'resume'
+          ? { rlt_bundle_path: effectiveRltBundlePath }
+          : { groot_checkpoint: effectiveRltGrootCheckpoint, rl_token_encoder_path: effectiveRltTokenSource }),
+        feature_batch_size: 1,
+        replay_mode: rltTrainingPhase === 'actor_warmup' ? 'tt_rtc_actor' : 'tt_rtc_rl',
+      });
+      setRltReplayPreparationStatus(result || { status: 'running', percentage: 0 });
+      setRltReplayPreparationReady(true);
+      setRltReplayBundlePath('');
+      toast.success('Stage 2 replay preparation started');
+    } catch (error) {
+      toast.error(`Stage 2 replay preparation failed: ${error.message}`);
+      await requestReplayPreparationStatus();
+    } finally {
+      setIsPreparingRltReplay(false);
+    }
+  };
+
+  const handleStopRltReplayPreparation = async () => {
+    const jobId = String(rltReplayPreparationStatus?.job_id || '').trim();
+    if (!jobId || isStoppingRltReplay) return;
+    setIsStoppingRltReplay(true);
+    try {
+      const result = await stopRLTStage2Replay(jobId);
+      setRltReplayPreparationStatus(result || rltReplayPreparationStatus);
+      toast.success('Stopping Stage 2 replay preparation');
+    } catch (error) {
+      toast.error(`Stage 2 replay stop failed: ${error.message}`);
+    } finally {
+      setIsStoppingRltReplay(false);
+    }
+  };
+
   const handleStart = async () => {
     const validationError = validateRequest();
     if (validationError) {
@@ -3187,10 +3536,14 @@ export default function OfflineRLTrainingSection({
             }))
         : isRltStage2Selection
           ? await startRLTStage2Training({
+            ...(rltDataValidation.ready ? { data_validation_id: rltDataValidation.result.validation_id } : {}),
             initialization_mode: effectiveRltInitializationMode,
+            replay_bundle_path: mapWorkspacePathToContainer(rltReplayBundlePath),
+            training_phase: rltTrainingPhase,
+            actor_warmup_data_scope: rltActorWarmupDataScope,
             dataset_paths: datasetPaths,
             groot_checkpoint: effectiveRltInitializationMode === 'new'
-              ? selectedActCheckpoint
+              ? effectiveRltGrootCheckpoint
               : '',
             ...(effectiveRltInitializationMode === 'resume'
               ? { expected_groot_checkpoint: selectedActCheckpoint }
@@ -3380,11 +3733,12 @@ export default function OfflineRLTrainingSection({
       : isRltStage2Selection
         ? (
           isRltStage2BackendReady &&
+          !rltPhaseError &&
           rltStage2ConfigValid &&
           Boolean(datasetPaths.length) &&
           (
             effectiveRltInitializationMode === 'new'
-              ? Boolean(actCheckpoint.trim()) && Boolean(effectiveRltTokenSource)
+              ? Boolean(effectiveRltGrootCheckpoint) && Boolean(effectiveRltTokenSource)
               : effectiveRltInitializationMode === 'resume' &&
                 Boolean(effectiveRltBundlePath)
           )
@@ -3400,16 +3754,21 @@ export default function OfflineRLTrainingSection({
   if (!isFlowSdePpo) {
     addCheck('Dataset', datasetPaths.length && !selectedDatasetVersionInvalid,
       !datasetPaths.length ? 'Not selected' : selectedDatasetVersionInvalid ? 'Version mismatch' : `${datasetPaths.length} selected`,
-      'Replay Buffer → LeRobot Dataset: select and deploy at least one LeRobot v3.0 Data Epoch. File contents and outcome labels are verified by the training backend.');
+      'Replay Buffer → LeRobot Dataset: select at least one LeRobot v2.1 or v3.0 Data Epoch. The backend converts v2.1 into a cached v3-compatible training copy and verifies the dataset contract.');
   }
   if (!isFlowSdePpo && (!isRltStage2Selection || effectiveRltInitializationMode !== 'resume')) {
-    addCheck('Model', actCheckpoint.trim() || optionalInitialModel,
-      actCheckpoint.trim() ? 'Selected' : optionalInitialModel ? 'New policy' : 'Not selected',
-      actCheckpoint.trim()
-        ? `Configured path: ${actCheckpoint.trim()}. This indicates selection, not checkpoint compatibility validation.`
+    const configuredModelPath = isRltStage2Selection
+      ? effectiveRltGrootCheckpoint
+      : actCheckpoint.trim();
+    addCheck('Model', configuredModelPath || optionalInitialModel,
+      configuredModelPath ? (actCheckpoint.trim() ? 'Selected' : 'From RLT Seed') : optionalInitialModel ? 'New policy' : 'Not selected',
+      configuredModelPath
+        ? `Configured path: ${configuredModelPath}. This indicates selection, not checkpoint compatibility validation.`
         : optionalInitialModel
           ? 'IL can create a new policy without an initial checkpoint. Select a model in Inference Settings → Workspace Paths to fine-tune an existing policy.'
-          : 'Select the policy checkpoint in Inference Settings → Workspace Paths → Model.');
+          : isRltStage2Selection
+            ? 'Complete RL Token Stage 1 first, or select the matching GR00T policy in Inference Settings.'
+            : 'Select the policy checkpoint in Inference Settings → Workspace Paths → Model.');
   }
   if (isActCriticWarmup || (!isImitationLearning && !isCriticWarmup && !isFlowSdePpo && !isRltStage2Selection)) {
     addCheck('Robot', robotType?.trim(), robotType?.trim() || 'Not selected',
@@ -3512,8 +3871,21 @@ export default function OfflineRLTrainingSection({
         rltStage1SaveFreq={rltStage1SaveFreq}
         setRltStage1SaveFreq={setRltStage1SaveFreq}
         rltSourceMode={effectiveRltInitializationMode}
+        setRltSourceMode={setRltInitializationMode}
+        rltReplayBundlePath={rltReplayBundlePath}
+        onRltReplayBundlePathChange={setRltReplayBundlePath}
+        rltReplayPreparationStatus={rltReplayPreparationStatus}
+        rltReplayPreparationRunning={replayPreparationRunning}
+        rltReplayPreparationDisabled={rltReplayPreparationDisabled}
+        onPrepareRltReplay={handlePrepareRltReplay}
+        onStopRltReplayPreparation={handleStopRltReplayPreparation}
+        rltTrainingPhase={rltTrainingPhase}
+        rltActorWarmupDataScope={rltActorWarmupDataScope}
+        setRltTrainingPhase={setRltTrainingPhase}
+        setRltActorWarmupDataScope={setRltActorWarmupDataScope}
+        rltPhaseError={rltPhaseError}
+        rltDataValidation={{ ...rltDataValidation, disabled: !rltDataValidationEnabled }}
         rltSourcePath={effectiveRltSourcePath}
-        rltCandidateBundlePath={rltCandidateBundlePath}
         rltStage2Steps={rltStage2Steps}
         setRltStage2Steps={setRltStage2Steps}
         rltStage2BatchSize={rltStage2BatchSize}

@@ -6,7 +6,9 @@ import {
   getInferenceAccelerationFields,
   getInferenceActionRequestMode,
   getInferenceTaskTags,
+  getRecordInferenceMode,
   getRecordCommandServiceTimeoutMs,
+  buildInitialPoseSyncTaskInfo,
   isInferenceCommandRequest,
   normalizeEpisodeOutcome,
   transformReplayDataResult,
@@ -26,6 +28,33 @@ describe('command task-info source', () => {
   });
 });
 
+describe('initial pose sync task info', () => {
+  test('serializes opt-in and minimum duration', () => {
+    expect(buildInitialPoseSyncTaskInfo({
+      initialPoseSync: true,
+      initialPoseSyncDurationS: 3.5,
+    })).toEqual({
+      initial_pose_sync: true,
+      initial_pose_sync_duration_s: 3.5,
+    });
+  });
+});
+
+describe('inference recording mode', () => {
+  test('forces recording metadata only for a real-robot intervention', () => {
+    expect(getRecordInferenceMode(
+      { recordInferenceMode: false },
+      'robot',
+      { forceInferenceRecording: true }
+    )).toBe(true);
+    expect(getRecordInferenceMode(
+      { recordInferenceMode: false },
+      'simulation',
+      { forceInferenceRecording: true }
+    )).toBe(false);
+  });
+});
+
 describe('inference task tags', () => {
   test('round-trips the selected policy type without a ROS interface change', () => {
     expect(getInferenceTaskTags(
@@ -40,6 +69,13 @@ describe('inference task tags', () => {
   test('omits an empty policy type for legacy callers', () => {
     expect(getInferenceTaskTags({}, 'simulation')).toEqual([
       'inference_mode:simulation',
+    ]);
+  });
+
+  test('marks Total Record as one continuous recording scope', () => {
+    expect(getInferenceTaskTags({}, 'robot', 'total')).toEqual([
+      'inference_mode:robot',
+      'recording_source:total',
     ]);
   });
 });
@@ -157,6 +193,18 @@ describe('RLT action-policy command fields', () => {
       rlt_bundle_path: '/workspace/checkpoint/rlt/showroom_bundle',
       rlt_robot_override: true,
       action_policy_mode: 'rlt',
+    });
+  });
+
+  test('normalizes an enabled RLT toggle without a bundle to a base-only deploy', () => {
+    expect(getActionPolicyCommandFields({
+      ...taskInfo,
+      rltBundlePath: ' ',
+    }, 'start_inference')).toEqual({
+      rlt_enabled: false,
+      rlt_bundle_path: '',
+      rlt_robot_override: false,
+      action_policy_mode: 'base',
     });
   });
 });

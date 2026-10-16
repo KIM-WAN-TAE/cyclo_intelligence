@@ -68,6 +68,14 @@ string action_policy_mode
 # SET_ACTION_POLICY-only operator acknowledgement for an unqualified RLT
 # bundle on a physical robot. It is never inferred from publish_to_robot.
 bool rlt_robot_override
+# Real-robot START only. The duration is a minimum; runtime extends it when
+# needed to respect INITIAL_POSE_SYNC_MAX_VELOCITY_RAD_S (default 0.25 rad/s).
+bool initial_pose_sync
+float64 initial_pose_sync_duration_s
+# Internal routing handshake. When true, the first START only publishes the
+# target; a second START begins the sync clock after an external arbiter has
+# forwarded that target. Normal/direct clients leave this false.
+bool initial_pose_sync_defer_activation
 ---
 bool success
 string message
@@ -75,3 +83,5 @@ string message
 # modality_config (e.g. ["arm_left", "arm_right", "gripper"]). Main uses this
 # order when publishing a flat action vector through RobotClient.
 string[] action_keys
+# Effective duration returned by START/RESUME when initial pose sync starts.
+float64 initial_pose_sync_duration_s

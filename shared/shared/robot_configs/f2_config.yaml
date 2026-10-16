@@ -3,6 +3,10 @@ orchestrator:
     f2:
       robot_name: "FFW F2"
       urdf_path: urdf/ffw_f2_follower.urdf
+      joystick:
+        trigger_topic: /leader/joystick_controller/tact_trigger
+        middle_pedal_topic: /leader/foot_switch/middle_pedal
+        require_middle_pedal: true
 
       # ────────────────────────────────────────────────────────────────
       # Observation — every signal the policy reads from the robot.
@@ -67,7 +71,8 @@ orchestrator:
       # ────────────────────────────────────────────────────────────────
       action:
         arm_left:
-          topic: /leader/joint_trajectory_command_broadcaster_left/joint_trajectory
+          topic: /intervention/policy/arm_left
+          record_topic: /command_source_arbiter/executed/arm_left
           msg_type: trajectory_msgs/msg/JointTrajectory
           joint_names:
             - arm_l_joint1
@@ -79,7 +84,8 @@ orchestrator:
             - arm_l_joint7
             - gripper_l_joint1
         arm_right:
-          topic: /leader/joint_trajectory_command_broadcaster_right/joint_trajectory
+          topic: /intervention/policy/arm_right
+          record_topic: /command_source_arbiter/executed/arm_right
           msg_type: trajectory_msgs/msg/JointTrajectory
           joint_names:
             - arm_r_joint1
@@ -117,6 +123,8 @@ orchestrator:
       recording:
         extra_topics:
           - /tf
+          # Marks the policy/human ownership interval inside one continuous episode.
+          - /leader/intervention_mode
           - /camera_head/camera_head/color/camera_info
           - /camera_left/camera_left/color/camera_info
           - /camera_right/camera_right/color/camera_info

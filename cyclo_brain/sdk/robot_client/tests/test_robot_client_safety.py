@@ -5,6 +5,7 @@
 import importlib.util
 import sys
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -16,6 +17,13 @@ MODULE_PATH = (
     Path(__file__).resolve().parents[1]
     / "robot_client"
     / "robot_client.py"
+)
+MESSAGES_PATH = MODULE_PATH.parent / "messages" / "__init__.py"
+NATIVE_INFERENCE_COMMAND_PATH = (
+    Path(__file__).resolve().parents[4]
+    / "interfaces"
+    / "srv"
+    / "InferenceCommand.srv"
 )
 
 
@@ -56,6 +64,18 @@ robot_client_module = _load_robot_client_module()
 RobotClient = robot_client_module.RobotClient
 
 
+def _definition_fields(text):
+    fields = []
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or "=" in line:
+            continue
+        parts = line.split()
+        if len(parts) == 2:
+            fields.append(tuple(parts))
+    return fields
+
+
 def _command_client():
     client = RobotClient.__new__(RobotClient)
     # These focused tests bypass __init__; keep __del__ from touching transport.
@@ -81,13 +101,28 @@ def _command_client():
     }
     client._cmd_vel_linear_deadband = 0.0
     client._cmd_vel_angular_deadband = 0.0
+    client._lock = threading.Lock()
+    client._joint_positions_by_name = {"joint_1": 0.0, "joint_2": 0.0}
+    received_at = time.monotonic()
+    client._joint_position_timestamps_by_name = {
+        "joint_1": received_at,
+        "joint_2": received_at,
+    }
+    client._initial_pose_sync_state_max_age_s = 1.0
+    client._initial_pose_sync_max_velocity_rad_s = 0.25
     client._published = []
     client._publish_twist = lambda publisher, values: client._published.append(
         ("twist", publisher, np.asarray(values).copy())
     )
     client._publish_joint_trajectory = (
-        lambda publisher, names, values: client._published.append(
-            ("trajectory", publisher, list(names), np.asarray(values).copy())
+        lambda publisher, names, values, time_from_start_s=0.0: client._published.append(
+            (
+                "trajectory",
+                publisher,
+                list(names),
+                np.asarray(values).copy(),
+                float(time_from_start_s),
+            )
         )
     )
     return client
@@ -113,6 +148,36 @@ def _observation_client():
 
 
 class PublishActionSafetyTest(unittest.TestCase):
+    def test_policy_handoff_ramp_starts_at_feedback_and_respects_velocity(self):
+        client = _command_client()
+        client._joint_positions_by_name = {
+            "joint_1": 0.25,
+            "joint_2": -0.5,
+        }
+
+        ramp, duration = client.build_policy_handoff_ramp(
+            np.array([0.3, -0.2, 0.1, 1.0, 0.0]),
+            sample_hz=10.0,
+        )
+
+        np.testing.assert_allclose(ramp[0], [0.0, 0.0, 0.0, 0.25, -0.5])
+        np.testing.assert_allclose(ramp[-1], [0.3, -0.2, 0.1, 1.0, 0.0])
+        self.assertEqual(duration, 3.0)
+        self.assertLessEqual(
+            np.max(np.abs(np.diff(ramp[:, 3:], axis=0))) * 10.0,
+            0.25 + 1e-12,
+        )
+
+    def test_policy_handoff_rejects_excessive_displacement(self):
+        client = _command_client()
+
+        with self.assertRaisesRegex(RuntimeError, "exceeding"):
+            client.build_policy_handoff_ramp(
+                np.array([0.0, 0.0, 0.0, 1.0, 0.0]),
+                sample_hz=15.0,
+                maximum_duration_s=1.0,
+            )
+
     def test_valid_vector_is_fully_partitioned_and_published(self):
         client = _command_client()
 
@@ -234,6 +299,82 @@ class ObservationFreshnessSafetyTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "max_age_s"):
                     client.validate_observation_freshness(max_age, now_s=100.0)
 
+
+class InitialPoseSyncSafetyTest(unittest.TestCase):
+    def test_minimum_duration_is_used_for_a_near_target(self):
+        client = _command_client()
+
+        duration = client.publish_initial_pose_sync(
+            [9.0, 9.0, 9.0, 0.1, 0.2],
+            minimum_duration_s=5.0,
+        )
+
+        self.assertEqual(duration, 5.0)
+        self.assertEqual(client._published[0][0], "twist")
+        self.assertEqual(client._published[1][0], "trajectory")
+        self.assertEqual(client._published[1][4], 5.0)
+
+    def test_duration_extends_to_respect_joint_velocity_limit(self):
+        client = _command_client()
+
+        duration = client.publish_initial_pose_sync(
+            [9.0, 9.0, 9.0, 2.0, -1.0],
+            minimum_duration_s=2.0,
+        )
+
+        self.assertEqual(duration, 8.0)
+        self.assertEqual(client._published[1][4], 8.0)
+
+    def test_required_duration_above_safety_limit_fails_before_publish(self):
+        client = _command_client()
+
+        with self.assertRaisesRegex(RuntimeError, "exceeding the 60.000s"):
+            client.publish_initial_pose_sync(
+                [0.0, 0.0, 0.0, 16.0, 0.0],
+                minimum_duration_s=1.0,
+            )
+
+        self.assertEqual(client._published, [])
+
+    def test_stale_joint_state_fails_before_twist_or_position_publish(self):
+        client = _command_client()
+        stale_at = time.monotonic() - 1.1
+        client._joint_position_timestamps_by_name = {
+            "joint_1": stale_at,
+            "joint_2": stale_at,
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "current joint state stale"):
+            client.publish_initial_pose_sync(
+                [1.0, 2.0, 3.0, 0.0, 0.0],
+                minimum_duration_s=5.0,
+            )
+
+        self.assertEqual(client._published, [])
+
+
+class InferenceCommandDefinitionTest(unittest.TestCase):
+    def test_embedded_service_fields_match_native_definition(self):
+        spec = importlib.util.spec_from_file_location(
+            "robot_client_message_definitions_test_target",
+            MESSAGES_PATH,
+        )
+        messages = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(messages)
+        native_request, native_response = (
+            NATIVE_INFERENCE_COMMAND_PATH.read_text(encoding="utf-8").split(
+                "---", 1
+            )
+        )
+
+        self.assertEqual(
+            _definition_fields(messages.INFERENCE_COMMAND_REQUEST_DEF),
+            _definition_fields(native_request),
+        )
+        self.assertEqual(
+            _definition_fields(messages.INFERENCE_COMMAND_RESPONSE_DEF),
+            _definition_fields(native_response),
+        )
 
 if __name__ == "__main__":
     unittest.main()

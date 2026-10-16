@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
 import gc
+import hashlib
+import json
 import math
 from pathlib import Path
 import random
@@ -58,6 +60,18 @@ from .rlt_stage2_dataset import (
     materialize_rlt_stage2_replay,
     open_rlt_stage2_source,
 )
+from .rlt_training_contract import (
+    ACTOR_WARMUP_DATA_SCOPES,
+    TRAINING_PHASES,
+    validate_actor_warmup_data_scope,
+    validate_training_request,
+)
+from .rlt_saved_replay import load_saved_replay, has_fresh_tt_replay
+
+from .rlt_shadow_evaluation import (
+    evaluate_replay_shadow,
+    write_shadow_evaluation,
+)
 
 
 def _seed(value: str) -> int:
@@ -93,6 +107,55 @@ def _sample_indices(
             pending.extend(torch.randperm(sample_count, generator=generator).tolist())
         yield pending[:batch_size]
         del pending[:batch_size]
+
+
+def _training_sample_pool(
+    replay: Any,
+    *,
+    training_phase: str,
+    actor_warmup_data_scope: str,
+) -> tuple[tuple[int, ...], dict[str, Any] | None]:
+    """Resolve phase-specific rows without mutating the immutable replay."""
+    validate_actor_warmup_data_scope(training_phase, actor_warmup_data_scope)
+    replay_count = len(replay)
+    if training_phase != "actor_warmup":
+        if replay.metadata.get("replay_role") == "tt_rtc_actor/v1":
+            raise ValueError("TT-RTC Actor-only replay cannot train Critic/RL; delayed transitions are required")
+        return tuple(range(replay_count)), None
+
+    if actor_warmup_data_scope == "all":
+        indices = tuple(range(replay_count))
+    else:
+        provenance = replay.metadata.get("row_provenance")
+        if not isinstance(provenance, list) or len(provenance) != replay_count:
+            raise ValueError(
+                "Success-only Actor warmup requires row_provenance for every replay transition"
+            )
+        indices_list: list[int] = []
+        for index, row in enumerate(provenance):
+            if not isinstance(row, Mapping) or type(row.get("episode_success")) is not bool:
+                raise ValueError(
+                    "Success-only Actor warmup requires boolean episode_success provenance"
+                )
+            if row["episode_success"]:
+                indices_list.append(index)
+        indices = tuple(indices_list)
+        if not indices:
+            raise ValueError("Success-only Actor warmup found no successful transitions")
+
+    if replay.metadata.get("replay_role") in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"}:
+        indices = tuple(i for i in indices if bool(replay.tensors["imitation_mask"][i].any()))
+        if not indices:
+            raise ValueError("Actor warmup found no human action targets in TT-RTC replay")
+    encoded_indices = json.dumps(indices, separators=(",", ":")).encode("utf-8")
+    record = {
+        **({"target_source": "human"} if replay.metadata.get("replay_role") in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"} else {}),
+        "scope": actor_warmup_data_scope,
+        "replay_transition_count": replay_count,
+        "eligible_transition_count": len(indices),
+        "eligible_indices_sha256": hashlib.sha256(encoded_indices).hexdigest(),
+    }
+    return indices, record
 
 
 def _spec_from_encoder(
@@ -274,6 +337,11 @@ def _materialize(
 
 
 def run(args: argparse.Namespace) -> int:
+    validate_training_request(args.training_phase, args.initialization_mode)
+    validate_actor_warmup_data_scope(
+        args.training_phase,
+        args.actor_warmup_data_scope,
+    )
     random.seed(args.seed)
     np.random.seed(args.seed % (2**32))
     torch.manual_seed(args.seed)
@@ -319,7 +387,8 @@ def run(args: argparse.Namespace) -> int:
         overlap_description="an input",
     )
     provenance = build_groot_rlt_provenance(checkpoint)
-    sources = _load_sources(dataset_roots, dataset_config, provenance.action_dim)
+    # Saved replay owns exact tokens, states and selected ten-action references.
+    # No VLA/encoder extraction or silent fallback is permitted.
     checkpoint_fingerprint = provenance.checkpoint_fingerprint
     encoder_cpu = load_frozen_rl_token_encoder(encoder_path, device="cpu")
     _validate_encoder_checkpoint_identity(encoder_cpu, provenance)
@@ -348,6 +417,9 @@ def run(args: argparse.Namespace) -> int:
         ):
             raise ValueError("RLT resume action Hz disagrees with replay")
     representation_fingerprint = encoder_cpu.representation_contract_fingerprint
+    resume_mlp_normalization = (
+        initial_run.learner.config.mlp_normalization if initial_run is not None else None
+    )
     del encoder_cpu
     if initial_run is not None:
         del initial_run
@@ -372,22 +444,66 @@ def run(args: argparse.Namespace) -> int:
                 "stride": dataset_config.stride,
                 "discount": dataset_config.discount,
             },
-            "message": "Preparing frozen GR00T replay features",
+            "training_phase": args.training_phase,
+            "message": "Loading saved RLT replay inputs (no VLA inference)",
         }
     )
-    replay = _materialize(
-        checkpoint=checkpoint,
-        encoder_path=encoder_path,
-        sources=sources,
-        spec=spec,
-        output=output,
-        dataset_config=dataset_config,
-        feature_batch_size=args.feature_batch_size,
-        reference_seed=args.seed,
-        device=args.device,
-        total_steps=args.steps,
-        started=started,
+    replay_source = args.replay_bundle
+    if not replay_source and args.initialization_mode == "resume" and not has_fresh_tt_replay(dataset_roots, args.training_phase):
+        replay_source = args.rlt_bundle
+    replay = load_saved_replay(
+        dataset_roots, spec=spec, output_root=output / "replay_cache",
+        replay_bundle=replay_source, training_phase=args.training_phase,
+        allow_stale_replay=args.allow_stale_replay,
     )
+    mlp_normalization = None
+    if args.training_phase == "actor_warmup" and (
+        args.initialization_mode == "new" or resume_mlp_normalization is not None
+    ):
+        from .rlt_mlp_replay import prepare_mlp_replay
+        replay, mlp_normalization = prepare_mlp_replay(
+            replay, checkpoint, output_root=output / "replay_cache",
+            expected_normalization=resume_mlp_normalization,
+        )
+        json_line({"event": "mlp_normalization", "normalization": mlp_normalization,
+                   "synthetic_hold_count": replay.metadata.get("synthetic_hold_count", 0)})
+    elif resume_mlp_normalization is not None:
+        from .rlt_mlp_replay import prepare_mlp_transition_replay
+
+        replay, mlp_normalization = prepare_mlp_transition_replay(
+            replay,
+            output_root=output / "replay_cache",
+            expected_normalization=resume_mlp_normalization,
+        )
+        json_line(
+            {
+                "event": "mlp_normalization",
+                "normalization": mlp_normalization,
+                "transition_count": len(replay),
+                "message": "Converted real Critic/RL transitions to the resumed Actor MLP coordinates",
+            }
+        )
+    sample_pool, actor_warmup_data = _training_sample_pool(
+        replay,
+        training_phase=args.training_phase,
+        actor_warmup_data_scope=args.actor_warmup_data_scope,
+    )
+    (output / "training_request.json").write_text(json.dumps({
+        "phase_contract_version": 2, "training_phase": args.training_phase,
+        "actor_warmup_data_scope": args.actor_warmup_data_scope,
+        "actor_warmup_data": actor_warmup_data,
+        "actor_warmup_target": "executed_actions",
+        "replay_role": replay.metadata.get("replay_role", "transition"),
+        "replay_config": replay.metadata.get("config"),
+        "mlp_normalization": mlp_normalization,
+        "terminal_hold_policy": replay.metadata.get("terminal_hold_policy"),
+        "actor_rl_success_target": "executed_actions",
+        "actor_rl_failure_target": "none",
+        "actor_rl_objective": "q_plus_success_behavior_cloning/v1",
+        "initialization_mode": args.initialization_mode, "replay_source": "saved",
+        "replay_bundle": replay_source,
+        "steps": args.steps, "reward_contract": replay.metadata["reward_contract"],
+    }, indent=2) + "\n")
 
     if args.initialization_mode == "new":
         stage2 = RLTStage2Run.new(
@@ -396,7 +512,7 @@ def run(args: argparse.Namespace) -> int:
             groot_checkpoint=str(checkpoint),
             groot_checkpoint_fingerprint=checkpoint_fingerprint,
             representation_contract_fingerprint=representation_fingerprint,
-            config=RLTStage2Config(),
+            config=RLTStage2Config(actor_learning_rate=1e-4, mlp_normalization=mlp_normalization),
             random_seed=args.seed,
             device=args.device,
             dtype=torch.float32,
@@ -409,16 +525,19 @@ def run(args: argparse.Namespace) -> int:
             expected_replay_root=bundle / "replay_cache",
         )
 
+    stage2.learner.begin_phase(args.training_phase)
+    if actor_warmup_data is not None:
+        stage2.learner.configure_actor_warmup_data(actor_warmup_data)
     first_cumulative_step = stage2.learner.completed_critic_updates
-    sampling_seed = args.seed + first_cumulative_step
+    sampling_seed = args.seed + first_cumulative_step + stage2.learner.completed_actor_warmup_updates
     if sampling_seed >= 2**63 - 4:
         raise ValueError("RLT Stage 2 sampling seed exceeds the supported range")
     replay_root = output / "replay_cache"
     training_round = build_stage2_training_round(
         replay_root,
         expected_spec_fingerprint=replay.spec_fingerprint,
-        reference_seed=args.seed,
-        feature_batch_size=args.feature_batch_size,
+        reference_seed=replay.metadata["reference_extraction"]["seed"],
+        feature_batch_size=replay.metadata["reference_extraction"]["feature_batch_size"],
         sampling_seed=sampling_seed,
         batch_size=args.batch_size,
         steps=args.steps,
@@ -432,7 +551,7 @@ def run(args: argparse.Namespace) -> int:
     last_actor_loss: float | None = None
     last_critic_loss: float | None = None
     _progress(
-        phase="training_actor_critic",
+        phase=args.training_phase,
         completed_steps=0,
         total_steps=args.steps,
         started=started,
@@ -440,33 +559,34 @@ def run(args: argparse.Namespace) -> int:
         critic_loss=None,
         average_reward=replay.average_reward,
         percentage=20.0,
-        message="Training RLT Action MLP and twin Q critics",
+        message=f"Training RLT {args.training_phase}",
     )
     with tempfile.TemporaryDirectory(prefix=f"cyclo-rlt-stage2-{args.job_id[:12]}-") as recovery:
         recovery_bundle = Path(recovery) / "latest"
         for local_step, indices in enumerate(
             _sample_indices(
-                len(replay),
+                len(sample_pool),
                 args.batch_size,
                 args.steps,
                 seed=sampling_seed,
             ),
             start=1,
         ):
+            replay_indices = [sample_pool[index] for index in indices]
             batch = replay.batch(
-                indices,
+                replay_indices,
                 device=stage2.learner.device,
                 dtype=stage2.learner.dtype,
             )
-            update = stage2.learner.update(batch)
-            last_critic_loss = update.critic_loss
+            update = stage2.learner.update_phase(batch)
+            last_critic_loss = None if args.training_phase == "actor_warmup" else update.critic_loss
             if update.actor_loss is not None:
                 last_actor_loss = update.actor_loss
             if local_step % args.save_freq == 0 and local_step != args.steps:
                 stage2.save(recovery_bundle)
             if local_step % args.progress_interval == 0 or local_step == args.steps:
                 _progress(
-                    phase="training_actor_critic",
+                    phase=args.training_phase,
                     completed_steps=local_step,
                     total_steps=args.steps,
                     started=started,
@@ -475,12 +595,20 @@ def run(args: argparse.Namespace) -> int:
                     average_reward=replay.average_reward,
                     percentage=20.0 + 80.0 * local_step / args.steps,
                     message=(
-                        "Training RLT Action MLP and twin Q critics "
+                        f"Training RLT {args.training_phase} "
                         f"({update.completed_critic_updates} cumulative critic updates)"
                     ),
                 )
 
+        stage2.learner.complete_phase()
         bundle = stage2.save(output)
+
+    shadow_evaluation = evaluate_replay_shadow(
+        stage2.learner.actor,
+        replay,
+        batch_size=max(1, min(256, args.batch_size)),
+    )
+    shadow_evaluation_path = write_shadow_evaluation(bundle, shadow_evaluation)
 
     actor_path = bundle / "artifacts/rlt_actor.pt"
     bundled_encoder = bundle / "artifacts/rl_token_encoder.pt"
@@ -496,6 +624,8 @@ def run(args: argparse.Namespace) -> int:
             "total_steps": args.steps,
             "completed_critic_updates": stage2.learner.completed_critic_updates,
             "completed_actor_updates": stage2.learner.completed_actor_updates,
+            "training_phase": args.training_phase,
+            "phase_state": stage2.learner.state_dict()["phase_state"],
             "percentage": 100.0,
             "actor_loss": last_actor_loss,
             "critic_loss": last_critic_loss,
@@ -504,6 +634,14 @@ def run(args: argparse.Namespace) -> int:
             "encoder_artifact": str(bundled_encoder),
             "checkpoint": str(training_state),
             "bundle_manifest": str(manifest_path),
+            "shadow_evaluation": str(shadow_evaluation_path),
+            "shadow_structural_pass": shadow_evaluation["structural_pass"],
+            "shadow_correction_abs_mean": shadow_evaluation[
+                "correction_abs_mean"
+            ],
+            "shadow_correction_abs_p99": shadow_evaluation[
+                "correction_abs_p99"
+            ],
             "output_dir": str(bundle),
         }
     )
@@ -516,6 +654,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--initialization-mode",
         choices=("new", "resume"),
         required=True,
+    )
+    parser.add_argument("--training-phase", choices=TRAINING_PHASES, required=True)
+    parser.add_argument(
+        "--actor-warmup-data-scope",
+        choices=ACTOR_WARMUP_DATA_SCOPES,
+        default="all",
+    )
+    parser.add_argument("--replay-bundle", help="Existing bundle supplying immutable replay inputs")
+    parser.add_argument(
+        "--allow-stale-replay",
+        action="store_true",
+        help="Allow an explicitly selected replay whose source dataset snapshot changed",
     )
     parser.add_argument("--dataset-root", action="append", required=True)
     parser.add_argument("--groot-checkpoint")

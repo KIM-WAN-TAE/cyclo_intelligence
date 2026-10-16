@@ -67,7 +67,11 @@ string message
 string[] action_keys
 int32 chunk_size
 int32 action_dim
+int32 rtc_min_delay_steps
+int32 rtc_max_delay_steps
+int32 rtc_reference_chunk_size
 float64[] action_list
+float64[] rtc_reference_action_list
 """
 
 
@@ -101,7 +105,11 @@ class EngineCommandResponse:
     action_keys: List[str] = field(default_factory=list)
     chunk_size: int = 0
     action_dim: int = 0
+    rtc_min_delay_steps: int = 0
+    rtc_max_delay_steps: int = 0
+    rtc_reference_chunk_size: int = 0
     action_list: List[float] = field(default_factory=list)
+    rtc_reference_action_list: List[float] = field(default_factory=list)
 
 
 def request_from_message(message: Any) -> EngineCommandRequest:
@@ -142,6 +150,7 @@ def response_from_message(message: Any) -> EngineCommandResponse:
     """Normalize a ROS/Zenoh response object into a dataclass."""
     action_keys = getattr(message, "action_keys", None)
     action_list = getattr(message, "action_list", None)
+    reference_action_list = getattr(message, "rtc_reference_action_list", None)
     return EngineCommandResponse(
         success=bool(getattr(message, "success", False)),
         seq_id=int(getattr(message, "seq_id", 0)),
@@ -149,7 +158,17 @@ def response_from_message(message: Any) -> EngineCommandResponse:
         action_keys=list(action_keys) if action_keys is not None else [],
         chunk_size=int(getattr(message, "chunk_size", 0)),
         action_dim=int(getattr(message, "action_dim", 0)),
+        rtc_min_delay_steps=int(getattr(message, "rtc_min_delay_steps", 0)),
+        rtc_max_delay_steps=int(getattr(message, "rtc_max_delay_steps", 0)),
+        rtc_reference_chunk_size=int(
+            getattr(message, "rtc_reference_chunk_size", 0)
+        ),
         action_list=[float(v) for v in list(action_list)] if action_list is not None else [],
+        rtc_reference_action_list=(
+            [float(v) for v in list(reference_action_list)]
+            if reference_action_list is not None
+            else []
+        ),
     )
 
 
@@ -162,7 +181,14 @@ def response_to_message_kwargs(response: EngineCommandResponse) -> dict:
         "action_keys": list(response.action_keys),
         "chunk_size": int(response.chunk_size),
         "action_dim": int(response.action_dim),
+        "rtc_min_delay_steps": int(response.rtc_min_delay_steps),
+        "rtc_max_delay_steps": int(response.rtc_max_delay_steps),
+        "rtc_reference_chunk_size": int(response.rtc_reference_chunk_size),
         "action_list": np.asarray(response.action_list, dtype=np.float64),
+        "rtc_reference_action_list": np.asarray(
+            response.rtc_reference_action_list,
+            dtype=np.float64,
+        ),
     }
 
 

@@ -1,0 +1,167 @@
+diff --git a/gr00t/configs/model/gr00t_n1d7.py b/gr00t/configs/model/gr00t_n1d7.py
+--- a/gr00t/configs/model/gr00t_n1d7.py
++++ b/gr00t/configs/model/gr00t_n1d7.py
+@@ -115,6 +115,16 @@
+     training_time_rtc_max_delay_steps: int = 0
+     training_time_rtc_action_hz: float = 15.0
+ 
++    # External training profile; keep aliases consistent with Cyclo inference.
++    training_time_rtc: bool = False
++    tt_rtc_min_delay_steps: int = 0
++    tt_rtc_max_delay_steps: int = 6
++    tt_rtc_logical_action_horizon: int = 32
++    tt_rtc_logical_action_dim: int = 16
++    tt_rtc_model_action_horizon: int = 40
++    tt_rtc_model_action_dim: int = 132
++    tt_rtc_min_postfix_steps: int = 26
++
+     # Training parameters
+     tune_projector: bool = True
+     tune_diffusion_model: bool = True
+diff --git a/gr00t/model/gr00t_n1d7/gr00t_n1d7.py b/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
+--- a/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
++++ b/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
+@@ -273,10 +273,38 @@
+             state_features = state_features * (1 - do_dropout)
+ 
+         if bool(getattr(self.config, "training_time_rtc_enabled", False)):
+-            raise RuntimeError(
+-                "TT-RTC fine-tuning is external to cyclo_intelligence; "
+-                "this GR00T image provides TT-RTC inference only"
+-            )
++            from .tt_rtc_training import make_tt_rtc_batch, postfix_loss
++
++            if not self.config.training_time_rtc:
++                raise ValueError("Enable both training_time_rtc and training_time_rtc_enabled")
++            if self.config.training_time_rtc_max_delay_steps != 6:
++                raise ValueError("This training profile supports delay 0..6")
++            actions = action_input.action
++            tt_batch = make_tt_rtc_batch(
++                actions,
++                action_input.action_mask,
++                self.sample_time(actions.shape[0], actions.device, actions.dtype),
++                self.num_timestep_buckets,
++            )
++            pred_actions = self._predict_tt_rtc_velocity(
++                vl_embeds=vl_embeds,
++                state_features=state_features,
++                actions=tt_batch["noisy"],
++                embodiment_id=embodiment_id,
++                backbone_output=backbone_output,
++                action_time_codes=tt_batch["action_codes"],
++                dit_time_codes=tt_batch["dit_codes"],
++            )
++            loss, action_loss = postfix_loss(
++                pred_actions, tt_batch["target_velocity"], tt_batch["postfix_valid"]
++            )
++            return {
++                "loss": loss,
++                "action_loss": action_loss,
++                "action_mask": tt_batch["postfix_valid"],
++                "backbone_features": vl_embeds,
++                "state_features": state_features,
++            }
+ 
+         # Embed noised action trajectory.
+         actions = action_input.action
+diff --git a/gr00t/model/gr00t_n1d7/setup.py b/gr00t/model/gr00t_n1d7/setup.py
+--- a/gr00t/model/gr00t_n1d7/setup.py
++++ b/gr00t/model/gr00t_n1d7/setup.py
+@@ -81,6 +81,20 @@
+         if self.config.training.start_from_checkpoint is not None and not skip_weight_loading:
+             model, loading_info = AutoModel.from_pretrained(
+                 self.config.training.start_from_checkpoint,
++                training_time_rtc=self.config.model.training_time_rtc,
++                training_time_rtc_enabled=self.config.model.training_time_rtc_enabled,
++                training_time_rtc_max_delay_steps=self.config.model.training_time_rtc_max_delay_steps,
++                training_time_rtc_action_hz=self.config.model.training_time_rtc_action_hz,
++                tt_rtc_min_delay_steps=self.config.model.tt_rtc_min_delay_steps,
++                tt_rtc_max_delay_steps=self.config.model.tt_rtc_max_delay_steps,
++                tt_rtc_logical_action_horizon=self.config.model.tt_rtc_logical_action_horizon,
++                tt_rtc_logical_action_dim=self.config.model.tt_rtc_logical_action_dim,
++                tt_rtc_model_action_horizon=self.config.model.tt_rtc_model_action_horizon,
++                tt_rtc_model_action_dim=self.config.model.tt_rtc_model_action_dim,
++                tt_rtc_min_postfix_steps=self.config.model.tt_rtc_min_postfix_steps,
++                num_inference_timesteps=self.config.model.num_inference_timesteps,
++                num_timestep_buckets=self.config.model.num_timestep_buckets,
++                tune_top_llm_layers=self.config.model.tune_top_llm_layers,
+                 tune_llm=self.config.model.tune_llm,
+                 tune_visual=self.config.model.tune_visual,
+                 tune_projector=self.config.model.tune_projector,
+@@ -124,6 +138,14 @@
+                 self.config.model,
+                 transformers_loading_kwargs=self.transformers_loading_kwargs,
+             )
++
++        if self.config.model.training_time_rtc_enabled:
++            if (model.config.action_horizon, model.config.max_action_dim) != (40, 132):
++                raise ValueError("TT-RTC requires an H40/A132 base GR00T checkpoint")
++            if any(p.requires_grad for p in model.backbone.parameters()):
++                raise ValueError("Backbone must be frozen for this TT-RTC-only recipe")
++            if not all(p.requires_grad for p in model.action_head.parameters()):
++                raise ValueError("Action-head weights must be trainable")
+ 
+         logging.debug(f"Model Config: {model.config}")
+         if get_rank() == 0:
+diff --git a/gr00t/model/gr00t_n1d7/tt_rtc_training.py b/gr00t/model/gr00t_n1d7/tt_rtc_training.py
+new file mode 100644
+--- /dev/null
++++ b/gr00t/model/gr00t_n1d7/tt_rtc_training.py
+@@ -0,0 +1,57 @@
++"""Training-only TT-RTC objective for the Cyclo H32/A16 profile."""
++
++import torch
++
++
++def make_tt_rtc_batch(actions, valid, flow_time, num_buckets=1000, *, delays=None, noise=None):
++    """Construct clean-prefix/noisy-postfix inputs in GR00T's native convention."""
++    if tuple(actions.shape[1:]) != (40, 132) or valid.shape != actions.shape:
++        raise ValueError("Expected processor-padded action/action_mask [B,40,132]")
++    if not torch.isfinite(actions).all() or not torch.isfinite(flow_time).all():
++        raise ValueError("Non-finite action or flow time")
++    expected = torch.zeros_like(valid, dtype=torch.bool)
++    expected[:, :32, :16] = True
++    if not torch.equal(valid.bool(), expected):
++        raise ValueError("H32/A16 profile requires exactly 32x16 valid action components")
++    if actions[:, 32:].count_nonzero() or actions[:, :, 16:].count_nonzero():
++        raise ValueError("Processor padding must be zero")
++    batch = actions.shape[0]
++    if flow_time.shape != (batch,) or (flow_time < 0).any() or (flow_time >= 1).any():
++        raise ValueError("Sample ordinary GR00T flow time with shape [B] in [0,1)")
++    if delays is None:
++        delays = torch.randint(0, 7, (batch,), device=actions.device)
++    if delays.shape != (batch,) or delays.dtype != torch.long:
++        raise ValueError("Delays must be int64 [B]")
++    if (delays < 0).any() or (delays > 6).any():
++        raise ValueError("Delay outside 0..6")
++    if noise is None:
++        noise = torch.randn_like(actions)
++    prefix = torch.arange(40, device=actions.device)[None, :] < delays[:, None]
++    tau = flow_time[:, None, None]
++    noisy = (1 - tau) * noise + tau * actions
++    noisy = torch.where(prefix[..., None], actions, noisy)
++    # Quantize in the model compute dtype, exactly as the native training path.
++    state_code = (flow_time * num_buckets).long()
++    action_codes = state_code[:, None].expand(batch, 40).clone()
++    action_codes[prefix] = num_buckets
++    dit_codes = torch.cat([state_code[:, None], action_codes], dim=1)
++    postfix_valid = valid.bool() & ~prefix[..., None]
++    return {
++        "noisy": noisy,
++        "target_velocity": actions - noise,
++        "action_codes": action_codes,
++        "dit_codes": dit_codes,
++        "postfix_valid": postfix_valid,
++        "prefix": prefix,
++        "delays": delays,
++    }
++
++
++def postfix_loss(prediction, target, postfix_valid):
++    """Reduce in FP32; prefix and padded outputs contribute no direct loss."""
++    denominator = postfix_valid.sum()
++    if denominator.item() == 0:
++        raise ValueError("TT-RTC batch has no valid postfix targets")
++    residual = (prediction.float() - target.float()).square()
++    masked = residual.masked_fill(~postfix_valid, 0.0)
++    return masked.sum() / denominator.float(), masked

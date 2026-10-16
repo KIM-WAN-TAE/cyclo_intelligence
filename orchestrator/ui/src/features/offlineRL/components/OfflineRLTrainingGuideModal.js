@@ -248,7 +248,7 @@ const MODEL_GUIDES = {
     ],
     steps: [
       'Select GR00T N1.7 and a compatible base policy path in Inference Settings.',
-      'Convert each replay Data Epoch to v3.0, then deploy the checked v3.0 entry to Training. Existing v2.1 datasets remain supported.',
+      'Select checked LeRobot v2.1 or v3.0 Data Epochs. The supervisor converts v2.1 into a cached v3-compatible training copy before starting any training workflow.',
       'Choose IL → RL Token Training to create the Stage 1 encoder bound to the selected frozen GR00T checkpoint.',
       'Choose RL → RLT. The first round starts New from the compatible Stage 1 encoder; later rounds Resume automatically from the current Inference bundle.',
       'After Stage 2 completes, deploy the candidate bundle and switch between VLA Action and RLT Action through the runtime action router.',

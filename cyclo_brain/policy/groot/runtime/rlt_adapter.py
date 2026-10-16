@@ -9,8 +9,8 @@
 
 The adapter keeps the upstream GR00T package untouched.  It extracts the raw
 Qwen3 token sequence before the action head mutates it, samples the frozen
-GR00T reference chunk once, and decodes the RLT Action MLP result with the
-same checkpoint processor used by normal GR00T inference.
+GR00T reference chunk once, and decodes the RLT Action MLP result with its
+bundle's joint codec (or the checkpoint processor for legacy bundles).
 """
 
 from __future__ import annotations
@@ -189,6 +189,7 @@ class GR00TRLTInferenceAdapter:
         self.recording_context = None
         self.recording_identity = {}
         self._groot_checkpoint_fingerprint = None
+        self._tt_rtc_capability = None
         self._policy_updates = None
         self._policy_request_lock = threading.RLock()
         self._async_training = None
@@ -309,6 +310,8 @@ class GR00TRLTInferenceAdapter:
 
     def set_async_training(self, enabled, *, max_updates=None):
         """Keep learner state; selected datasets, not bundled replay, supply batches."""
+        if enabled and getattr(getattr(self.shadow_policy, 'actor', None), 'mlp_normalization', None) is not None:
+            raise ValueError('MLP joint-normalized bundle offline Critic/RL is supported; Async RL migration is pending')
         if max_updates is not None and (
             isinstance(max_updates, bool) or not isinstance(max_updates, int)
             or not 1 <= max_updates <= 4294967295
@@ -444,21 +447,27 @@ class GR00TRLTInferenceAdapter:
         return is_deployment_qualified(self.qualification)
 
     def require_tt_rtc_capability(self):
-        """Validate the Stage-2 bundle's explicit delayed-reference contract.
+        """Return the GR00T TT-RTC contract bound during policy loading."""
 
-        Existing RLT bundles remain valid for ordinary inference, but are not
-        inferred to support TT-RTC.  A TT-RTC-trained bundle must carry the
-        combined manifest documented in ``docs/TRAINING_TIME_RTC_RLT.md``.
+        if self._tt_rtc_capability is None:
+            raise RuntimeError(
+                "TT-RTC capability was not bound to the RLT adapter during LOAD"
+            )
+        return self._tt_rtc_capability
+
+    def bind_tt_rtc_capability(self, capability):
+        """Validate and bind one GR00T TT-RTC contract to this Stage-2 actor.
+
+        The GR00T checkpoint owns the timing contract while the Stage-2 bundle
+        owns the reference/action dimensions.  Bind the two authenticated
+        runtime contracts directly; older Stage-2 bundles do not need a
+        duplicated TT-RTC manifest inside the bundle.
         """
 
-        from runtime.tt_rtc import load_tt_rtc_capability
+        from runtime.tt_rtc import validate_tt_rtc_rlt_binding
 
-        capability = load_tt_rtc_capability(self.bundle.root, require_rlt=True)
-        rtc = capability.payload["training_time_rtc"]
-        if (rtc["action_horizon"], rtc["action_dimension"]) != (
-            self.spec.reference_horizon, self.spec.action_dim
-        ):
-            raise ValueError("TT-RTC manifest disagrees with RLT bundle reference shape")
+        validate_tt_rtc_rlt_binding(capability, self.spec)
+        self._tt_rtc_capability = capability
         return capability
 
     def _prepare(self, observation: Mapping[str, object]):
@@ -488,19 +497,46 @@ class GR00TRLTInferenceAdapter:
         }
         return collated, batched_states
 
+    def _mlp_inputs(self, proprio, reference, batched_states, prefix=None):
+        from cyclo_brain.algorithm.rl.rlt.normalization import normalize, reference_to_mlp
+        norm = getattr(getattr(self.shadow_policy, 'actor', None), 'mlp_normalization', None)
+        if norm is None:
+            return proprio, reference
+        keys = self.policy.modality_configs['state'].modality_keys
+        raw = np.concatenate([np.asarray(batched_states[k], dtype=np.float32)[:, -1, :] for k in keys], axis=-1)
+        if raw.shape != tuple(proprio.shape):
+            raise ValueError('MLP raw state dimensions disagree')
+        if prefix is not None and prefix.shape[1]:
+            self._mlp_hold_left = np.asarray(prefix[:, -1, :7], dtype=np.float32).copy()
+        elif not hasattr(self, '_mlp_hold_left'):
+            self._mlp_hold_left = raw[:, :7].copy()
+        return (torch.from_numpy(normalize(raw, norm, 'state')).to(proprio),
+                torch.from_numpy(reference_to_mlp(reference.float().cpu().numpy(), norm)).to(reference))
+
     def _decode_candidate(
         self,
         candidate: Tensor,
         batched_states: Mapping[str, np.ndarray],
+        *, apply_fixed: bool = True,
     ) -> dict[str, np.ndarray]:
         if not bool(torch.isfinite(candidate).all()):
             raise FloatingPointError("RLT Action MLP returned non-finite actions")
 
-        decoded = self.policy.processor.decode_action(
-            candidate.float().cpu().numpy(),
-            self.policy.embodiment_tag,
-            batched_states,
-        )
+        norm = getattr(getattr(self.shadow_policy, 'actor', None), 'mlp_normalization', None)
+        if norm is None:
+            decoded = self.policy.processor.decode_action(
+                candidate.float().cpu().numpy(), self.policy.embodiment_tag, batched_states,
+            )
+        else:
+            from cyclo_brain.algorithm.rl.rlt.normalization import denormalize, apply_fixed_actions
+            from .rlt_provenance import rlt_action_group_names
+            values = denormalize(candidate.float().cpu().numpy(), norm)
+            if apply_fixed:
+                values = apply_fixed_actions(values, norm, self._mlp_hold_left)
+            decoded = {}; offset = 0
+            for key, names in rlt_action_group_names(self.spec.action_dim).items():
+                decoded[key] = values[..., offset:offset + len(names)]
+                offset += len(names)
         physical = {
             key: np.asarray(value, dtype=np.float32)
             for key, value in decoded.items()
@@ -681,6 +717,7 @@ class GR00TRLTInferenceAdapter:
                 f"match {expected_reference}"
             )
 
+        proprio, reference = self._mlp_inputs(proprio, reference, batched_states)
         output = self.shadow_policy(
             tokens,
             token_valid,
@@ -715,7 +752,7 @@ class GR00TRLTInferenceAdapter:
         delay_steps: int,
         action_horizon: int,
         capture_context: bool = False,
-    ) -> dict[str, np.ndarray]:
+    ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, np.ndarray]]]:
         """Run RLT from an explicitly prefix-conditioned GR00T context.
 
         The upstream policy owns physical-to-normalized conversion and the
@@ -783,6 +820,7 @@ class GR00TRLTInferenceAdapter:
             delay_steps=delay_steps,
         )
 
+        proprio, reference = self._mlp_inputs(proprio, reference, batched_states, prefix)
         output = self.shadow_policy(
             tokens,
             token_valid,
@@ -793,7 +831,13 @@ class GR00TRLTInferenceAdapter:
         )
         if capture_context:
             self._capture_context(output, proprio, reference)
-        return self._decode_candidate(output.action_mean, batched_states)
+        action = self._decode_candidate(output.action_mean, batched_states)
+        reference_action = self._decode_candidate(
+            output.reference_prefix,
+            batched_states,
+            apply_fixed=False,
+        )
+        return action, {"tt_rtc_vla_reference_action": reference_action}
 
 
 class GR00TRLTTokenExtractor:

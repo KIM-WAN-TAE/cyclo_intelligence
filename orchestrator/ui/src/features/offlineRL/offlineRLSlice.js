@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 
 import { createSlice } from '@reduxjs/toolkit';
+import { mapWorkspacePathToContainer } from '../../utils/workspacePath';
 
 const initialState = {
   datasetPath: '',
@@ -25,7 +26,7 @@ const initialState = {
 function normalizeDatasetSelection(item) {
   const rawEpoch = item?.dataEpoch == null ? Number.NaN : Number(item.dataEpoch);
   return {
-    path: String(item?.path || ''),
+    path: mapWorkspacePathToContainer(item?.path),
     version: String(item?.version || ''),
     dataEpoch: Number.isInteger(rawEpoch) && rawEpoch >= 0 ? rawEpoch : null,
     dataEpochProvenance: item?.dataEpochProvenance || null,

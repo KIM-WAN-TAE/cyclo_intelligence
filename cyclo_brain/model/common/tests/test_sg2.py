@@ -10,6 +10,7 @@ from cyclo_brain.model.common.sg2 import (
     MULTI_TASK_DIT_STATE_DIM,
     RLT_ACTION_DIM,
     RLT_ACTION_HORIZON,
+    RLT_REFERENCE_OFFSET_STEPS,
     RLT_DROPPED_RECORDER_INDICES,
     RLT_DROPPED_RECORDER_NAMES,
     RLT_SELECTED_RECORDER_INDICES,
@@ -65,3 +66,4 @@ def test_model_horizons_are_not_conflated() -> None:
     assert MULTI_TASK_DIT_ACTION_HORIZON == 16
     assert GROOT_REFERENCE_ACTION_HORIZON == 16
     assert RLT_ACTION_HORIZON == 10
+    assert RLT_REFERENCE_OFFSET_STEPS == 6

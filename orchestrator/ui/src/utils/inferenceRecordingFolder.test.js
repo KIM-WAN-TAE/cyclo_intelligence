@@ -1,8 +1,13 @@
 import {
   buildInferenceRecordingFolderPath,
+  createRecordRecordingFolder,
+  createNamedRecordingFolder,
   createInferenceRecordingFolder,
   getInferenceRecordingFolderName,
   getInferenceRecordingSessionId,
+  getRecordingDatasetFolderInfo,
+  getRecordingDatasetName,
+  resolveRecordingDatasetFolder,
 } from './inferenceRecordingFolder';
 
 describe('inference recording folder', () => {
@@ -50,5 +55,46 @@ describe('inference recording folder', () => {
     expect(() => buildInferenceRecordingFolderPath('bad..session')).toThrow(
       'Invalid RL recording session ID'
     );
+  });
+
+  test('accepts standard Record datasets directly under rosbag2', () => {
+    const folder =
+      '/workspace/rosbag2/Task_700009_OMX_Insert_F2_Intern_MCAP';
+
+    expect(getRecordingDatasetFolderInfo(folder)).toEqual({
+      folderPath: folder,
+      folderName: 'Task_700009_OMX_Insert_F2_Intern_MCAP',
+      kind: 'record',
+      sessionId: '',
+    });
+    expect(resolveRecordingDatasetFolder(
+      'Task_700009_OMX_Insert_F2_Intern_MCAP'
+    )).toBe(folder);
+  });
+
+  test('turns a user-entered name into a standard Record dataset path', () => {
+    expect(createRecordRecordingFolder('F2 조립 작업', {
+      now: new Date('2026-09-11T08:30:45.123Z'),
+    })).toBe(
+      '/workspace/rosbag2/Task_20260911T083045_123Z_F2_조립_작업_MCAP'
+    );
+  });
+
+  test('maps an inference dataset name to one stable rosbag folder', () => {
+    const folder = createNamedRecordingFolder('F2 조립 작업');
+
+    expect(folder).toBe('/workspace/rosbag2/Task_F2_조립_작업_MCAP');
+    expect(createNamedRecordingFolder('F2 조립 작업')).toBe(folder);
+    expect(getRecordingDatasetName(folder)).toBe('F2_조립_작업');
+    expect(createNamedRecordingFolder('Task_existing_MCAP')).toBe(
+      '/workspace/rosbag2/Task_existing_MCAP'
+    );
+  });
+
+  test('rejects nested and traversal-like Record targets', () => {
+    expect(getRecordingDatasetFolderInfo(
+      '/workspace/rosbag2/archive/Task_700009_record_MCAP'
+    )).toBeNull();
+    expect(() => resolveRecordingDatasetFolder('../escape')).toThrow();
   });
 });

@@ -141,6 +141,27 @@ class ActionChunkProcessorTests(unittest.TestCase):
         self.assertEqual(produced, 10)
         np.testing.assert_allclose(first_new_action, np.asarray([20.0]))
 
+    def test_optional_boundary_blend_uses_smoothstep_and_exactly_rejoins(self) -> None:
+        processor = ActionChunkProcessor(
+            inference_hz=2.0,
+            control_hz=10.0,
+            alignment_mode="none",
+        )
+        processor._last_output_action = np.asarray([0.0])
+        chunk = np.asarray([[10.0], [20.0], [30.0]])
+
+        produced = processor.push_actions(
+            chunk,
+            align=False,
+            boundary_blend_source_steps=2,
+        )
+        actions = np.stack([processor.pop_action() for _ in range(produced)])
+        unblended = processor._interpolate(chunk)
+
+        self.assertEqual(produced, 10)
+        self.assertLess(actions[0, 0], unblended[0, 0])
+        np.testing.assert_allclose(actions[-1], unblended[-1])
+
     def test_late_async_chunk_falls_back_instead_of_dropping_all(self) -> None:
         processor = ActionChunkProcessor(
             inference_hz=15.0,

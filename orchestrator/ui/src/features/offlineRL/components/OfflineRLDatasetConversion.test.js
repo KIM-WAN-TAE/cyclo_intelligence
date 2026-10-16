@@ -129,7 +129,7 @@ test('shows the formats supported by the existing conversion backend', async () 
   expect(screen.getByLabelText('Conversion FPS')).toHaveValue(15);
 });
 
-test('starts verified conversion with post-success MCAP cleanup and selects v3 output', async () => {
+test('starts conversion without mutating the source rosbag2 and selects v3 output', async () => {
   const { store, sendRecordCommand } = renderConversion();
   const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
 
@@ -156,7 +156,7 @@ test('starts verified conversion with post-success MCAP cleanup and selects v3 o
       convertV21: true,
       convertV30: true,
       lerobotOutputRoot: '/workspace/lerobot/round_1/data_epoch_0000',
-      deleteSourceAfterSuccess: true,
+      deleteSourceAfterSuccess: false,
     }));
   });
   expect(screen.getByText('data_epoch_0000')).toBeInTheDocument();
@@ -183,7 +183,11 @@ test('starts verified conversion with post-success MCAP cleanup and selects v3 o
   });
   expect(store.getState().offlineRL.datasetVersion).toBe('v3.0');
   expect(store.getState().offlineRL.convertedDatasetPaths.v21).toContain('_v21');
+  expect(screen.getByText(/source rosbag2 preserved/)).toBeInTheDocument();
   expect(confirmSpy).toHaveBeenCalled();
+  expect(confirmSpy.mock.calls[0][0]).toContain(
+    'Stationary edges are filtered during conversion'
+  );
   confirmSpy.mockRestore();
 });
 

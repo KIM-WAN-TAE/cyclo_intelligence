@@ -368,6 +368,55 @@ class RLTStage2DatasetTests(unittest.TestCase):
         self.assertEqual(rlt_stage2_window_starts(10), (0,))
         self.assertEqual(rlt_stage2_window_starts(11), (0, 1))
         self.assertEqual(rlt_stage2_window_starts(12), (0, 2))
+
+    def test_downsamples_30_hz_source_to_the_15_hz_rlt_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dataset"
+            self._make_dataset(root, fps=30.0)
+            source = RLTStage2LeRobotV21Source(
+                root,
+                parquet_reader=self._parquet_reader,
+                video_reader=self._video_reader,
+            )
+
+            self.assertEqual(source.recorded_fps, 30.0)
+            self.assertEqual(source.fps, 15.0)
+            self.assertEqual(len(source), 13)
+            first = next(source.iter_episodes())
+            self.assertEqual(first.length, 7)
+            self.assertEqual(first.source_frame_indices, (0, 2, 4, 6, 8, 10, 12))
+            np.testing.assert_array_equal(
+                first.action_groups["arm_left"][:, 0],
+                np.arange(0, 13, 2, dtype=np.float32) * 22 + 10000,
+            )
+            batches = list(source.iter_observation_batches(first, (0, 3, 6), 2))
+            self.assertEqual([indices for indices, _ in batches], [(0, 3), (6,)])
+            np.testing.assert_array_equal(
+                batches[0][1]["video"][CAMERA_KEYS[0]][:, 0, 0, 0, 0],
+                np.array([0, 6], dtype=np.uint8),
+            )
+
+    def test_maps_legacy_single_head_video_to_gr00t_left_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dataset"
+            self._make_dataset(root)
+            info_path = root / "meta/info.json"
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            canonical = "observation.images.rgb.cam_left_head"
+            legacy = "observation.images.rgb.cam_head"
+            info["features"][legacy] = info["features"].pop(canonical)
+            info_path.write_text(json.dumps(info), encoding="utf-8")
+            canonical_video = root / "videos/chunk-000" / canonical
+            legacy_video = root / "videos/chunk-000" / legacy
+            canonical_video.rename(legacy_video)
+
+            source = RLTStage2LeRobotV21Source(
+                root,
+                parquet_reader=self._parquet_reader,
+                video_reader=self._video_reader,
+            )
+
+            self.assertEqual(source._camera_features["cam_left_head"], legacy)
         self.assertEqual(rlt_stage2_window_starts(13), (0, 2, 3))
 
     def test_materializes_discounted_terminal_rewards_and_exact_10x19_rows(self) -> None:
@@ -433,6 +482,12 @@ class RLTStage2DatasetTests(unittest.TestCase):
             batch = restored.batch([4, 0], device="cpu")
             batch.validate(_spec())
             self.assertEqual(tuple(batch.reference_actions.shape), (2, 10, 19))
+            torch.testing.assert_close(
+                batch.episode_success,
+                torch.tensor([False, True]),
+                rtol=0.0,
+                atol=0.0,
+            )
 
     def test_dataset_snapshot_changes_when_consumed_content_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

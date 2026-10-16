@@ -48,6 +48,7 @@ import {
   setHFRepoIdDownload,
   setUploadStatus,
   setConversionStatus,
+  setCurationStatus,
 } from '../features/editDataset/editDatasetSlice';
 import HFStatus from '../constants/HFStatus';
 import PageType from '../constants/pageType';
@@ -303,7 +304,13 @@ export function useRosTopicSubscription() {
               recordInferenceMode: Boolean(
                 msg.task_info?.record_inference_mode
               ),
+              tags: Array.isArray(msg.task_info?.tags)
+                ? msg.task_info.tags.map((tag) => String(tag || ''))
+                : [],
               taskNum: msg.task_info?.task_num || '',
+              recordingFolder: String(
+                msg.task_info?.recording_folder || ''
+              ).trim(),
               running: isRunning,
               recordPhase: currentPhase || 0,
               progress: Math.round(encodingProgress),
@@ -374,6 +381,7 @@ export function useRosTopicSubscription() {
       // interfaces/msg/DataOperationStatus.msg.
       const OP_RECORDING = 0;
       const OP_CONVERSION = 1;
+      const OP_CURATION = 4;
       const STATUS_NAMES = {
         0: 'idle',
         1: 'running',
@@ -395,6 +403,19 @@ export function useRosTopicSubscription() {
               recordingOperationStatus: STATUS_NAMES[msg.status] || 'idle',
               recordingOperationStage: msg.stage || '',
               recordingOperationMessage: msg.message || '',
+            })
+          );
+          return;
+        }
+
+        if (msg.operation_type === OP_CURATION) {
+          dispatch(
+            setCurationStatus({
+              status: STATUS_NAMES[msg.status] || 'idle',
+              progress: msg.progress_percentage || 0,
+              stage: msg.stage || '',
+              message: msg.message || '',
+              jobId: msg.job_id || '',
             })
           );
           return;
@@ -560,6 +581,7 @@ export function useRosTopicSubscription() {
     [InferencePhase.LOADING]: 'LOADING',
     [InferencePhase.INFERENCING]: 'INFERENCING',
     [InferencePhase.PAUSED]: 'PAUSED',
+    [InferencePhase.SYNCING]: 'SYNCING',
   }[phase] || 'UNKNOWN'), []);
 
   const subscribeToTrainingStatus = useCallback(async () => {

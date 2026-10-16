@@ -189,6 +189,9 @@ export function ReplayBufferStack({
   onDelete = null,
   deletingIndex = null,
   deleteDisabled = false,
+  onRelabel = null,
+  relabelingIndex = null,
+  relabelDisabled = false,
   onOpen = null,
   datasetLabel = 'MCAP episodes',
   listLabel = 'Replay Buffer episodes',
@@ -440,16 +443,63 @@ export function ReplayBufferStack({
                 <span className="min-w-0 flex-1 truncate font-mono text-[#302d27]" title={`episode_${String(episode.index).padStart(3, '0')}`}>
                   episode_{String(episode.index).padStart(3, '0')}
                 </span>
-                <span className={clsx('shrink-0 rounded-full border px-1.5 py-0.5 text-[12px] font-semibold', style.className)}>
-                  {style.label}
-                </span>
+                {onRelabel && outcomeFilter === 'all' ? (
+                  <div
+                    role="group"
+                    aria-label={`Set episode ${episode.index} outcome`}
+                    className="flex h-7 shrink-0 overflow-hidden rounded-md border border-[#d5cdbf] bg-white"
+                    onClick={(event) => event.stopPropagation()}
+                    onKeyDown={(event) => event.stopPropagation()}
+                  >
+                    {[
+                      ['success', 'Success'],
+                      ['failure', 'Fail'],
+                    ].map(([outcome, label]) => (
+                      <button
+                        key={outcome}
+                        type="button"
+                        aria-label={`Mark episode ${episode.index} as ${label}`}
+                        aria-pressed={episode.outcome === outcome}
+                        disabled={relabelDisabled || relabelingIndex !== null}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (episode.outcome !== outcome) {
+                            onRelabel(episode.index, outcome);
+                          }
+                        }}
+                        className={clsx(
+                          'h-full px-2 text-[11px] font-semibold transition-colors focus-visible:z-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#72917a] disabled:cursor-not-allowed disabled:opacity-50',
+                          outcome === 'failure' && 'border-l border-[#d5cdbf]',
+                          episode.outcome === outcome
+                            ? outcome === 'success'
+                              ? 'bg-[#75957a] text-white'
+                              : 'bg-[#c98278] text-white'
+                            : outcome === 'success'
+                              ? 'text-[#58705d] hover:bg-[#e7efe6]'
+                              : 'text-[#a65f57] hover:bg-[#f5e7e4]'
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span className={clsx('shrink-0 rounded-full border px-1.5 py-0.5 text-[12px] font-semibold', style.className)}>
+                    {style.label}
+                  </span>
+                )}
                 {onOpen && (
-                  <span
-                    className="flex h-6 shrink-0 items-center gap-1 text-[12px] font-medium text-[#5e574d]"
-                    aria-hidden="true"
+                  <button
+                    type="button"
+                    className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#cfc7ba] bg-[#f7f4ee] px-2 text-[12px] font-semibold text-[#4f6654] transition-colors hover:border-[#8da08f] hover:bg-[#eaf0e8] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#72917a]"
+                    aria-label={`View episode ${episode.index} video`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onOpen(episode);
+                    }}
                   >
                     <MdVideocam size={11} aria-hidden="true" /> View
-                  </span>
+                  </button>
                 )}
                 {onDelete && (
                   <button
@@ -514,6 +564,7 @@ export default function OfflineRLReplayBuffer({ isActive = true }) {
   });
   const [loading, setLoading] = useState(false);
   const [deletingIndex, setDeletingIndex] = useState(null);
+  const [relabelingIndex, setRelabelingIndex] = useState(null);
   const [selectedEpisode, setSelectedEpisode] = useState(null);
   const [episodeMediaState, setEpisodeMediaState] = useState({
     media: [],
@@ -655,6 +706,67 @@ export default function OfflineRLReplayBuffer({ isActive = true }) {
     snapshot.path,
   ]);
 
+  const handleRelabel = useCallback(async (episodeIndex, outcome) => {
+    if (
+      relabelingIndex !== null ||
+      deletingIndex !== null ||
+      recordingControl.lifecycleLocked ||
+      !replayPath ||
+      !snapshot.loaded ||
+      snapshot.path !== replayPath ||
+      !['success', 'failure'].includes(outcome)
+    ) {
+      return false;
+    }
+
+    const paddedIndex = String(episodeIndex).padStart(3, '0');
+    setRelabelingIndex(episodeIndex);
+    try {
+      const result = await sendEditDatasetCommand('relabel', {
+        relabelTaskDir: replayPath,
+        relabelEpisodeNums: [episodeIndex],
+        relabelSuccess: outcome === 'success',
+      });
+      if (!result?.success) {
+        throw new Error(result?.message || 'Episode outcome update failed');
+      }
+      setSnapshot((current) => ({
+        ...current,
+        episodes: current.episodes.map((episode) => (
+          episode.index === episodeIndex ? { ...episode, outcome } : episode
+        )),
+        error: '',
+      }));
+      toast.success(
+        `episode_${paddedIndex} marked ${outcome === 'success' ? 'Success' : 'Fail'}`
+      );
+      try {
+        const nextSnapshot = await readReplayBuffer(replayPath);
+        setSnapshot(nextSnapshot);
+      } catch (refreshError) {
+        setSnapshot((current) => ({
+          ...current,
+          error: refreshError?.message || 'Replay Buffer refresh failed',
+        }));
+      }
+      return true;
+    } catch (relabelError) {
+      toast.error(relabelError?.message || 'Episode outcome update failed');
+      return false;
+    } finally {
+      setRelabelingIndex(null);
+    }
+  }, [
+    deletingIndex,
+    readReplayBuffer,
+    recordingControl.lifecycleLocked,
+    relabelingIndex,
+    replayPath,
+    sendEditDatasetCommand,
+    snapshot.loaded,
+    snapshot.path,
+  ]);
+
   const closeEpisodeMedia = useCallback(() => {
     mediaRequestRef.current += 1;
     setSelectedEpisode(null);
@@ -734,7 +846,14 @@ export default function OfflineRLReplayBuffer({ isActive = true }) {
         onOpen={replayPath && getReplayData ? openEpisodeMedia : null}
         onDelete={snapshotMatches && snapshot.loaded ? handleDelete : null}
         deletingIndex={deletingIndex}
-        deleteDisabled={recordingControl.lifecycleLocked}
+        deleteDisabled={
+          recordingControl.lifecycleLocked || relabelingIndex !== null
+        }
+        onRelabel={snapshotMatches && snapshot.loaded ? handleRelabel : null}
+        relabelingIndex={relabelingIndex}
+        relabelDisabled={
+          recordingControl.lifecycleLocked || deletingIndex !== null
+        }
       />
       <OfflineRLEpisodeMediaModal
         open={Boolean(selectedEpisode)}

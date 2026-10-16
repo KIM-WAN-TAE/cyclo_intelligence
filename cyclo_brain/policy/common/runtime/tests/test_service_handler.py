@@ -44,8 +44,9 @@ class FakeControlLoop:
     def configure(self, **kwargs) -> None:
         self.configures.append(kwargs)
 
-    def start(self, publish_to_robot=None) -> None:
+    def start(self, publish_to_robot=None) -> float:
         self.starts.append(publish_to_robot)
+        return 0.0
 
     def set_task_instruction(self, task_instruction: str) -> None:
         self.task_instructions.append(task_instruction)
@@ -61,21 +62,30 @@ class FakeControlLoop:
         )
         return True, f"{action_policy_mode.upper()} action active"
 
-    def pause(self) -> None:
-        pass
+    def pause(self) -> bool:
+        return True
 
-    def stop(self) -> None:
-        pass
+    def stop(self) -> bool:
+        return True
+
+    def initial_pose_sync_hold_required(self) -> bool:
+        return False
 
     def deconfigure(self) -> None:
         pass
 
 
-def make_response(success, message="", action_keys=None):
+def make_response(
+    success,
+    message="",
+    action_keys=None,
+    initial_pose_sync_duration_s=0.0,
+):
     return SimpleNamespace(
         success=success,
         message=message,
         action_keys=list(action_keys or []),
+        initial_pose_sync_duration_s=float(initial_pose_sync_duration_s),
     )
 
 
@@ -151,6 +161,35 @@ class ServiceHandlerPublishModeTests(unittest.TestCase):
         self.assertEqual(loop.configures[-1]["tt_rtc_action_dim"], 16)
         self.assertEqual(loop.configures[-1]["control_hz"], 200.0)
 
+    def test_load_passes_20x16_delay_profile_to_control_loop(self):
+        handler, _session, loop = self._handler()
+        handler._requester.load_policy = lambda _request: SimpleNamespace(
+            success=True,
+            message="loaded",
+            action_keys=["arm_left", "arm_right"],
+            chunk_size=20,
+            action_dim=16,
+            rtc_min_delay_steps=6,
+            rtc_max_delay_steps=8,
+        )
+
+        result = handler.handle(SimpleNamespace(
+            command=CMD_LOAD,
+            model_path="/model",
+            robot_type="f2",
+            task_instruction="drill",
+            action_request_mode="tt_rtc",
+            control_hz=200.0,
+        ))
+
+        self.assertTrue(result.success)
+        config = loop.configures[-1]
+        self.assertEqual((config["tt_rtc_horizon"], config["tt_rtc_action_dim"]), (20, 16))
+        self.assertEqual(
+            (config["tt_rtc_min_delay_steps"], config["tt_rtc_max_delay_steps"]),
+            (6, 8),
+        )
+
     def test_load_configures_robot_publish_when_requested(self) -> None:
         handler, _session, loop = self._handler()
 
@@ -192,6 +231,93 @@ class ServiceHandlerPublishModeTests(unittest.TestCase):
 
         self.assertTrue(response.success)
         self.assertTrue(loop.configures[0]["rlt_enabled"])
+
+    def test_load_configures_initial_pose_sync_minimum_duration(self) -> None:
+        handler, _session, loop = self._handler()
+
+        response = handler.handle(SimpleNamespace(
+            command=CMD_LOAD,
+            model_path="/models/policy",
+            robot_type="ffw",
+            task_instruction="pick",
+            publish_to_robot=True,
+            initial_pose_sync=True,
+            initial_pose_sync_duration_s=3.5,
+        ))
+
+        self.assertTrue(response.success)
+        self.assertTrue(loop.configures[0]["initial_pose_sync"])
+        self.assertEqual(
+            loop.configures[0]["initial_pose_sync_duration_s"],
+            3.5,
+        )
+        self.assertFalse(
+            loop.configures[0]["defer_initial_pose_sync_activation"]
+        )
+
+    def test_f2_robot_sync_defers_clock_until_arbiter_activation(self) -> None:
+        handler, _session, loop = self._handler()
+
+        response = handler.handle(SimpleNamespace(
+            command=CMD_LOAD,
+            model_path="/models/policy",
+            robot_type="f2",
+            task_instruction="pick",
+            publish_to_robot=True,
+            initial_pose_sync=True,
+            initial_pose_sync_duration_s=3.5,
+            initial_pose_sync_defer_activation=True,
+        ))
+
+        self.assertTrue(response.success)
+        self.assertTrue(
+            loop.configures[0]["defer_initial_pose_sync_activation"]
+        )
+
+    def test_invalid_initial_pose_sync_duration_fails_before_model_load(self) -> None:
+        handler, session, loop = self._handler()
+        model_load_called = False
+
+        def load_policy(_request):
+            nonlocal model_load_called
+            model_load_called = True
+            return SimpleNamespace(success=True, message="loaded", action_keys=["arm"])
+
+        handler._requester.load_policy = load_policy
+        response = handler.handle(SimpleNamespace(
+            command=CMD_LOAD,
+            model_path="/models/policy",
+            robot_type="ffw",
+            task_instruction="pick",
+            initial_pose_sync=True,
+            initial_pose_sync_duration_s=61.0,
+        ))
+
+        self.assertFalse(response.success)
+        self.assertIn("between 1.0 and 60.0", response.message)
+        self.assertFalse(model_load_called)
+        self.assertFalse(session.loaded)
+        self.assertEqual(loop.configures, [])
+
+    def test_start_returns_effective_initial_pose_sync_duration(self) -> None:
+        handler, _session, loop = self._handler()
+        handler.handle(SimpleNamespace(
+            command=CMD_LOAD,
+            model_path="/models/policy",
+            robot_type="ffw",
+            task_instruction="pick",
+            publish_to_robot=True,
+        ))
+        loop.start = lambda publish_to_robot=None: 8.0
+
+        response = handler.handle(SimpleNamespace(
+            command=CMD_START,
+            publish_to_robot=True,
+        ))
+
+        self.assertTrue(response.success)
+        self.assertEqual(response.message, "syncing")
+        self.assertEqual(response.initial_pose_sync_duration_s, 8.0)
 
     def test_start_rejects_publish_mode_elevation_after_simulation_load(self) -> None:
         handler, _session, loop = self._handler()

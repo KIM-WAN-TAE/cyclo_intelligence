@@ -726,6 +726,7 @@ export function PolicyTrainingLoopLayout({
   updated = false,
   fitContent = false,
   wideTrainingStage = false,
+  dataValidation = null,
 }) {
   const containerRef = useRef(null);
   const policyRef = useRef(null);
@@ -781,6 +782,7 @@ export function PolicyTrainingLoopLayout({
           data-testid="training-replay-buffer-stage"
         >
           <TrainingReplayBufferCard
+            dataValidation={dataValidation}
             datasets={datasets}
             capacityEpisodes={capacityEpisodes}
             onInspectDataset={onInspectDataset}

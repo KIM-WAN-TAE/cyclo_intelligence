@@ -19,6 +19,7 @@
 from datetime import datetime
 import glob
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -68,6 +69,9 @@ from cyclo_data.recorder.replay_handler import ReplayDataHandler
 from orchestrator.internal.communication.container_service_client import (
     ContainerServiceClient,
 )
+from orchestrator.internal.communication.command_arbiter_client import (
+    CommandArbiterClient,
+)
 from orchestrator.internal.communication.inference_mode import (
     publish_to_robot_from_task_info,
 )
@@ -81,6 +85,12 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
 
 
 def _env_int(name, default):
@@ -154,6 +164,8 @@ class OrchestratorNode(Node):
         self.robot_type = ''
         self.on_recording = False
         self.on_inference = False
+        self._inference_phase = InferenceStatus.READY
+        self._inference_error = ''
 
         self.robot_type_list = self.get_robot_type_list()
         self.start_recording_time: float = 0.0
@@ -171,6 +183,7 @@ class OrchestratorNode(Node):
         self._last_ui_task_info: Optional[TaskInfo] = None
         self._prepared_record_task_info: Optional[TaskInfo] = None
         self._prepared_inference_task_info: Optional[TaskInfo] = None
+        self._prepared_trigger_task_info: Optional[TaskInfo] = None
         self._inference_record_session_id: Optional[str] = None
         self._inference_record_robot_type: Optional[str] = None
         self._trigger_record_active_segment_index = 0
@@ -183,6 +196,11 @@ class OrchestratorNode(Node):
         self._init_ros_service()
 
         self._setup_timer_callbacks()
+        self._inference_status_timer = self.create_timer(
+            1.0,
+            self._republish_inference_status,
+            callback_group=self._client_cb_group,
+        )
 
         self.goal_repo_id = None
 
@@ -208,6 +226,15 @@ class OrchestratorNode(Node):
         self._loaded_inference_rlt_enabled: bool = False
         self._loaded_inference_rlt_bundle_path: str = ''
         self._loaded_inference_action_policy_mode: str = 'base'
+        self._loaded_inference_initial_pose_sync: bool = False
+        self._loaded_inference_initial_pose_sync_duration_s: float = 5.0
+        self._initial_pose_sync_status_timer: Optional[threading.Timer] = None
+        self._initial_pose_sync_status_generation: int = 0
+        self._initial_pose_sync_hold_pending: bool = False
+        self._command_arbiter = CommandArbiterClient(
+            self,
+            callback_group=self._client_cb_group,
+        )
 
         # HF endpoint registry — orchestrator-owned because the
         # set/get/list/select_hf_endpoint services also read and mutate
@@ -413,7 +440,12 @@ class OrchestratorNode(Node):
             'rlt_bundle_path',
             'action_policy_mode',
             'rlt_robot_override',
+            'initial_pose_sync',
+            'initial_pose_sync_duration_s',
+            'recording_folder',
         ):
+            if not hasattr(task_info, field_name):
+                continue
             value = getattr(task_info, field_name)
             if isinstance(value, list):
                 value = list(value)
@@ -486,10 +518,21 @@ class OrchestratorNode(Node):
         if task_info is not None and bool(
             getattr(task_info, 'record_inference_mode', False)
         ):
-            selected_session_id = str(
-                getattr(task_info, 'task_num', '') or ''
-            ).strip()
-        if selected_session_id:
+            recording_folder = Path(str(
+                getattr(task_info, 'recording_folder', '') or ''
+            ).strip().rstrip('/')).name
+            match = re.fullmatch(
+                r'Task_([A-Za-z0-9][A-Za-z0-9_.-]{0,159})_inference_MCAP',
+                recording_folder,
+            )
+            selected_session_id = (
+                match.group(1)
+                if match
+                else str(getattr(task_info, 'task_num', '') or '').strip()
+            )
+        if selected_session_id or str(
+            getattr(task_info, 'recording_folder', '') or ''
+        ).strip():
             selection_error = self._inference_record_folder_error(task_info)
             if selection_error:
                 raise ValueError(selection_error)
@@ -505,27 +548,66 @@ class OrchestratorNode(Node):
                 self._prepared_inference_task_info = self._copy_task_info(
                     task_info
                 )
+                self._prepared_trigger_task_info = self._copy_task_info(
+                    task_info
+                )
 
     def _inference_record_folder_error(
         self,
         task_info: Optional[TaskInfo],
     ) -> Optional[str]:
+        explicit_folder = str(
+            getattr(task_info, 'recording_folder', '') or ''
+        ).strip().rstrip('/')
         session_id = str(
             getattr(task_info, 'task_num', '') or ''
         ).strip()
-        if not session_id:
-            return None
         if (
-            not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,159}', session_id)
-            or '..' in session_id
+            not explicit_folder
+            and getattr(task_info, 'task_type', '') != 'inference'
         ):
-            return f'Invalid RL Recording folder session ID: {session_id!r}'
+            return None
+        if explicit_folder:
+            root = Path(os.path.abspath(str(self.INFERENCE_RECORD_ROOT)))
+            folder = Path(os.path.abspath(explicit_folder))
+            folder_name = folder.name
+            if (
+                folder.parent != root
+                or len(folder_name) > 240
+                or not re.fullmatch(r'Task_.+_MCAP', folder_name)
+                or '..' in folder_name
+                or any(
+                    ord(char) < 32 or ord(char) == 127
+                    for char in folder_name
+                )
+            ):
+                return (
+                    'Recording folder must be a Task_*_MCAP dataset '
+                    f'directly under {root}'
+                )
+            # A valid missing path is a new dataset target. Existing folders
+            # get the same robot-type safety check as inference datasets.
+            if not folder.exists():
+                return None
+        elif not session_id:
+            return None
+        else:
+            if (
+                not re.fullmatch(
+                    r'[A-Za-z0-9][A-Za-z0-9_.-]{0,159}', session_id
+                )
+                or '..' in session_id
+            ):
+                return f'Invalid RL Recording folder session ID: {session_id!r}'
 
-        folder = self.INFERENCE_RECORD_ROOT / (
-            f'Task_{session_id}_inference_MCAP'
-        )
+            folder = self.INFERENCE_RECORD_ROOT / (
+                f'Task_{session_id}_inference_MCAP'
+            )
+            if not folder.is_dir():
+                return f'Selected RL Recording folder does not exist: {folder}'
+
         if not folder.is_dir():
-            return f'Selected RL Recording folder does not exist: {folder}'
+            return f'Selected Recording folder is not a directory: {folder}'
 
         recorded_robot_type, infer_error = self._infer_conversion_robot_type(
             [folder]
@@ -678,6 +760,17 @@ class OrchestratorNode(Node):
             '/training/status',
             pub_qos_size
         )
+        inference_status_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+        )
+        self.inference_status_publisher = self.create_publisher(
+            InferenceStatus,
+            '/task/inference_status',
+            inference_status_qos,
+        )
 
     def _init_ros_service(self):
         self.get_logger().info('Initializing ROS services...')
@@ -740,6 +833,10 @@ class OrchestratorNode(Node):
             node=self,
             robot_section=self.robot_section,
         )
+        # A newly created communicator has no command transition to trigger
+        # the first status message. Publish READY immediately so standby
+        # safety checks never depend on container startup order.
+        self._publish_inference_phase(InferenceStatus.READY)
 
         if self.heartbeat_timer is None:
             self.heartbeat_timer = TimerManager(node=self)
@@ -1033,20 +1130,235 @@ class OrchestratorNode(Node):
             self.handle_joystick_trigger(joystick_mode=mode)
 
     def _publish_inference_phase(self, phase: int, error: str = '') -> None:
-        """Publish a one-shot InferenceStatus on /task/inference_status.
+        """Publish and retain the latest InferenceStatus snapshot.
 
         The container owns the 100 Hz control loop (§5.5); orchestrator
-        only signals LOADING / INFERENCING / PAUSED / READY on commands.
+        signals LOADING / SYNCING / INFERENCING / PAUSED / READY on commands.
+        A low-rate timer republishes this snapshot for volatile bridges, while
+        transient-local QoS serves it immediately to late native subscribers.
         Record-side phase lives on /data/recording/status (D18).
         """
-        if self.communicator is None:
-            return
-        robot_type = getattr(self, 'robot_type', '') or ''
-        self.communicator.publish_inference_status(
-            phase=phase,
-            robot_type=robot_type,
-            error=error,
+        with self._state_lock:
+            self._inference_phase = int(phase)
+            self._inference_error = str(error or '')
+            robot_type = getattr(self, 'robot_type', '') or ''
+        msg = InferenceStatus()
+        msg.inference_phase = int(phase)
+        msg.robot_type = robot_type
+        msg.error = str(error or '')
+        self.inference_status_publisher.publish(msg)
+
+    def _republish_inference_status(self) -> None:
+        """Refresh the retained status without changing the inference phase."""
+        with self._state_lock:
+            phase = self._inference_phase
+            error = self._inference_error
+            robot_type = self.robot_type
+        msg = InferenceStatus()
+        msg.inference_phase = int(phase)
+        msg.robot_type = robot_type
+        msg.error = error
+        self.inference_status_publisher.publish(msg)
+
+    def _begin_initial_pose_sync_status(
+        self,
+        client: ContainerServiceClient,
+        duration_s: float,
+    ) -> None:
+        self._cancel_initial_pose_sync_status()
+        with self._state_lock:
+            if self.container_service_client is not client:
+                return
+            self._initial_pose_sync_hold_pending = False
+            self._initial_pose_sync_status_generation += 1
+            generation = self._initial_pose_sync_status_generation
+
+            def _complete_sync_status():
+                with self._state_lock:
+                    if (
+                        generation != self._initial_pose_sync_status_generation
+                        or self.container_service_client is not client
+                    ):
+                        return
+                    self._initial_pose_sync_status_timer = None
+                    self._initial_pose_sync_hold_pending = False
+                self._publish_inference_phase(InferenceStatus.INFERENCING)
+
+            timer = threading.Timer(float(duration_s), _complete_sync_status)
+            timer.daemon = True
+            self._initial_pose_sync_status_timer = timer
+        self._publish_inference_phase(InferenceStatus.SYNCING)
+        timer.start()
+
+    def _cancel_initial_pose_sync_status(self) -> bool:
+        with self._state_lock:
+            timer = self._initial_pose_sync_status_timer
+            self._initial_pose_sync_status_timer = None
+            self._initial_pose_sync_status_generation += 1
+        if timer is not None:
+            timer.cancel()
+            return True
+        return False
+
+    def _initial_pose_sync_is_active(
+        self,
+        client: ContainerServiceClient,
+    ) -> bool:
+        with self._state_lock:
+            return (
+                self.container_service_client is client
+                and (
+                    self._initial_pose_sync_status_timer is not None
+                    or self._initial_pose_sync_hold_pending
+                )
+            )
+
+    def _mark_initial_pose_sync_hold_failed(
+        self,
+        client: ContainerServiceClient,
+        message: str,
+    ) -> None:
+        with self._state_lock:
+            if self.container_service_client is not client:
+                return
+            self._initial_pose_sync_hold_pending = True
+        self._publish_inference_phase(InferenceStatus.SYNCING, error=message)
+
+    def _mark_initial_pose_sync_started(
+        self,
+        client: ContainerServiceClient,
+    ) -> None:
+        """Keep teardown fail-closed before the visible sync timer is armed."""
+        with self._state_lock:
+            if self.container_service_client is client:
+                self._initial_pose_sync_hold_pending = True
+
+    def _clear_initial_pose_sync_hold_pending(
+        self,
+        client: ContainerServiceClient,
+    ) -> None:
+        with self._state_lock:
+            if self.container_service_client is client:
+                self._initial_pose_sync_hold_pending = False
+
+    def _pause_inference_client(self, client: ContainerServiceClient):
+        sync_was_active = self._initial_pose_sync_is_active(client)
+        if sync_was_active:
+            self._cancel_initial_pose_sync_status()
+        arbiter_required = (
+            self._requires_command_arbiter()
+            and self._loaded_inference_publish_to_robot
         )
+        none_result = None
+        # During normal inference, close the final robot route before asking
+        # the runtime to pause. This removes the watchdog window in which the
+        # last POLICY lease could expire and latch a fault. Initial-pose sync
+        # is the exception: PAUSE first emits the current-pose hold, so that
+        # path keeps the route until the hold request succeeds.
+        if arbiter_required and not sync_was_active:
+            none_result = self._command_arbiter.call('select_none')
+        try:
+            result = client.inference_command(ContainerServiceClient.CMD_PAUSE)
+        except Exception as exc:
+            if sync_was_active:
+                self._mark_initial_pose_sync_hold_failed(client, str(exc))
+            raise
+        if (
+            not result.success
+            and self._inference_runtime_is_inactive(result.message)
+        ):
+            # PAUSE is a safety/cleanup operation here.  If the runtime has
+            # already stopped (or was unloaded), the desired non-driving state
+            # is already established.  Keep the operation idempotent instead
+            # of turning an earlier lifecycle error into the misleading
+            # suffix "pause/hold failed: not running".
+            result.success = True
+            result.message = 'already stopped'
+        if result.success:
+            self._clear_initial_pose_sync_hold_pending(client)
+            if arbiter_required and sync_was_active:
+                none_result = self._command_arbiter.call('select_none')
+            if none_result is not None and not none_result.success:
+                result.success = False
+                result.message = none_result.message
+        elif sync_was_active:
+            self._mark_initial_pose_sync_hold_failed(
+                client,
+                result.message or 'Current-pose hold failed',
+            )
+        return result
+
+    def _requires_command_arbiter(self, task_info=None) -> bool:
+        if str(getattr(self, 'robot_type', '') or '').strip().lower() != 'f2':
+            return False
+        if task_info is None:
+            return True
+        return publish_to_robot_from_task_info(task_info)
+
+    def _select_policy_or_pause(
+        self,
+        client: ContainerServiceClient,
+        timeout_s: float = 5.0,
+    ):
+        result = self._command_arbiter.wait_select_policy(timeout_s=timeout_s)
+        if result.success:
+            return result
+        pause_result = self._pause_inference_client(client)
+        self._command_arbiter.call('select_none')
+        if not pause_result.success:
+            result.message = (
+                f'{result.message}; pause/hold failed: {pause_result.message}'
+            )
+        return result
+
+    def _activate_deferred_initial_pose_sync(
+        self,
+        client: ContainerServiceClient,
+        effective_duration_s: float,
+    ) -> tuple[bool, str, float]:
+        """Start the F2 sync clock after the arbiter forwards its cached target."""
+        if effective_duration_s <= 0.0:
+            return True, '', 0.0
+        result = client.inference_command(
+            ContainerServiceClient.CMD_START,
+            publish_to_robot=True,
+        )
+        if not result.success:
+            pause_result = self._pause_inference_client(client)
+            self._command_arbiter.call('select_none')
+            message = result.message or 'Initial pose sync activation failed'
+            if not pause_result.success:
+                message = f'{message}; pause/hold failed: {pause_result.message}'
+            return False, message, 0.0
+        activated_duration_s = float(
+            result.data.get(
+                'initial_pose_sync_duration_s',
+                effective_duration_s,
+            ) or 0.0
+        )
+        if activated_duration_s <= 0.0:
+            self._pause_inference_client(client)
+            self._command_arbiter.call('select_none')
+            return False, 'Initial pose sync activation returned no duration', 0.0
+        return True, '', activated_duration_s
+
+    def _stop_initial_pose_sync_for_teardown(
+        self,
+        client: ContainerServiceClient,
+        force: bool = False,
+    ) -> bool:
+        sync_is_active = self._initial_pose_sync_is_active(client)
+        if not sync_is_active and not force:
+            return False
+        if sync_is_active:
+            self._cancel_initial_pose_sync_status()
+        stop_result = client.inference_command(ContainerServiceClient.CMD_STOP)
+        if not stop_result.success:
+            message = stop_result.message or 'Current-pose hold failed; retry'
+            self._mark_initial_pose_sync_hold_failed(client, message)
+            raise RuntimeError(message)
+        self._clear_initial_pose_sync_hold_pending(client)
+        return True
 
     def user_training_interaction_callback(self, request, response):
         """
@@ -1284,7 +1596,15 @@ class OrchestratorNode(Node):
                     return response
 
                 task_info = request.task_info
+                folder_error = self._inference_record_folder_error(task_info)
+                if folder_error:
+                    response.success = False
+                    response.message = folder_error
+                    return response
                 self._cache_ui_task_info(task_info, 'PREPARE_SESSION')
+                self._prepared_trigger_task_info = self._copy_task_info(
+                    task_info
+                )
                 if self.timer_manager:
                     self.timer_manager.start(timer_name='collection')
 
@@ -1318,7 +1638,15 @@ class OrchestratorNode(Node):
                 # inference-side state (joint_order, control_hz, params)
                 # when the task identity changes.
                 task_info = request.task_info
+                folder_error = self._inference_record_folder_error(task_info)
+                if folder_error:
+                    response.success = False
+                    response.message = folder_error
+                    return response
                 self._last_ui_task_info = task_info
+                self._prepared_trigger_task_info = self._copy_task_info(
+                    task_info
+                )
                 task_name = f'{self.robot_type}_{task_info.task_name}'
 
                 need_new_config = (
@@ -1357,7 +1685,15 @@ class OrchestratorNode(Node):
 
             elif request.command == SendCommand.Request.START_SEGMENT:
                 task_info = request.task_info
+                folder_error = self._inference_record_folder_error(task_info)
+                if folder_error:
+                    response.success = False
+                    response.message = folder_error
+                    return response
                 self._last_ui_task_info = task_info
+                self._prepared_trigger_task_info = self._copy_task_info(
+                    task_info
+                )
                 task_name = f'{self.robot_type}_{task_info.task_name}'
 
                 need_new_config = (
@@ -1496,10 +1832,20 @@ class OrchestratorNode(Node):
                     else ''
                 )
                 publish_to_robot = publish_to_robot_from_task_info(task_info)
+                if self._requires_command_arbiter(task_info):
+                    none_result = self._command_arbiter.call('select_none')
+                    if not none_result.success:
+                        response.success = False
+                        response.message = none_result.message
+                        return response
                 service_prefix = self._determine_service_prefix(task_info)
                 requested_action_request_mode = (
                     self._action_request_mode_from_task_info(task_info)
                 )
+                (
+                    requested_initial_pose_sync,
+                    requested_initial_pose_sync_duration_s,
+                ) = self._initial_pose_sync_from_task_info(task_info)
                 requested_acceleration_mode, requested_acceleration_engine_path = (
                     self._acceleration_for_service(task_info, service_prefix)
                 )
@@ -1525,8 +1871,9 @@ class OrchestratorNode(Node):
 
                 # If the requested policy is already loaded on this
                 # container, treat START_INFERENCE as RESUME. If the user
-                # selected a different checkpoint on the same backend, tear
-                # down first so START performs a real fresh LOAD.
+                # selected a different checkpoint, deploy target, or another
+                # LOAD-time option on the same backend, tear down first so
+                # START performs a real fresh LOAD.
                 #
                 # The policy container may have been restarted outside
                 # orchestrator, though; in that case the cached client is
@@ -1541,6 +1888,9 @@ class OrchestratorNode(Node):
                 with self._state_lock:
                     existing_client = self.container_service_client
                     loaded_policy_path = self._loaded_inference_policy_path
+                    loaded_publish_to_robot = (
+                        self._loaded_inference_publish_to_robot
+                    )
                     loaded_acceleration_mode = (
                         self._loaded_inference_acceleration_mode
                     )
@@ -1554,26 +1904,44 @@ class OrchestratorNode(Node):
                     loaded_rlt_bundle_path = (
                         self._loaded_inference_rlt_bundle_path
                     )
+                    loaded_initial_pose_sync = (
+                        self._loaded_inference_initial_pose_sync
+                    )
+                    loaded_initial_pose_sync_duration_s = (
+                        self._loaded_inference_initial_pose_sync_duration_s
+                    )
                 start_handled = False
                 if (
                     existing_client is not None
                     and existing_client._service_prefix == service_prefix
                 ):
-                    loaded_signature = (
-                        loaded_policy_path,
-                        loaded_acceleration_mode,
-                        loaded_acceleration_engine_path,
-                        loaded_action_request_mode,
-                        loaded_rlt_enabled,
-                        loaded_rlt_bundle_path,
+                    loaded_signature = self._inference_runtime_signature(
+                        policy_path=loaded_policy_path,
+                        publish_to_robot=loaded_publish_to_robot,
+                        acceleration_mode=loaded_acceleration_mode,
+                        acceleration_engine_path=loaded_acceleration_engine_path,
+                        action_request_mode=loaded_action_request_mode,
+                        rlt_enabled=loaded_rlt_enabled,
+                        rlt_bundle_path=loaded_rlt_bundle_path,
+                        initial_pose_sync=loaded_initial_pose_sync,
+                        initial_pose_sync_duration_s=(
+                            loaded_initial_pose_sync_duration_s
+                        ),
                     )
-                    requested_signature = (
-                        requested_policy_path,
-                        requested_acceleration_mode,
-                        requested_acceleration_engine_path,
-                        requested_action_request_mode,
-                        requested_rlt_enabled,
-                        requested_rlt_bundle_path,
+                    requested_signature = self._inference_runtime_signature(
+                        policy_path=requested_policy_path,
+                        publish_to_robot=publish_to_robot,
+                        acceleration_mode=requested_acceleration_mode,
+                        acceleration_engine_path=(
+                            requested_acceleration_engine_path
+                        ),
+                        action_request_mode=requested_action_request_mode,
+                        rlt_enabled=requested_rlt_enabled,
+                        rlt_bundle_path=requested_rlt_bundle_path,
+                        initial_pose_sync=requested_initial_pose_sync,
+                        initial_pose_sync_duration_s=(
+                            requested_initial_pose_sync_duration_s
+                        ),
                     )
                     if (
                         requested_policy_path
@@ -1593,6 +1961,63 @@ class OrchestratorNode(Node):
                             publish_to_robot=publish_to_robot,
                         )
                         if resume_result.success:
+                            effective_sync_duration_s = float(
+                                resume_result.data.get(
+                                    'initial_pose_sync_duration_s',
+                                    0.0,
+                                ) or 0.0
+                            )
+                            if effective_sync_duration_s > 0.0:
+                                self._mark_initial_pose_sync_started(
+                                    existing_client
+                                )
+                            requires_arbiter = self._requires_command_arbiter(
+                                task_info
+                            )
+                            if requires_arbiter:
+                                policy_result = self._select_policy_or_pause(
+                                    existing_client
+                                )
+                                if not policy_result.success:
+                                    response.success = False
+                                    response.message = policy_result.message
+                                    start_handled = True
+                                    self._publish_inference_phase(
+                                        InferenceStatus.PAUSED,
+                                        error=policy_result.message,
+                                    )
+                                    continue_start = False
+                                else:
+                                    continue_start = True
+                            else:
+                                continue_start = True
+                            if continue_start and requires_arbiter:
+                                (
+                                    continue_start,
+                                    activation_message,
+                                    effective_sync_duration_s,
+                                ) = self._activate_deferred_initial_pose_sync(
+                                    existing_client,
+                                    effective_sync_duration_s,
+                                )
+                                if not continue_start:
+                                    response.success = False
+                                    response.message = activation_message
+                                    self._publish_inference_phase(
+                                        InferenceStatus.PAUSED,
+                                        error=activation_message,
+                                    )
+                            if not continue_start:
+                                self.get_logger().error(
+                                    'Policy command-source selection failed: '
+                                    f'{response.message}'
+                                )
+                                return response
+                            if effective_sync_duration_s > 0.0:
+                                self._begin_initial_pose_sync_status(
+                                    existing_client,
+                                    effective_sync_duration_s,
+                                )
                             with self._state_lock:
                                 self._loaded_inference_publish_to_robot = (
                                     publish_to_robot
@@ -1606,16 +2031,21 @@ class OrchestratorNode(Node):
                                 on_inference=True,
                                 start_time=time.perf_counter(),
                             )
-                            self._publish_inference_phase(
-                                InferenceStatus.INFERENCING)
+                            if effective_sync_duration_s <= 0.0:
+                                self._publish_inference_phase(
+                                    InferenceStatus.INFERENCING)
                             response.success = True
                             response.message = (
-                                'Inference resumed (model already loaded)'
+                                'Initial pose sync started'
+                                if effective_sync_duration_s > 0.0
+                                else 'Inference resumed (model already loaded)'
                             )
                             start_handled = True
                         else:
                             resume_message = resume_result.message or ''
-                            if resume_message in ('not running', 'LOAD first'):
+                            if self._inference_resume_requires_reload(
+                                resume_message
+                            ):
                                 self.get_logger().warning(
                                     'Cached inference client for '
                                     f'{service_prefix} is stale '
@@ -1687,6 +2117,16 @@ class OrchestratorNode(Node):
                                     rlt_enabled=requested_rlt_enabled,
                                     rlt_bundle_path=requested_rlt_bundle_path,
                                     action_policy_mode='base',
+                                    initial_pose_sync=requested_initial_pose_sync,
+                                    initial_pose_sync_duration_s=(
+                                        requested_initial_pose_sync_duration_s
+                                    ),
+                                    initial_pose_sync_defer_activation=(
+                                        requested_initial_pose_sync
+                                        and self._requires_command_arbiter(
+                                            task_info
+                                        )
+                                    ),
                                 )
 
                             with self._inference_lifecycle_lock:
@@ -1763,6 +2203,60 @@ class OrchestratorNode(Node):
                                     )
                                     return
 
+                                effective_sync_duration_s = float(
+                                    start_result.data.get(
+                                        'initial_pose_sync_duration_s',
+                                        0.0,
+                                    ) or 0.0
+                                )
+                                if effective_sync_duration_s > 0.0:
+                                    self._mark_initial_pose_sync_started(client)
+                                requires_arbiter = self._requires_command_arbiter(
+                                    task_info
+                                )
+                                if requires_arbiter:
+                                    policy_result = self._select_policy_or_pause(client)
+                                    if not policy_result.success:
+                                        self.get_logger().error(
+                                            'Policy command-source selection failed: '
+                                            f'{policy_result.message}'
+                                        )
+                                        self._teardown_inference_client(
+                                            expected_client=client
+                                        )
+                                        self._publish_inference_phase(
+                                            InferenceStatus.READY,
+                                            error=policy_result.message,
+                                        )
+                                        return
+                                    (
+                                        activation_success,
+                                        activation_message,
+                                        effective_sync_duration_s,
+                                    ) = self._activate_deferred_initial_pose_sync(
+                                        client,
+                                        effective_sync_duration_s,
+                                    )
+                                    if not activation_success:
+                                        self.get_logger().error(
+                                            'Initial pose sync activation failed: '
+                                            f'{activation_message}'
+                                        )
+                                        self._teardown_inference_client(
+                                            expected_client=client
+                                        )
+                                        self._publish_inference_phase(
+                                            InferenceStatus.READY,
+                                            error=activation_message,
+                                        )
+                                        return
+
+                                if effective_sync_duration_s > 0.0:
+                                    self._begin_initial_pose_sync_status(
+                                        client,
+                                        effective_sync_duration_s,
+                                    )
+
                                 with self._state_lock:
                                     if self.container_service_client is not client:
                                         return
@@ -1791,14 +2285,21 @@ class OrchestratorNode(Node):
                                     self._loaded_inference_action_policy_mode = (
                                         'base'
                                     )
+                                    self._loaded_inference_initial_pose_sync = (
+                                        requested_initial_pose_sync
+                                    )
+                                    self._loaded_inference_initial_pose_sync_duration_s = (
+                                        requested_initial_pose_sync_duration_s
+                                    )
 
                                 self._set_session_active(
                                     on_inference=True,
                                     start_time=time.perf_counter(),
                                 )
-                                self._publish_inference_phase(
-                                    InferenceStatus.INFERENCING
-                                )
+                                if effective_sync_duration_s <= 0.0:
+                                    self._publish_inference_phase(
+                                        InferenceStatus.INFERENCING
+                                    )
                         except Exception as e:
                             self.get_logger().error(
                                 f'Async LOAD/START error: {e}', exc_info=True
@@ -2119,9 +2620,7 @@ class OrchestratorNode(Node):
                         with self._state_lock:
                             client = self.container_service_client
                         if client is not None:
-                            result = client.inference_command(
-                                ContainerServiceClient.CMD_PAUSE,
-                            )
+                            result = self._pause_inference_client(client)
                             if result.success:
                                 self._publish_inference_phase(InferenceStatus.PAUSED)
                             response.success = result.success
@@ -2148,8 +2647,60 @@ class OrchestratorNode(Node):
                                 publish_to_robot=loaded_publish_to_robot,
                             )
                             if result.success:
-                                self.on_inference = True
-                                self._publish_inference_phase(InferenceStatus.INFERENCING)
+                                effective_sync_duration_s = float(
+                                    result.data.get(
+                                        'initial_pose_sync_duration_s',
+                                        0.0,
+                                    ) or 0.0
+                                )
+                                if effective_sync_duration_s > 0.0:
+                                    self._mark_initial_pose_sync_started(client)
+                                if (
+                                    loaded_publish_to_robot
+                                    and self._requires_command_arbiter()
+                                ):
+                                    policy_result = self._select_policy_or_pause(
+                                        client
+                                    )
+                                    if not policy_result.success:
+                                        result.success = False
+                                        result.message = policy_result.message
+                                        self._publish_inference_phase(
+                                            InferenceStatus.PAUSED,
+                                            error=policy_result.message,
+                                        )
+                                    else:
+                                        (
+                                            activation_success,
+                                            activation_message,
+                                            effective_sync_duration_s,
+                                        ) = self._activate_deferred_initial_pose_sync(
+                                            client,
+                                            effective_sync_duration_s,
+                                        )
+                                        if not activation_success:
+                                            result.success = False
+                                            result.message = activation_message
+                                            self._publish_inference_phase(
+                                                InferenceStatus.PAUSED,
+                                                error=activation_message,
+                                            )
+                                if (
+                                    result.success
+                                    and effective_sync_duration_s > 0.0
+                                ):
+                                    self._begin_initial_pose_sync_status(
+                                        client,
+                                        effective_sync_duration_s,
+                                    )
+                                if result.success:
+                                    self.on_inference = True
+                                if (
+                                    result.success
+                                    and effective_sync_duration_s <= 0.0
+                                ):
+                                    self._publish_inference_phase(
+                                        InferenceStatus.INFERENCING)
                             response.success = result.success
                             response.message = result.message or 'Inference resumed'
                         else:
@@ -2800,6 +3351,46 @@ class OrchestratorNode(Node):
         return os.path.normpath(value)
 
     @staticmethod
+    def _inference_runtime_signature(
+        *,
+        policy_path: str,
+        publish_to_robot: bool,
+        acceleration_mode: str,
+        acceleration_engine_path: str,
+        action_request_mode: str,
+        rlt_enabled: bool,
+        rlt_bundle_path: str,
+        initial_pose_sync: bool,
+        initial_pose_sync_duration_s: float,
+    ) -> tuple:
+        """Return every LOAD-time setting that requires a fresh deployment."""
+
+        return (
+            str(policy_path),
+            bool(publish_to_robot),
+            str(acceleration_mode),
+            str(acceleration_engine_path),
+            str(action_request_mode),
+            bool(rlt_enabled),
+            str(rlt_bundle_path),
+            bool(initial_pose_sync),
+            float(initial_pose_sync_duration_s),
+        )
+
+    @staticmethod
+    def _inference_runtime_is_inactive(message: str) -> bool:
+        value = str(message or '').strip().lower()
+        return value in {'not running', 'not running - start first', 'load first'}
+
+    @classmethod
+    def _inference_resume_requires_reload(cls, message: str) -> bool:
+        value = str(message or '').strip()
+        return (
+            cls._inference_runtime_is_inactive(value)
+            or 'deploy target differs from the loaded policy' in value.lower()
+        )
+
+    @staticmethod
     def _is_policy_already_loaded_message(message: str) -> bool:
         value = str(message or '').lower()
         return 'already loaded' in value and 'unload' in value
@@ -2874,6 +3465,18 @@ class OrchestratorNode(Node):
             )
         return ''
 
+    @staticmethod
+    def _initial_pose_sync_from_task_info(task_info) -> tuple[bool, float]:
+        enabled = bool(getattr(task_info, 'initial_pose_sync', False))
+        raw_duration = getattr(task_info, 'initial_pose_sync_duration_s', 0.0)
+        duration_s = float(raw_duration or 5.0)
+        if not math.isfinite(duration_s) or not 1.0 <= duration_s <= 60.0:
+            raise ValueError(
+                'Initial Pose Sync minimum duration must be between '
+                '1.0 and 60.0 seconds'
+            )
+        return enabled, duration_s
+
     def _determine_service_prefix(self, task_info) -> str:
         """Determine inference service prefix from task_info or policy config.
 
@@ -2924,6 +3527,32 @@ class OrchestratorNode(Node):
         UNLOAD call happens on a background thread so UI keeps responding
         while CUDA memory releases.
         """
+        with self._state_lock:
+            active_client = self.container_service_client
+            if expected_client is not None and active_client is not expected_client:
+                return
+            sync_stop_required = (
+                active_client is not None
+                and (
+                    self._initial_pose_sync_status_timer is not None
+                    or self._initial_pose_sync_hold_pending
+                )
+            )
+            release_arbiter = (
+                active_client is not None
+                and self._loaded_inference_publish_to_robot
+                and self._requires_command_arbiter()
+            )
+        if sync_stop_required:
+            self._stop_initial_pose_sync_for_teardown(active_client, force=True)
+        if release_arbiter:
+            none_result = self._command_arbiter.call('select_none')
+            if not none_result.success:
+                self.get_logger().warning(
+                    'Failed to release command-source arbiter during teardown: '
+                    f'{none_result.message}'
+                )
+
         # Atomic swap: detach the client under the lock so concurrent
         # callers (RESUME path, joystick handler, daemon thread) can't
         # both grab the same client and double-disconnect.
@@ -2931,6 +3560,9 @@ class OrchestratorNode(Node):
             client = self.container_service_client
             if expected_client is not None and client is not expected_client:
                 return
+            sync_timer = self._initial_pose_sync_status_timer
+            self._initial_pose_sync_status_timer = None
+            self._initial_pose_sync_status_generation += 1
             self.container_service_client = None
             self._loaded_inference_policy_path = ''
             self._loaded_inference_publish_to_robot = False
@@ -2940,9 +3572,22 @@ class OrchestratorNode(Node):
             self._loaded_inference_rlt_enabled = False
             self._loaded_inference_rlt_bundle_path = ''
             self._loaded_inference_action_policy_mode = 'base'
+            self._loaded_inference_initial_pose_sync = False
+            self._loaded_inference_initial_pose_sync_duration_s = 5.0
+            self._initial_pose_sync_hold_pending = False
             self._inference_record_session_id = None
             self._inference_record_robot_type = None
             self._prepared_inference_task_info = None
+            prepared_trigger = getattr(
+                self, '_prepared_trigger_task_info', None
+            )
+            if (
+                prepared_trigger is not None
+                and getattr(prepared_trigger, 'task_type', '') == 'inference'
+            ):
+                self._prepared_trigger_task_info = None
+        if sync_timer is not None:
+            sync_timer.cancel()
         if client is None:
             return
 
@@ -2963,7 +3608,7 @@ class OrchestratorNode(Node):
         threading.Thread(target=_cleanup, daemon=True).start()
 
     def _record_trigger_total_segments(self) -> int:
-        task_info = self._prepared_record_task_info
+        task_info = getattr(self, '_prepared_trigger_task_info', None)
         if task_info is None:
             return 1
         subtasks = [
@@ -2983,7 +3628,7 @@ class OrchestratorNode(Node):
         self._trigger_record_next_segment_index = next_index
 
     def _start_record_trigger_segment(self, segment_index: int) -> bool:
-        task_info = self._prepared_record_task_info
+        task_info = getattr(self, '_prepared_trigger_task_info', None)
         if task_info is None:
             self.get_logger().warning(
                 'Trigger record start ignored: prepare the Record session first')
@@ -3028,7 +3673,7 @@ class OrchestratorNode(Node):
         return False
 
     def _stop_record_trigger_segment(self) -> None:
-        task_info = self._prepared_record_task_info
+        task_info = getattr(self, '_prepared_trigger_task_info', None)
         if task_info is None:
             self.get_logger().warning(
                 'Trigger record save ignored: prepare the Record session first')
@@ -3079,7 +3724,7 @@ class OrchestratorNode(Node):
         self._start_record_trigger_segment(next_index)
 
     def _cancel_record_trigger_segment(self) -> None:
-        task_info = self._prepared_record_task_info
+        task_info = getattr(self, '_prepared_trigger_task_info', None)
         if task_info is None:
             self.get_logger().warning(
                 'Trigger record cancel ignored: prepare the Record session first')
@@ -3104,11 +3749,103 @@ class OrchestratorNode(Node):
         )
         self.get_logger().error(f'Trigger CANCEL_SEGMENT failed: {message}')
 
+    def _start_inference_trigger_recording(self) -> None:
+        task_info = self._get_inference_record_task_info()
+        if task_info is None:
+            self.get_logger().warning(
+                'Inference recording trigger ignored: prepare the Playground '
+                'session first'
+            )
+            return
+        start_error = self._inference_record_start_error(task_info)
+        if start_error:
+            self.get_logger().warning(
+                f'Inference recording trigger ignored: {start_error}'
+            )
+            return
+        cd_result = self._forward_recording(
+            RecordingCommand.Request.START,
+            task_info=task_info,
+            include_topics=True,
+        )
+        if (
+            cd_result.success
+            and cd_result.response is not None
+            and cd_result.response.success
+        ):
+            self._set_session_active(
+                on_recording=True,
+                start_time=time.perf_counter(),
+            )
+            return
+        message = (
+            cd_result.response.message
+            if cd_result.response is not None else cd_result.message
+        )
+        self.get_logger().error(
+            f'Inference trigger START failed: {message}'
+        )
+
+    def _stop_inference_trigger_recording(self) -> None:
+        task_info = self._get_inference_record_task_info()
+        if task_info is None:
+            self.get_logger().warning(
+                'Inference recording save ignored: no prepared task info'
+            )
+            return
+        cd_result = self._forward_recording(
+            RecordingCommand.Request.STOP,
+            task_info=task_info,
+            episode_outcome=RecordingCommand.Request.SUCCESS,
+        )
+        if (
+            cd_result.success
+            and cd_result.response is not None
+            and cd_result.response.success
+        ):
+            self._set_session_active(on_recording=False)
+            return
+        message = (
+            cd_result.response.message
+            if cd_result.response is not None else cd_result.message
+        )
+        self.get_logger().error(
+            f'Inference trigger STOP failed: {message}'
+        )
+
+    def _cancel_inference_trigger_recording(self) -> None:
+        task_info = self._get_inference_record_task_info()
+        if task_info is None:
+            self.get_logger().warning(
+                'Inference recording cancel ignored: no prepared task info'
+            )
+            return
+        cd_result = self._forward_recording(
+            RecordingCommand.Request.CANCEL,
+            task_info=task_info,
+        )
+        if (
+            cd_result.success
+            and cd_result.response is not None
+            and cd_result.response.success
+        ):
+            self._set_session_active(on_recording=False)
+            return
+        message = (
+            cd_result.response.message
+            if cd_result.response is not None else cd_result.message
+        )
+        self.get_logger().error(
+            f'Inference trigger CANCEL failed: {message}'
+        )
+
     def handle_joystick_trigger(self, joystick_mode: str):
         """
-        Handle leader tact triggers as backend-owned recording controls.
+        Handle pedal-gated leader tact triggers as recording controls.
 
         ``right`` toggles start/save. ``left`` cancels the active recording.
+        During inference the same inputs use inference-recording semantics;
+        standalone Record and Playground sessions use segment semantics.
         """
         self.get_logger().info(f'Joystick trigger: {joystick_mode}')
 
@@ -3118,16 +3855,31 @@ class OrchestratorNode(Node):
             return
 
         if joystick_mode in ('right', 'left'):
+            trigger_enabled = getattr(
+                self.communicator,
+                'recording_trigger_enabled',
+                lambda: True,
+            )
+            if not trigger_enabled():
+                self.get_logger().debug(
+                    f'{joystick_mode} tact ignored: middle foot pedal not held'
+                )
+                return
+
             snapshot_on_recording, snapshot_on_inference = (
                 self._snapshot_session_state()
             )
             if snapshot_on_inference:
-                self.get_logger().debug(
-                    'Joystick recording trigger ignored during inference; '
-                    'use the inference recording controls')
+                if joystick_mode == 'right':
+                    if snapshot_on_recording:
+                        self._stop_inference_trigger_recording()
+                    else:
+                        self._start_inference_trigger_recording()
+                elif snapshot_on_recording:
+                    self._cancel_inference_trigger_recording()
                 return
 
-            if self._prepared_record_task_info is None:
+            if getattr(self, '_prepared_trigger_task_info', None) is None:
                 self.get_logger().warning(
                     'Record trigger ignored: prepare the Record session first')
                 return

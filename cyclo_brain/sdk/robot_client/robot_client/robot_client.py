@@ -27,6 +27,7 @@ import sys
 import time
 import threading
 import logging
+import math
 from pathlib import Path
 from typing import Optional, Union
 
@@ -204,6 +205,8 @@ class RobotClient:
         self._joint_velocities: dict[str, np.ndarray] = {}
         self._joint_efforts: dict[str, np.ndarray] = {}
         self._joint_timestamps: dict[str, float] = {}
+        self._joint_positions_by_name: dict[str, float] = {}
+        self._joint_position_timestamps_by_name: dict[str, float] = {}
         self._sensors: dict[str, dict] = {}
         self._sensor_timestamps: dict[str, float] = {}
         self._task_instruction: str = ""
@@ -222,6 +225,32 @@ class RobotClient:
             0.0,
             _float_env("CMD_VEL_ANGULAR_DEADBAND", 0.0),
         )
+        self._initial_pose_sync_state_max_age_s = _float_env(
+            "INITIAL_POSE_SYNC_STATE_MAX_AGE_S",
+            1.0,
+        )
+        if (
+            not math.isfinite(self._initial_pose_sync_state_max_age_s)
+            or self._initial_pose_sync_state_max_age_s <= 0.0
+        ):
+            logger.warning(
+                "INITIAL_POSE_SYNC_STATE_MAX_AGE_S must be positive and finite; "
+                "using 1.0"
+            )
+            self._initial_pose_sync_state_max_age_s = 1.0
+        self._initial_pose_sync_max_velocity_rad_s = _float_env(
+            "INITIAL_POSE_SYNC_MAX_VELOCITY_RAD_S",
+            0.25,
+        )
+        if (
+            not math.isfinite(self._initial_pose_sync_max_velocity_rad_s)
+            or self._initial_pose_sync_max_velocity_rad_s <= 0.0
+        ):
+            logger.warning(
+                "INITIAL_POSE_SYNC_MAX_VELOCITY_RAD_S must be positive and finite; "
+                "using 0.25"
+            )
+            self._initial_pose_sync_max_velocity_rad_s = 0.25
         self._closed = False
 
         self._init_subscriptions()
@@ -377,9 +406,23 @@ class RobotClient:
             velocity = list(msg.velocity) if hasattr(msg.velocity, '__iter__') else []
             effort = list(msg.effort) if hasattr(msg.effort, '__iter__') else []
             now = time.time()
+            received_monotonic = time.monotonic()
             with self._lock:
                 if position:
                     self._joint_positions[group_name] = np.array(position, dtype=np.float32)
+                    if msg_names:
+                        self._joint_positions_by_name.update(
+                            {
+                                name: float(value)
+                                for name, value in zip(msg_names, position)
+                            }
+                        )
+                        self._joint_position_timestamps_by_name.update(
+                            {
+                                name: received_monotonic
+                                for name, _value in zip(msg_names, position)
+                            }
+                        )
                 if velocity:
                     self._joint_velocities[group_name] = np.array(velocity, dtype=np.float32)
                 if effort:
@@ -690,6 +733,208 @@ class RobotClient:
         is published.  This prevents a malformed vector or unavailable modality
         from partially commanding the robot.
         """
+        plan = self._build_action_segments(action, action_keys)
+        for msg_type, publisher, joint_names, segment in plan:
+            if msg_type == "geometry_msgs/msg/Twist":
+                self._publish_twist(publisher, segment)
+            else:
+                self._publish_joint_trajectory(
+                    publisher,
+                    joint_names,
+                    segment,
+                )
+
+    def publish_initial_pose_sync(
+        self,
+        action: np.ndarray,
+        action_keys: Optional[list[str]] = None,
+        minimum_duration_s: float = 5.0,
+        maximum_duration_s: float = 60.0,
+    ) -> float:
+        """Publish one initial target using a distance-limited duration.
+
+        The configured duration is a minimum. The transition is extended when
+        any position joint would otherwise exceed the configured synchronization
+        velocity. The complete action and a fresh current-position snapshot are
+        validated before any command is published.
+
+        Returns the effective trajectory duration in seconds.
+        """
+        minimum_duration = float(minimum_duration_s)
+        maximum_duration = float(maximum_duration_s)
+        if not math.isfinite(minimum_duration) or minimum_duration <= 0.0:
+            raise ValueError("minimum_duration_s must be positive and finite")
+        if not math.isfinite(maximum_duration) or maximum_duration <= 0.0:
+            raise ValueError("maximum_duration_s must be positive and finite")
+        if minimum_duration > maximum_duration:
+            raise ValueError("minimum_duration_s must not exceed maximum_duration_s")
+
+        segments = self._build_action_segments(action, action_keys)
+        hold_segments = self._build_current_position_segments(action_keys)
+        if not hold_segments:
+            raise ValueError("initial pose sync requires a position action group")
+
+        current_by_publisher = {
+            id(publisher): values
+            for publisher, _joint_names, values in hold_segments
+        }
+        max_delta = 0.0
+        for msg_type, publisher, _joint_names, target in segments:
+            if msg_type == "geometry_msgs/msg/Twist":
+                continue
+            current = current_by_publisher.get(id(publisher))
+            if current is None or current.shape != target.shape:
+                raise RuntimeError("current joint state does not match action target")
+            max_delta = max(
+                max_delta,
+                float(np.max(np.abs(target - current), initial=0.0)),
+            )
+
+        velocity_limit = self._initial_pose_sync_max_velocity_rad_s
+        required_duration = max_delta / velocity_limit
+        effective_duration = max(minimum_duration, required_duration)
+        if effective_duration > maximum_duration:
+            raise RuntimeError(
+                "initial pose sync requires "
+                f"{effective_duration:.3f}s for max joint delta {max_delta:.3f}rad "
+                f"at {velocity_limit:.3f}rad/s, exceeding the "
+                f"{maximum_duration:.3f}s safety limit"
+            )
+
+        try:
+            for msg_type, publisher, _joint_names, _target in segments:
+                if msg_type == "geometry_msgs/msg/Twist":
+                    self._publish_twist(publisher, np.zeros(3, dtype=np.float64))
+            for msg_type, publisher, joint_names, target in segments:
+                if msg_type != "geometry_msgs/msg/Twist":
+                    self._publish_joint_trajectory(
+                        publisher,
+                        joint_names,
+                        target,
+                        time_from_start_s=effective_duration,
+                    )
+        except Exception:
+            try:
+                self._publish_position_segments(hold_segments, duration_s=0.1)
+                self.publish_idle_action(action_keys)
+            except Exception as hold_error:
+                logger.error(
+                    "failed to hold current pose after initial sync publish error: %s",
+                    hold_error,
+                )
+            raise
+        return effective_duration
+
+    def build_policy_handoff_ramp(
+        self,
+        action: np.ndarray,
+        action_keys: Optional[list[str]] = None,
+        sample_hz: float = 15.0,
+        maximum_duration_s: float = 60.0,
+    ) -> tuple[np.ndarray, float]:
+        """Build a current-feedback-to-policy ramp for a streaming handoff.
+
+        A normal policy command is a zero-duration trajectory.  That is safe
+        only when its first waypoint is already continuous with the robot's
+        held pose.  Lifecycle pause deliberately clears the action processor,
+        so use a fresh joint snapshot as the first sample and insert enough
+        source-rate waypoints to respect the same velocity bound as initial
+        pose synchronization.
+
+        Velocity-like modalities start from zero.  Position modalities start
+        from fresh controller feedback.  The returned ramp includes both the
+        current-state anchor and the requested policy target.
+        """
+        rate_hz = float(sample_hz)
+        maximum_duration = float(maximum_duration_s)
+        if not math.isfinite(rate_hz) or rate_hz <= 0.0:
+            raise ValueError("sample_hz must be positive and finite")
+        if not math.isfinite(maximum_duration) or maximum_duration <= 0.0:
+            raise ValueError("maximum_duration_s must be positive and finite")
+
+        segments = self._build_action_segments(action, action_keys)
+        hold_segments = self._build_current_position_segments(action_keys)
+        current_by_publisher = {
+            id(publisher): values
+            for publisher, _joint_names, values in hold_segments
+        }
+
+        start_parts: list[np.ndarray] = []
+        target_parts: list[np.ndarray] = []
+        max_position_delta = 0.0
+        for msg_type, publisher, _joint_names, target in segments:
+            target_values = np.asarray(target, dtype=np.float64).reshape(-1)
+            if msg_type == "geometry_msgs/msg/Twist":
+                start_values = np.zeros_like(target_values)
+            else:
+                current = current_by_publisher.get(id(publisher))
+                if current is None or current.shape != target_values.shape:
+                    raise RuntimeError(
+                        "current joint state does not match policy handoff target"
+                    )
+                start_values = np.asarray(current, dtype=np.float64).reshape(-1)
+                max_position_delta = max(
+                    max_position_delta,
+                    float(
+                        np.max(
+                            np.abs(target_values - start_values),
+                            initial=0.0,
+                        )
+                    ),
+                )
+            start_parts.append(start_values.copy())
+            target_parts.append(target_values.copy())
+
+        if not start_parts:
+            raise ValueError("policy handoff requires at least one action group")
+        start = np.concatenate(start_parts)
+        target = np.concatenate(target_parts)
+        velocity_limit = self._initial_pose_sync_max_velocity_rad_s
+        required_duration = max_position_delta / velocity_limit
+        if required_duration > maximum_duration:
+            raise RuntimeError(
+                "policy handoff requires "
+                f"{required_duration:.3f}s for max joint delta "
+                f"{max_position_delta:.3f}rad at {velocity_limit:.3f}rad/s, "
+                f"exceeding the {maximum_duration:.3f}s safety limit"
+            )
+
+        interval_count = max(1, int(math.ceil(required_duration * rate_hz)))
+        effective_duration = interval_count / rate_hz
+        if effective_duration > maximum_duration + 1e-9:
+            raise RuntimeError(
+                "policy handoff sampling would exceed the configured "
+                f"{maximum_duration:.3f}s safety limit"
+            )
+        ramp = np.linspace(
+            start,
+            target,
+            num=interval_count + 1,
+            axis=0,
+            dtype=np.float64,
+        )
+        return ramp, effective_duration
+
+    def publish_current_pose_hold(
+        self,
+        action_keys: Optional[list[str]] = None,
+        duration_s: float = 0.1,
+    ) -> None:
+        """Replace active position trajectories with the latest joint pose."""
+        duration = float(duration_s)
+        if not math.isfinite(duration) or duration <= 0.0:
+            raise ValueError("duration_s must be positive and finite")
+        segments = self._build_current_position_segments(action_keys)
+        if not segments:
+            raise ValueError("current pose hold requires a position action group")
+        self.publish_idle_action(action_keys)
+        self._publish_position_segments(segments, duration)
+
+    def _build_action_segments(
+        self,
+        action: np.ndarray,
+        action_keys: Optional[list[str]],
+    ) -> list[tuple[str, ROS2Publisher, list[str], np.ndarray]]:
         if not self._command_publishers:
             raise RuntimeError("RobotClient command publishers are not enabled")
 
@@ -703,8 +948,7 @@ class RobotClient:
         if not np.all(np.isfinite(values)):
             raise ValueError("action contains non-finite values")
 
-        # Preflight every modality and publisher before publishing anything.
-        plan: list[tuple[str, ROS2Publisher, list[str], int]] = []
+        layout: list[tuple[str, ROS2Publisher, list[str], int]] = []
         resolved_keys: set[str] = set()
         expected_width = 0
         for action_key in keys:
@@ -720,18 +964,16 @@ class RobotClient:
                     f"resolves to {publish_key!r}"
                 )
             resolved_keys.add(publish_key)
-
             publisher_key = f"leader_{publish_key}"
             publisher = self._command_publishers.get(publisher_key)
             if publisher is None:
                 raise RuntimeError(
                     f"command publisher unavailable for action key {publish_key!r}"
                 )
-
             msg_type = cfg.get("msg_type")
             if msg_type == "geometry_msgs/msg/Twist":
-                width = 3
                 joint_names: list[str] = []
+                width = 3
             elif msg_type == "trajectory_msgs/msg/JointTrajectory":
                 configured_names = list(cfg.get("joint_names", []))
                 joint_names = list(self._command_joint_names.get(publisher_key, []))
@@ -750,8 +992,7 @@ class RobotClient:
                     f"unsupported command message type for action key "
                     f"{publish_key!r}: {msg_type!r}"
                 )
-
-            plan.append((msg_type, publisher, joint_names, width))
+            layout.append((msg_type, publisher, joint_names, width))
             expected_width += width
 
         if values.size != expected_width:
@@ -760,18 +1001,91 @@ class RobotClient:
                 f"received {values.size}, expected {expected_width} for keys {keys!r}"
             )
 
+        segments = []
         offset = 0
-        for msg_type, publisher, joint_names, width in plan:
-            segment = values[offset:offset + width]
+        for msg_type, publisher, joint_names, width in layout:
+            segment = values[offset:offset + width].copy()
             offset += width
-            if msg_type == "geometry_msgs/msg/Twist":
-                self._publish_twist(publisher, segment)
-            else:
-                self._publish_joint_trajectory(
-                    publisher,
-                    joint_names,
-                    segment,
+            segments.append((msg_type, publisher, joint_names, segment))
+        return segments
+
+    def _build_current_position_segments(
+        self,
+        action_keys: Optional[list[str]],
+    ) -> list[tuple[ROS2Publisher, list[str], np.ndarray]]:
+        keys = list(self._action_keys if action_keys is None else action_keys)
+        planned = []
+        missing = []
+        stale = []
+        now = time.monotonic()
+        with self._lock:
+            positions_by_name = dict(self._joint_positions_by_name)
+            timestamps_by_name = dict(self._joint_position_timestamps_by_name)
+            max_age_s = self._initial_pose_sync_state_max_age_s
+        for action_key in keys:
+            publish_key = self._resolve_action_key(action_key)
+            cfg = self._action_groups.get(publish_key)
+            if cfg is None:
+                raise ValueError(f"unknown action key: {action_key!r}")
+            if cfg.get("msg_type") == "geometry_msgs/msg/Twist":
+                continue
+            publisher_key = f"leader_{publish_key}"
+            publisher = self._command_publishers.get(publisher_key)
+            if publisher is None:
+                raise RuntimeError(
+                    f"command publisher unavailable for action key {publish_key!r}"
                 )
+            joint_names = list(self._command_joint_names.get(publisher_key, []))
+            group_missing = [
+                name
+                for name in joint_names
+                if name not in positions_by_name or name not in timestamps_by_name
+            ]
+            missing.extend(group_missing)
+            if group_missing:
+                continue
+            group_stale = [
+                (name, max(0.0, now - timestamps_by_name[name]))
+                for name in joint_names
+                if max(0.0, now - timestamps_by_name[name]) > max_age_s
+            ]
+            stale.extend(group_stale)
+            if group_stale:
+                continue
+            values = np.asarray(
+                [positions_by_name[name] for name in joint_names],
+                dtype=np.float64,
+            )
+            if not np.all(np.isfinite(values)):
+                raise RuntimeError("current joint state contains non-finite values")
+            planned.append((publisher, joint_names, values))
+        if missing:
+            missing_names = ", ".join(sorted(set(missing)))
+            raise RuntimeError(f"current joint state unavailable: {missing_names}")
+        if stale:
+            stale_by_name = {name: age for name, age in stale}
+            stale_details = ", ".join(
+                f"{name}={age:.3f}s"
+                for name, age in sorted(stale_by_name.items())
+            )
+            raise RuntimeError(
+                "current joint state stale: "
+                f"{stale_details} (max {max_age_s:.3f}s)"
+            )
+        return planned
+
+    def _publish_position_segments(
+        self,
+        segments: list[tuple[ROS2Publisher, list[str], np.ndarray]],
+        duration_s: float,
+    ) -> None:
+        for publisher, joint_names, values in segments:
+            self._publish_joint_trajectory(
+                publisher,
+                joint_names,
+                values,
+                time_from_start_s=duration_s,
+            )
 
     def publish_idle_action(self, action_keys: Optional[list[str]] = None) -> None:
         """Publish safe idle commands for velocity-like action topics.
@@ -867,6 +1181,7 @@ class RobotClient:
         publisher: ROS2Publisher,
         joint_names: list[str],
         values: np.ndarray,
+        time_from_start_s: float = 0.0,
     ) -> None:
         Header = get_message_class("std_msgs/msg/Header")
         Time = get_message_class("builtin_interfaces/msg/Time")
@@ -874,12 +1189,20 @@ class RobotClient:
         JointTrajectoryPoint = get_message_class(
             "trajectory_msgs/msg/JointTrajectoryPoint"
         )
+        duration_s = float(time_from_start_s)
+        if not math.isfinite(duration_s) or duration_s < 0.0:
+            raise ValueError("time_from_start_s must be finite and non-negative")
+        duration_sec = int(math.floor(duration_s))
+        duration_nanosec = int(round((duration_s - duration_sec) * 1_000_000_000))
+        if duration_nanosec >= 1_000_000_000:
+            duration_sec += 1
+            duration_nanosec -= 1_000_000_000
         point = JointTrajectoryPoint(
             positions=np.asarray(values, dtype=np.float64),
             velocities=np.zeros(0, dtype=np.float64),
             accelerations=np.zeros(0, dtype=np.float64),
             effort=np.zeros(0, dtype=np.float64),
-            time_from_start=Duration(sec=0, nanosec=0),
+            time_from_start=Duration(sec=duration_sec, nanosec=duration_nanosec),
         )
         publisher.publish(
             header=Header(stamp=Time(sec=0, nanosec=0), frame_id=""),

@@ -121,7 +121,11 @@ jest.mock('../../../components/FileBrowserModal', () => {
     return (
       <button
         type="button"
-        onClick={() => onFileSelect({ full_path: '/workspace/selected' })}
+        onClick={() => onFileSelect({
+          full_path: title === 'Select inference data folder'
+            ? '/workspace/rosbag2/Task_700009_OMX_Insert_F2_Intern_MCAP'
+            : '/workspace/selected',
+        })}
         data-overlay-z-class={overlayZClass}
       >
         Choose {title}
@@ -139,10 +143,17 @@ function renderWorkspace({
   workspaceStatusOpen = true,
   onCloseWorkspaceStatus = jest.fn(),
   robotType = 'ffw_sg2_rev1',
+  recordingFolder = null,
   sendRecordCommand = jest.fn().mockResolvedValue({ success: true }),
+  getDatasetInfo = jest.fn().mockResolvedValue({ success: false }),
 } = {}) {
-  useRosServiceCaller.mockReturnValue({ sendRecordCommand });
+  useRosServiceCaller.mockReturnValue({ sendRecordCommand, getDatasetInfo });
   const initialTasks = taskReducer(undefined, { type: '@@INIT' });
+  const initialRecordingFolder = recordingFolder ?? (
+    workspaceMode === 'recording'
+      ? '/workspace/rosbag2/Task_playground_recording_MCAP'
+      : ''
+  );
   const store = configureStore({
     reducer: { tasks: taskReducer, offlineRL: offlineRLReducer },
     preloadedState: {
@@ -153,6 +164,7 @@ function renderWorkspace({
           ...initialTasks.inferenceTaskInfo,
           inferenceMode,
           recordInferenceMode: false,
+          recordingFolder: initialRecordingFolder,
         },
         inferenceStatus: {
           ...initialTasks.inferenceStatus,
@@ -177,6 +189,7 @@ function renderWorkspace({
     ...view,
     store,
     sendRecordCommand,
+    getDatasetInfo,
     onCloseWorkspaceStatus,
   };
 }
@@ -262,7 +275,18 @@ describe('OfflineRLInferenceWorkspace', () => {
     expect(screen.getByText('ffw_sg2_rev1')).toBeInTheDocument();
     expect(screen.getByLabelText('Task Instruction')).toHaveValue('');
     expect(screen.getByLabelText('Add ROBOTIS License')).not.toBeChecked();
-    expect(screen.getByLabelText('Recording MCAP Dataset')).toHaveValue('');
+    await waitFor(() => {
+      expect(screen.getByLabelText('Inference Dataset Name'))
+        .toHaveValue('playground_recording');
+      expect(sendRecordCommand).toHaveBeenCalledWith(
+        'prepare_session',
+        expect.objectContaining({
+          taskSource: 'inference',
+          recordingFolder:
+            '/workspace/rosbag2/Task_playground_recording_MCAP',
+        })
+      );
+    });
     expect(screen.queryByTestId('inference-controls')).not.toBeInTheDocument();
     expect(screen.queryByTestId('inference-settings')).not.toBeInTheDocument();
     expect(screen.getByTestId('mock-workspace-status-modal'))
@@ -279,15 +303,14 @@ describe('OfflineRLInferenceWorkspace', () => {
           taskSource: 'inference',
           taskInstruction: ['ACT_dataset'],
           includeRobotisLicense: false,
-          recordingFolder: expect.stringMatching(
-            /^\/workspace\/rosbag2\/Task_.+_inference_MCAP$/
-          ),
+          recordingFolder:
+            '/workspace/rosbag2/Task_playground_recording_MCAP',
         })
       );
     });
     const recordingFolder = store.getState().tasks.inferenceTaskInfo.recordingFolder;
-    expect(recordingFolder).toMatch(
-      /^\/workspace\/rosbag2\/Task_.+_inference_MCAP$/
+    expect(recordingFolder).toBe(
+      '/workspace/rosbag2/Task_playground_recording_MCAP'
     );
     expect(store.getState().offlineRL.replayBufferPath).toBe(recordingFolder);
     expect(store.getState().tasks.sharedTaskInfo.taskInstruction)
@@ -337,6 +360,66 @@ describe('OfflineRLInferenceWorkspace', () => {
       'title',
       'Locked while recording or saving an episode'
     );
+  });
+
+  test('accepts a new dataset name and prepares a standard Record folder', async () => {
+    const { sendRecordCommand } = renderWorkspace({
+      workspaceMode: 'recording',
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /New Dataset/i }));
+    const datasetInput = screen.getByLabelText('Inference Dataset Name');
+    fireEvent.change(datasetInput, { target: { value: 'F2 조립 작업' } });
+    fireEvent.keyDown(datasetInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(datasetInput).toHaveValue('F2_조립_작업');
+      expect(sendRecordCommand).toHaveBeenCalledWith(
+        'prepare_session',
+        expect.objectContaining({
+          taskSource: 'inference',
+          recordingFolder: '/workspace/rosbag2/Task_F2_조립_작업_MCAP',
+        })
+      );
+    });
+  });
+
+  test('loads the subtask plan from an existing standard Record dataset', async () => {
+    const getDatasetInfo = jest.fn().mockResolvedValue({
+      success: true,
+      dataset_info: {
+        task_instruction: 'Insert the OMX components',
+        subtask_instruction: ['Approach', 'Insert', 'Release'],
+        episode_count: 98,
+        success_episode_indices: [0, 1, 99],
+        failure_episode_indices: [],
+        unlabeled_episode_indices: [],
+      },
+    });
+    const { store } = renderWorkspace({
+      workspaceMode: 'recording',
+      getDatasetInfo,
+    });
+
+    fireEvent.click(screen.getByRole('button', {
+      name: 'Browse Inference Data Folder',
+    }));
+    fireEvent.click(screen.getByRole('button', {
+      name: 'Choose Select inference data folder',
+    }));
+
+    const folder =
+      '/workspace/rosbag2/Task_700009_OMX_Insert_F2_Intern_MCAP';
+    await waitFor(() => {
+      expect(getDatasetInfo).toHaveBeenCalledWith(folder);
+      expect(screen.getByLabelText('Count')).toHaveValue(3);
+      expect(screen.getByLabelText('Subtask 1 instruction'))
+        .toHaveValue('Approach');
+      expect(store.getState().tasks.sharedTaskInfo.taskInstruction)
+        .toEqual(['Insert the OMX components']);
+      expect(screen.getByLabelText('Saved recording episodes'))
+        .toHaveTextContent('100');
+    });
   });
 
   test('records ordered subtasks and labels the completed episode once', async () => {
@@ -416,22 +499,24 @@ describe('OfflineRLInferenceWorkspace', () => {
     });
   });
 
-  test('connects Model to inference and keeps the MCAP source separate from Step 3', () => {
+  test('connects Model and a name-only inference recording target', () => {
     const { store } = renderWorkspace();
     const model = screen.getByLabelText('Model');
-    const dataset = screen.getByLabelText('MCAP Dataset');
+    const dataset = screen.getByLabelText('Inference Dataset Name');
 
     fireEvent.change(model, { target: { value: '/workspace/model/act' } });
     fireEvent.change(dataset, {
-      target: { value: '/workspace/rosbag2/Task_test_inference_MCAP' },
+      target: { value: 'test_inference' },
     });
 
     expect(store.getState().tasks.inferenceTaskInfo.policyPath)
       .toBe('/workspace/model/act');
     expect(store.getState().offlineRL.replayBufferPath)
       .toBe('/workspace/rosbag2/Task_test_inference_MCAP');
+    expect(store.getState().tasks.inferenceTaskInfo.recordingFolder)
+      .toBe('/workspace/rosbag2/Task_test_inference_MCAP');
     expect(store.getState().offlineRL.datasetPath).toBe('');
-    expect(dataset).toHaveValue('/workspace/rosbag2/Task_test_inference_MCAP');
+    expect(dataset).toHaveValue('test_inference');
     expect(screen.queryByLabelText('Checkpoint')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Browse Model' }));
@@ -443,12 +528,14 @@ describe('OfflineRLInferenceWorkspace', () => {
     expect(store.getState().tasks.inferenceTaskInfo.policyPath)
       .toBe('/workspace/selected');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Browse MCAP Dataset' }));
     fireEvent.click(screen.getByRole('button', {
-      name: 'Choose Select source MCAP dataset',
+      name: 'Browse Inference Data Folder',
+    }));
+    fireEvent.click(screen.getByRole('button', {
+      name: 'Choose Select inference data folder',
     }));
     expect(store.getState().offlineRL.replayBufferPath)
-      .toBe('/workspace/selected');
+      .toBe('/workspace/rosbag2/Task_700009_OMX_Insert_F2_Intern_MCAP');
     expect(store.getState().offlineRL.datasetPath).toBe('');
   });
 
@@ -465,7 +552,7 @@ describe('OfflineRLInferenceWorkspace', () => {
     renderWorkspace({ inferencePhase: InferencePhase.INFERENCING });
 
     expect(screen.getByLabelText('Model')).toBeDisabled();
-    expect(screen.getByLabelText('MCAP Dataset')).toBeDisabled();
+    expect(screen.getByLabelText('Inference Dataset Name')).toBeDisabled();
     expect(screen.queryByLabelText('Checkpoint')).not.toBeInTheDocument();
   });
 

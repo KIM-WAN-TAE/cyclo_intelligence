@@ -1,0 +1,100 @@
+{
+  "checked_on_utc": "2026-10-15",
+  "reference_model": "Dongkkka/Screw_100k",
+  "reference_metadata_sha256": {
+    "config.json": "1699ba78f014fc54b3826bbc9a7a0bf8d7a5a3c8e85e2f11e4f4a24443a929f4",
+    "processor_config.json": "c679502277c318006c0f3eaba01c21a068aee86b9a90a2507da239ed076577b2",
+    "tt_rtc_manifest.json": "bf9fe6e6a47e8f3addfef710d2966491266d6e1754e2f0317958f2aeb79aa37f"
+  },
+  "gr00t_code_commit": "e81d02b5c561dfafd0556f2a4a602016e670920c",
+  "runtime_patch_sha256": "79e17e39a7a1c3c8db8f6091bfcad90a61bbd5b093bd7d5f1260a7e89bda3ae8",
+  "guide_files_sha256": {
+    "Dockerfile": "6b9fb28b146cba26b01b8b28e14a29a74476a3ad79d8f62556cec76623988e0e",
+    "README.md": "0a15741c33d8962a2d8c8a33520f5574e1e8064faec19403e9f957d943649615",
+    "launch_tt_rtc.py": "70ead8ff75423670eda6e3d84492f50c324f74e4f55a3c9debee80e0a5affe78",
+    "offline_check.py": "15696f954b450c95b751093164d7384d933217379e39dd0f94e789b6108ef56c",
+    "prepare.py": "209c00ab49b948dc984c66ecd8977d4da2bdc74d8485f09ca89604f937d90c35",
+    "test_tt_rtc_training.py": "2d979b147837f3e5a9f9eebf7f8522e4d91543d39799c548f20b373f3fc605f0",
+    "training_only.patch": "31a1a521e206681da3fe36823737e1b51f75ed93671a2d5512aae79a8ad12958"
+  },
+  "environment": {
+    "image": "robotis/groot-zenoh:1.3.4-arm64",
+    "image_id_prefix": "06774776b084",
+    "architecture": "aarch64",
+    "torch": "2.10.0",
+    "transformers": "4.57.6",
+    "diffusers": "0.35.0.dev0",
+    "accelerate": "1.13.0",
+    "gpu_attached": false,
+    "network": "none"
+  },
+  "passed": {
+    "clean_sequential_patch_application_to_pinned_commit": true,
+    "clean_patched_files_match_cpu_test_source": true,
+    "cpu_action_head_contract_tests": 7,
+    "delay_cases": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "checks": [
+      "prefix exactness and per-token time",
+      "postfix mask and zero direct gradient for prefix/padding",
+      "invalid action profile rejection",
+      "config save/load",
+      "real DiT and AlternateVLDiT forward/backward",
+      "native objective equivalence at delay zero",
+      "postfix prediction depends on prefix"
+    ],
+    "training_entrypoint_import_from_clean_patched_source": true,
+    "yaml_generation_and_check_only": true,
+    "warning_checks_and_custom_modality_registry_stats": true,
+    "reference_cyclo_capability_loader": true,
+    "python_syntax_and_readme_bash_syntax": true,
+    "actual_dataset_loader": {
+      "dataset_episodes": 16,
+      "episode": 0,
+      "frame": 0,
+      "video_shapes": {
+        "cam_left_head": [
+          1,
+          1,
+          480,
+          640,
+          3
+        ],
+        "cam_left_wrist": [
+          1,
+          1,
+          480,
+          640,
+          3
+        ],
+        "cam_right_wrist": [
+          1,
+          1,
+          480,
+          640,
+          3
+        ]
+      },
+      "data_only": true,
+      "robot_connection": false
+    }
+  },
+  "scope": {
+    "config_schema_fixture": "Screw_100k metadata only; not a chosen training base",
+    "dataset_view_and_statistics": "temporary copy under /tmp; original dataset mounted read-only",
+    "cpu_tests": "reduced hidden dimension action head with full 40x132 action interface",
+    "dockerfile_build_performed": false,
+    "ordinary_base_weights_downloaded": false,
+    "full_model_gpu_forward_performed": false,
+    "optimizer_training_run_performed": false,
+    "new_trained_checkpoint_created": false,
+    "robot_or_services_started": false
+  }
+}

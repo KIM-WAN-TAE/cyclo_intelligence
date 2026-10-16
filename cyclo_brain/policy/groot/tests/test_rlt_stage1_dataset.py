@@ -236,6 +236,35 @@ class RLTStage1DatasetTests(unittest.TestCase):
                 [["grasp the jelly bag"], ["grasp the jelly bag"]],
             )
 
+    def test_maps_legacy_single_head_video_to_gr00t_left_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dataset"
+            self._make_dataset(root)
+            info_path = root / "meta/info.json"
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            canonical = "observation.images.rgb.cam_left_head"
+            legacy = "observation.images.rgb.cam_head"
+            info["features"][legacy] = info["features"].pop(canonical)
+            info_path.write_text(json.dumps(info), encoding="utf-8")
+            canonical_video = root / "videos/chunk-000" / canonical
+            legacy_video = root / "videos/chunk-000" / legacy
+            canonical_video.rename(legacy_video)
+
+            source = RLTStage1LeRobotV21Source(
+                root,
+                parquet_reader=lambda _path: {
+                    "observation.state": np.arange(44, dtype=np.float32).reshape(2, 22),
+                    "task_index": [0, 0],
+                },
+                video_reader=lambda _path: iter(
+                    np.zeros((2, 4, 5, 3), dtype=np.uint8)
+                ),
+            )
+
+            self.assertEqual(source._camera_features["cam_left_head"], legacy)
+            observation = next(source.iter_batches(2))
+            self.assertEqual(set(observation["video"]), set(CAMERA_KEYS))
+
     def test_rejects_lerobot_v30_before_video_decode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "dataset"

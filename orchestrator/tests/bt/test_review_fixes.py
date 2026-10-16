@@ -85,6 +85,9 @@ _install_ros_stubs()
 
 from orchestrator.bt.actions.joint_control import _coerce_positions  # noqa: E402
 from orchestrator.bt.actions.send_command import (  # noqa: E402
+    COMMAND_STAGES,
+    INITIAL_POSE_SYNC_MAX_DURATION_SEC,
+    RESUME_PHASE_TIMEOUT_SEC,
     SendCommand,
     _service_type_from_model,
 )
@@ -134,6 +137,13 @@ def test_resume_send_command_legacy_simulation_ignores_mode():
     )
 
     assert action.inference_mode == ''
+
+
+def test_resume_phase_timeout_covers_maximum_initial_pose_sync():
+    resume_stage = COMMAND_STAGES['RESUME'][0]
+
+    assert RESUME_PHASE_TIMEOUT_SEC > INITIAL_POSE_SYNC_MAX_DURATION_SEC
+    assert resume_stage['timeout'] == RESUME_PHASE_TIMEOUT_SEC
 
 
 def test_load_send_command_sets_acceleration_mode():

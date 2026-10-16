@@ -22,7 +22,10 @@ import TaskCommand, { EpisodeOutcome } from '../constants/taskCommand';
 import TrainingCommand from '../constants/trainingCommand';
 import EditDatasetCommand from '../constants/commands';
 import rosConnectionManager from '../utils/rosConnectionManager';
-import { getInferenceRecordingSessionId } from '../utils/inferenceRecordingFolder';
+import {
+  getInferenceRecordingSessionId,
+  getRecordingDatasetFolderInfo,
+} from '../utils/inferenceRecordingFolder';
 import { DEFAULT_PATHS } from '../constants/paths';
 import {
   selectInferenceTaskInfo,
@@ -103,15 +106,21 @@ export function getActionPolicyCommandFields(
         ? options.actionPolicyMode
         : taskInfo.actionPolicyMode
     ).trim().toLowerCase();
+  const rltBundlePath = String(taskInfo.rltBundlePath || '').trim();
+  // RLT is an optional preload. A stale checked state without a selected
+  // bundle must not make an otherwise valid base-policy deploy fail.
+  const rltEnabled = Boolean(taskInfo.rltEnabled && rltBundlePath);
   return {
-    rlt_enabled: Boolean(taskInfo.rltEnabled),
-    rlt_bundle_path: String(taskInfo.rltBundlePath || '').trim(),
+    rlt_enabled: rltEnabled,
+    rlt_bundle_path: rltEnabled ? rltBundlePath : '',
     rlt_robot_override: Boolean(
-      Object.prototype.hasOwnProperty.call(options, 'rltRobotOverride')
-        ? options.rltRobotOverride
-        : taskInfo.rltRobotOverride
+      rltEnabled && (
+        Object.prototype.hasOwnProperty.call(options, 'rltRobotOverride')
+          ? options.rltRobotOverride
+          : taskInfo.rltRobotOverride
+      )
     ),
-    action_policy_mode: requestedMode === 'rlt' ? 'rlt' : 'base',
+    action_policy_mode: rltEnabled && requestedMode === 'rlt' ? 'rlt' : 'base',
   };
 }
 
@@ -121,6 +130,15 @@ export function isInferenceCommandRequest(page, taskSource = '') {
     requestedTaskSource === 'inference' ||
     (requestedTaskSource !== 'record' && page === PageType.INFERENCE)
   );
+}
+
+export function buildInitialPoseSyncTaskInfo(taskInfo = {}) {
+  return {
+    initial_pose_sync: Boolean(taskInfo.initialPoseSync),
+    initial_pose_sync_duration_s: Number(
+      taskInfo.initialPoseSyncDurationS ?? 5.0
+    ),
+  };
 }
 
 export function getCommandRecordingFolder(taskInfo = {}, options = {}) {
@@ -133,11 +151,29 @@ export function getCommandRecordingFolder(taskInfo = {}, options = {}) {
   ).trim();
 }
 
-export function getInferenceTaskTags(taskInfo = {}, inferenceMode = 'simulation') {
+export function getRecordInferenceMode(
+  taskInfo = {},
+  inferenceMode = 'simulation',
+  options = {}
+) {
+  return inferenceMode === 'robot' && Boolean(
+    taskInfo.recordInferenceMode || options.forceInferenceRecording
+  );
+}
+
+export function getInferenceTaskTags(
+  taskInfo = {},
+  inferenceMode = 'simulation',
+  recordingSource = ''
+) {
   const tags = [`inference_mode:${inferenceMode}`];
   const policyType = String(taskInfo.policyType || '').trim();
   if (policyType) {
     tags.push(`policy_type:${policyType}`);
+  }
+  const source = String(recordingSource || '').trim().toLowerCase();
+  if (['inference', 'intervention', 'total'].includes(source)) {
+    tags.push(`recording_source:${source}`);
   }
   return tags;
 }
@@ -480,6 +516,11 @@ export function useRosServiceCaller() {
         );
         const imageResize = options.imageResize || null;
         const inferenceMode = options.inferenceMode || taskInfo.inferenceMode || 'simulation';
+        const recordInferenceMode = getRecordInferenceMode(
+          taskInfo,
+          inferenceMode,
+          options
+        );
         const policyPath = String(taskInfo.policyPath || '').trim();
         const {
           accelerationMode,
@@ -495,24 +536,30 @@ export function useRosServiceCaller() {
         const inferenceRecordingSessionId = recordingFolder
           ? getInferenceRecordingSessionId(recordingFolder)
           : '';
-        if (recordingFolder && !inferenceRecordingSessionId) {
+        const recordingDataset = recordingFolder
+          ? getRecordingDatasetFolderInfo(recordingFolder)
+          : null;
+        if (recordingFolder && !recordingDataset) {
           throw new Error(
-            'RL Recording folder must be an inference dataset directly under /workspace/rosbag2'
+            'Recording folder must be a Task_*_MCAP dataset directly under /workspace/rosbag2'
           );
         }
         const request = {
           task_info: {
             task_num: inferenceRequest
-              ? inferenceRecordingSessionId
+              ? (inferenceRecordingSessionId || String(taskInfo.taskNum ?? ''))
               : String(taskInfo.taskNum ?? ''),
             task_name: String(taskName),
             task_type: String(taskType),
             task_instruction: taskInstruction,
             subtask_instruction: subtaskInstruction,
             policy_path: policyPath,
-            record_inference_mode:
-              inferenceMode === 'robot' && Boolean(taskInfo.recordInferenceMode),
-            tags: getInferenceTaskTags(taskInfo, inferenceMode),
+            record_inference_mode: recordInferenceMode,
+            tags: getInferenceTaskTags(
+              taskInfo,
+              inferenceMode,
+              options.recordingSource
+            ),
             control_hz: Number(taskInfo.controlHz || 100),
             inference_hz: Number(taskInfo.inferenceHz || 15),
             chunk_align_window_s: Number(
@@ -530,7 +577,9 @@ export function useRosServiceCaller() {
             action_request_mode: actionRequestMode,
             acceleration_mode: accelerationMode || 'pytorch',
             acceleration_engine_path: accelerationEnginePath,
+            recording_folder: recordingFolder,
             ...actionPolicyFields,
+            ...buildInitialPoseSyncTaskInfo(taskInfo),
           },
           command: Number(command_enum),
           episode_outcome: getEpisodeOutcomeForCommand(
@@ -963,6 +1012,9 @@ export function useRosServiceCaller() {
           case 'prune_oldest':
             command_enum = EditDatasetCommand.PRUNE_OLDEST;
             break;
+          case 'relabel':
+            command_enum = EditDatasetCommand.RELABEL;
+            break;
           default:
             throw new Error(`Unknown command: ${command}`);
         }
@@ -999,6 +1051,9 @@ export function useRosServiceCaller() {
             prune_oldest_failure_count: Number(
               editDatasetInfo.pruneOldestFailureCount || 0
             ),
+            relabel_task_dir: editDatasetInfo.relabelTaskDir || '',
+            relabel_episode_num: editDatasetInfo.relabelEpisodeNums || [],
+            relabel_success: Boolean(editDatasetInfo.relabelSuccess),
           }
         );
 
@@ -1024,6 +1079,47 @@ export function useRosServiceCaller() {
         return result;
       } catch (error) {
         console.error('Failed to get dataset info:', error);
+        throw new Error(`${error.message || error}`);
+      }
+    },
+    [callService]
+  );
+
+  const startDatasetCuration = useCallback(
+    async (command, jobId = '', requestPayload = {}) => {
+      const commandMap = { analyze: 0, apply: 1, cancel: 2 };
+      const commandEnum = commandMap[String(command || '').toLowerCase()];
+      if (commandEnum === undefined) {
+        throw new Error(`Unknown curation command: ${command}`);
+      }
+      try {
+        return await callService(
+          '/data/curation/start',
+          'interfaces/srv/StartDatasetCuration',
+          {
+            command: commandEnum,
+            job_id: String(jobId || ''),
+            request_json: JSON.stringify(requestPayload || {}),
+          }
+        );
+      } catch (error) {
+        console.error('Failed to start dataset curation:', error);
+        throw new Error(`${error.message || error}`);
+      }
+    },
+    [callService]
+  );
+
+  const getDatasetCurationStatus = useCallback(
+    async (jobId = '') => {
+      try {
+        return await callService(
+          '/data/curation/status',
+          'interfaces/srv/GetDatasetCurationStatus',
+          { job_id: String(jobId || '') }
+        );
+      } catch (error) {
+        console.error('Failed to get dataset curation status:', error);
         throw new Error(`${error.message || error}`);
       }
     },
@@ -1176,6 +1272,8 @@ export function useRosServiceCaller() {
     browseFile,
     sendEditDatasetCommand,
     getDatasetInfo,
+    startDatasetCuration,
+    getDatasetCurationStatus,
     controlHfServer,
     getTrainingInfo,
     getReplayData,

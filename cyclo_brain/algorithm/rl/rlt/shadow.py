@@ -330,6 +330,10 @@ def load_groot_rlt_shadow_policy(
             fixed_standard_deviation=fixed_standard_deviation,
             hidden_dims=tuple(hidden_dims),
         )
+    actor.mlp_normalization = config.get("mlp_normalization")
+    if actor.mlp_normalization is not None:
+        from .normalization import validate_normalization
+        actor.mlp_normalization = validate_normalization(actor.mlp_normalization, spec.action_dim)
     actor_state = payload.get("actor")
     if not isinstance(actor_state, Mapping):
         raise ValueError("RLT actor state is invalid")

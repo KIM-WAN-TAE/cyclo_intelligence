@@ -170,19 +170,26 @@ class DataManager:
 
     # Progress queue for multiprocessing communication
     _progress_queue = None
+    DEFAULT_RECORDING_ROOT_PATH = Path('/workspace/rosbag2')
 
     def __init__(
             self,
             save_root_path,
             robot_type,
-            task_info):
+            task_info,
+            recording_root_path=None):
+        recording_root = Path(
+            recording_root_path
+            if recording_root_path is not None
+            else self.DEFAULT_RECORDING_ROOT_PATH
+        )
         self._robot_type = robot_type
         self._save_repo_name = self._make_save_repo_name(
-            save_root_path,
+            recording_root,
             task_info,
         )
         self._save_path = save_root_path / self._save_repo_name
-        self._save_rosbag_path = '/workspace/rosbag2/' + self._save_repo_name
+        self._save_rosbag_path = str(recording_root / self._save_repo_name)
         self._task_info = task_info
         self._main_task_instruction = self._get_main_task_instruction(task_info)
         self._subtask_instructions = self._get_subtask_instructions(task_info)
@@ -234,8 +241,31 @@ class DataManager:
         self._state_lock = threading.Lock()
 
     @classmethod
-    def _make_save_repo_name(cls, save_root_path, task_info) -> str:
+    def _make_save_repo_name(cls, recording_root_path, task_info) -> str:
         """Return the task folder name and normalise inference metadata."""
+        recording_folder = str(
+            getattr(task_info, 'recording_folder', '') or ''
+        ).strip().rstrip('/')
+        if recording_folder:
+            root = Path(os.path.abspath(str(recording_root_path)))
+            selected = Path(os.path.abspath(recording_folder))
+            folder_name = selected.name
+            if (
+                selected.parent != root
+                or len(folder_name) > 240
+                or not re.fullmatch(r'Task_.+_MCAP', folder_name)
+                or '..' in folder_name
+                or any(
+                    ord(char) < 32 or ord(char) == 127
+                    for char in folder_name
+                )
+            ):
+                raise ValueError(
+                    'recording_folder must be a Task_*_MCAP directory '
+                    f'directly under {root}'
+                )
+            return folder_name
+
         task_type = getattr(task_info, 'task_type', '') or ''
         if task_type == 'inference':
             record_id = str(getattr(task_info, 'task_num', '') or '').strip()
@@ -249,7 +279,9 @@ class DataManager:
             else:
                 # Compatibility for callers predating orchestrator-owned
                 # inference session IDs.
-                record_id = cls._make_unique_inference_record_id(save_root_path)
+                record_id = cls._make_unique_inference_record_id(
+                    recording_root_path
+                )
             task_info.task_num = record_id
             task_info.task_name = 'inference'
             return f'Task_{record_id}_inference_MCAP'

@@ -43,6 +43,14 @@ def test_groot_compose_preserves_pythonpath_for_direct_module_commands():
     assert "- PYTHONPATH=/app:/gr00t:/cyclo_brain_src" in groot_section
 
 
+def test_groot_compose_grants_video_group_to_one_shot_training_jobs():
+    contents = (REPO_ROOT / "docker" / "docker-compose.yml").read_text()
+    groot_section = contents.split("\n  groot:\n", maxsplit=1)[1]
+
+    assert "group_add:" in groot_section
+    assert '- "${VIDEO_GID:-44}"' in groot_section
+
+
 def test_interactive_bashrc_includes_simple_ros_zenoh_block():
     dockerfiles = (
         REPO_ROOT / "docker" / "Dockerfile.arm64",

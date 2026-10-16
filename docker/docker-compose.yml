@@ -281,6 +281,11 @@ services:
     # Main runtime's control loop tries SCHED_FIFO — let the kernel grant it.
     cap_add:
       - SYS_NICE
+    # RLT Stage 1/2 run as UID:GID 1000:1000. On Jetson, CUDA device nodes
+    # such as /dev/nvmap are root:video (0660), so the one-shot training
+    # containers need the host video group as a supplementary group.
+    group_add:
+      - "${VIDEO_GID:-44}"
     ulimits:
       rtprio: 99
       rttime: -1
@@ -296,6 +301,15 @@ services:
       # Main-runtime waits on the local engine process while weights and
       # first-time gated backbones download/load.
       - LOAD_POLICY_TIMEOUT_S=${LOAD_POLICY_TIMEOUT_S:-7200}
+      # Keep the next VLA prefix equal to the six actions still queued for
+      # robot execution. Use the switch script for latency-adaptive A/B tests.
+      - CYCLO_TT_RTC_PREFIX_MODE=${CYCLO_TT_RTC_PREFIX_MODE:-fixed_first_6}
+      # Runtime-only sampler override. The checkpoint training contract remains
+      # at four steps, so setting this back to 4 is an immediate rollback.
+      - CYCLO_TT_RTC_NUM_INFERENCE_TIMESTEPS=${CYCLO_TT_RTC_NUM_INFERENCE_TIMESTEPS:-4}
+      # Experimental same-time temporal overlap. Keep disabled until a model
+      # passes offline A/B validation; set to 4 explicitly for qualification.
+      - CYCLO_TT_RTC_TEMPORAL_OVERLAP_STEPS=${CYCLO_TT_RTC_TEMPORAL_OVERLAP_STEPS:-0}
       - CMD_VEL_LINEAR_DEADBAND=0.02
       - CMD_VEL_ANGULAR_DEADBAND=0.02
       - NVIDIA_VISIBLE_DEVICES=all

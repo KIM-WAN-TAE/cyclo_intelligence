@@ -277,6 +277,15 @@ class ConversionService:
             else None
         )
 
+        requested_source_delete = bool(
+            getattr(request, 'delete_source_after_success', False)
+        )
+        if requested_source_delete:
+            self._node.get_logger().warning(
+                'delete_source_after_success was requested but is disabled: '
+                'conversion must preserve the source rosbag2 dataset'
+            )
+
         request_data = {
             'dataset_path': request.dataset_path,
             'robot_type': robot_type,
@@ -289,9 +298,9 @@ class ConversionService:
             'convert_v21': convert_v21,
             'convert_v30': convert_v30,
             'lerobot_output_root': str(lerobot_output_root),
-            'delete_source_after_success': bool(
-                getattr(request, 'delete_source_after_success', False)
-            ),
+            # Source rosbag2 is an immutable input. All conversion-time video
+            # and trimming artifacts belong under /workspace/lerobot.
+            'delete_source_after_success': False,
             'selected_cameras': list(getattr(request, 'selected_cameras', []) or []),
             'camera_rotations': camera_rotations,
             'image_resize': image_resize,

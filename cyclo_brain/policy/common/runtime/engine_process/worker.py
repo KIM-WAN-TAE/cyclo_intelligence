@@ -108,6 +108,8 @@ class EngineWorker:
             action_keys=list(result.get("action_keys", []) or []),
             chunk_size=int(result.get("chunk_size", 0)),
             action_dim=int(result.get("action_dim", 0)),
+            rtc_min_delay_steps=int(result.get("rtc_min_delay_steps", 0)),
+            rtc_max_delay_steps=int(result.get("rtc_max_delay_steps", 0)),
         )
 
     def _get_action(self, request: EngineCommandRequest) -> EngineCommandResponse:
@@ -135,7 +137,13 @@ class EngineWorker:
             message=str(result.get("message", "")),
             chunk_size=int(result.get("chunk_size", 0)),
             action_dim=int(result.get("action_dim", 0)),
+            rtc_reference_chunk_size=int(
+                result.get("rtc_reference_chunk_size", 0)
+            ),
             action_list=flatten_action_list(result.get("action_chunk", [])),
+            rtc_reference_action_list=flatten_action_list(
+                result.get("rtc_reference_action_chunk", [])
+            ),
         )
 
     def _unload_policy(self, request: EngineCommandRequest) -> EngineCommandResponse:

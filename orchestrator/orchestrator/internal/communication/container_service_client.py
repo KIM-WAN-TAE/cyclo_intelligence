@@ -98,6 +98,7 @@ class ServiceResponse:
         for attr in [
             'job_id', 'state', 'step', 'total_steps', 'loss',
             'learning_rate', 'chunk_size', 'action_dim',
+            'initial_pose_sync_duration_s',
         ]:
             if hasattr(response, attr):
                 data[attr] = getattr(response, attr)
@@ -364,6 +365,9 @@ class ContainerServiceClient:
         rlt_bundle_path: str = "",
         action_policy_mode: str = "base",
         rlt_robot_override: bool = False,
+        initial_pose_sync: bool = False,
+        initial_pose_sync_duration_s: float = 5.0,
+        initial_pose_sync_defer_activation: bool = False,
         timeout_sec: Optional[float] = None,
         control_hz: float = 0.0,
     ) -> ServiceResponse:
@@ -407,6 +411,16 @@ class ContainerServiceClient:
             request.action_policy_mode = str(action_policy_mode or "base")
         if hasattr(request, "rlt_robot_override"):
             request.rlt_robot_override = bool(rlt_robot_override)
+        if hasattr(request, "initial_pose_sync"):
+            request.initial_pose_sync = bool(initial_pose_sync)
+        if hasattr(request, "initial_pose_sync_duration_s"):
+            request.initial_pose_sync_duration_s = float(
+                initial_pose_sync_duration_s
+            )
+        if hasattr(request, "initial_pose_sync_defer_activation"):
+            request.initial_pose_sync_defer_activation = bool(
+                initial_pose_sync_defer_activation
+            )
 
         if timeout_sec is None:
             timeout_sec = (

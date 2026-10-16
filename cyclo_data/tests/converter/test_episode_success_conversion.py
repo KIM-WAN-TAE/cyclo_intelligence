@@ -135,6 +135,52 @@ def test_unlabeled_v21_keeps_legacy_schema(tmp_path):
     assert "episode_success" not in converter._v21_features_for_info()
 
 
+def test_action_source_is_written_for_v21_and_v30(tmp_path):
+    v21_episode = _episode(0, True)
+    v21_episode.action_sources = ["vla", "human"]
+    v21 = RosbagToLerobotConverter(
+        ConversionConfig(
+            repo_id="test", output_dir=tmp_path / "v21", use_videos=False
+        )
+    )
+    v21._build_features([v21_episode])
+    v21._task_to_index = {"pick": 0}
+    v21._total_frames = 0
+    v21_path = tmp_path / "action-source-v21.parquet"
+    v21._write_parquet(v21_episode, v21_path)
+
+    assert pq.read_table(v21_path)["action_source"].to_pylist() == [
+        "vla", "human"
+    ]
+    assert v21._v21_features_for_info()["action_source"]["dtype"] == "string"
+
+    v30_episode = _episode(0, True)
+    v30_episode.action_sources = ["vla", "human"]
+    v30 = RosbagToLerobotV30Converter(
+        V30ConversionConfig(
+            repo_id="test", output_dir=tmp_path / "v30-action", use_videos=False
+        )
+    )
+    assert v30.write_from_episodes([v30_episode]) is True
+    v30_path = (
+        tmp_path / "v30-action" / "data" / "chunk-000" / "file-000.parquet"
+    )
+    assert pq.read_table(v30_path)["action_source"].to_pylist() == [
+        "vla", "human"
+    ]
+
+
+def test_incomplete_action_source_labels_are_rejected(tmp_path):
+    converter = RosbagToLerobotConverterBase(
+        ConversionConfig(repo_id="test", output_dir=tmp_path)
+    )
+    complete = _episode(0, True)
+    complete.action_sources = ["vla", "human"]
+
+    with pytest.raises(ValueError, match="incomplete action_source"):
+        converter._build_features([complete, _episode(1, False)])
+
+
 def test_direct_v30_writes_success_feature_and_stats(tmp_path):
     converter = RosbagToLerobotV30Converter(
         V30ConversionConfig(

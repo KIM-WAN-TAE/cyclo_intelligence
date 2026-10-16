@@ -14,7 +14,11 @@ import traceback
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.policy.gr00t_policy import Gr00tPolicy
 
-from runtime.inference_engine import GR00TInference, build_trt_engine
+from runtime.inference_engine import (
+    GR00TInference,
+    TT_RTC_TRT_ENGINE_NAME,
+    build_trt_engine,
+)
 
 
 LOGGER = logging.getLogger("groot_trt_prepare")
@@ -88,7 +92,7 @@ def main() -> int:
     args = _parse_args()
     args.model_path = os.path.normpath(args.model_path)
     engine_path = os.path.normpath(args.engine_path or (
-        os.path.join(args.model_path, "dit_model_tt_rtc_bf16.trt")
+        os.path.join(args.model_path, TT_RTC_TRT_ENGINE_NAME)
         if args.action_request_mode == "tt_rtc" else _default_engine_path(args.model_path)
     ))
     if args.action_request_mode == "tt_rtc" and engine_path == _default_engine_path(args.model_path):

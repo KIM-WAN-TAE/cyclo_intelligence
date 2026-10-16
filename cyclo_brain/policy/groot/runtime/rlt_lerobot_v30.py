@@ -25,6 +25,8 @@ from typing import Any
 
 import numpy as np
 
+from .camera_mapping import resolve_camera_feature_sources
+
 
 def read_dataset_json(path: Path, error_type: type[ValueError]) -> Any:
     try:
@@ -288,20 +290,21 @@ class RLTLeRobotV30Layout:
                 "RLT Stage 2 requires a boolean episode_success feature"
             )
 
-        self.camera_features: dict[str, str] = {}
-        for camera in camera_keys:
-            matches = [
-                str(key)
-                for key, value in features.items()
-                if str(key).endswith(f".{camera}")
-                and isinstance(value, Mapping)
-                and value.get("dtype") == "video"
-            ]
-            if len(matches) != 1:
-                raise RLTLeRobotV30Error(
-                    f"LeRobot v3 must contain exactly one {camera} video"
-                )
-            self.camera_features[str(camera)] = matches[0]
+        video_features = [
+            str(key)
+            for key, value in features.items()
+            if isinstance(value, Mapping) and value.get("dtype") == "video"
+        ]
+        try:
+            self.camera_features = resolve_camera_feature_sources(
+                camera_keys,
+                video_features,
+            )
+        except RuntimeError as error:
+            raise RLTLeRobotV30Error(
+                "LeRobot v3 camera features cannot satisfy the RLT contract: "
+                f"{error}"
+            ) from error
 
         self._data_pattern = self._path_pattern(info.get("data_path"), "data_path")
         self._video_pattern = self._path_pattern(info.get("video_path"), "video_path")

@@ -103,6 +103,9 @@ class TestConversionConfig(unittest.TestCase):
         self.assertEqual(config.chunks_size, 1000)
         self.assertTrue(config.apply_trim)
         self.assertTrue(config.apply_exclude_regions)
+        self.assertFalse(config.trim_stationary_edges)
+        self.assertEqual(config.stationary_action_delta_threshold, 5e-4)
+        self.assertEqual(config.stationary_context_seconds, 0.5)
 
     def test_custom_values(self):
         config = ConversionConfig(
@@ -3093,6 +3096,7 @@ class TestInfoJsonGeneration(unittest.TestCase):
                 "selected_joint_state_topics",
                 "primitive_instructions",
                 "selected_action_topics",
+                "stationary_edge_trim",
             ],
         )
         self.assertEqual(
@@ -3110,6 +3114,16 @@ class TestInfoJsonGeneration(unittest.TestCase):
         )
         self.assertEqual(config["selected_end_effector_topics"], [])
         self.assertEqual(config["primitive_instructions"], [])
+        self.assertEqual(
+            config["stationary_edge_trim"],
+            {
+                "enabled": False,
+                "action_delta_threshold": 5e-4,
+                "context_seconds": 0.5,
+                "scope": "leading_and_trailing_edges_only",
+                "source_rosbag_modified": False,
+            },
+        )
         self.assertNotIn("selected_joints", config)
 
 

@@ -132,6 +132,17 @@ describe('taskInfoSync echo routing', () => {
     }));
   });
 
+  test('round-trips initial pose sync settings', () => {
+    expect(rosTaskInfoToUiTaskInfo({
+      task_type: 'inference',
+      initial_pose_sync: true,
+      initial_pose_sync_duration_s: 3.5,
+    })).toEqual(expect.objectContaining({
+      initialPoseSync: true,
+      initialPoseSyncDurationS: 3.5,
+    }));
+  });
+
   test('hydrates policy type from the existing TaskInfo tags field', () => {
     expect(rosTaskInfoToUiTaskInfo({
       task_type: 'inference',

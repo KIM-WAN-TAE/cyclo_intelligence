@@ -76,9 +76,10 @@ class RecordingService:
     STATUS_TOPIC = '/data/recording/status'
     STATUS_PERIOD_SEC = 0.2  # 5 Hz
 
-    # Matches orchestrator.OrchestratorNode.DEFAULT_SAVE_ROOT_PATH so the
-    # on-disk layout is identical during the C2d-3 → C2d-4 handoff.
+    # Legacy metadata/Hugging Face root. Raw MCAP recordings use the separate
+    # recording root below.
     DEFAULT_SAVE_ROOT_PATH = Path.home() / '.cache/huggingface/lerobot'
+    RECORDING_ROOT_PATH = Path('/workspace/rosbag2')
 
     def __init__(self, node, status_publisher):
         self._node = node
@@ -288,7 +289,7 @@ class RecordingService:
             if existing is not None and existing.is_recording():
                 return existing
         save_repo_name = DataManager._make_save_repo_name(
-            self.DEFAULT_SAVE_ROOT_PATH,
+            self.RECORDING_ROOT_PATH,
             task_info,
         )
         if (existing is not None
@@ -304,6 +305,7 @@ class RecordingService:
             save_root_path=self.DEFAULT_SAVE_ROOT_PATH,
             robot_type=robot_type,
             task_info=task_info,
+            recording_root_path=self.RECORDING_ROOT_PATH,
         )
         if (existing is None
                 or getattr(existing, '_save_repo_name', None)

@@ -56,6 +56,7 @@ const phaseGuideMessages = {
   [InferencePhase.LOADING]: 'Loading model / downloading assets...',
   [InferencePhase.INFERENCING]: 'Inferencing',
   [InferencePhase.PAUSED]: 'Paused',
+  [InferencePhase.SYNCING]: 'Synchronizing initial robot pose...',
 };
 
 const buildRequiredFields = (serviceType, policyType) => {
@@ -68,6 +69,8 @@ const buildRequiredFields = (serviceType, policyType) => {
 
 const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 const API_BASE = '/api';
+const TRT_BUILD_POLL_INTERVAL_MS = 2000;
+const TRT_BUILD_TIMEOUT_MS = 20 * 60 * 1000;
 
 async function readJsonResponse(response) {
   const text = await response.text();
@@ -79,10 +82,11 @@ async function readJsonResponse(response) {
   }
 }
 
-function buildTrtStatusUrl(modelPath, enginePath) {
+function buildTrtStatusUrl(modelPath, enginePath, actionRequestMode) {
   const params = new URLSearchParams();
   params.set('model_path', modelPath);
   if (enginePath) params.set('engine_path', enginePath);
+  params.set('action_request_mode', actionRequestMode || 'async');
   return `${API_BASE}/backends/groot/trt/status?${params.toString()}`;
 }
 
@@ -97,6 +101,7 @@ export default function InferenceControlPanel({
   const inferenceStatus = useSelector((state) => state.tasks.inferenceStatus);
   const recordingControl = useSelector(selectInferenceRecordingControl);
   const rosHost = useSelector((state) => state.ros.rosHost);
+  const robotType = useSelector((state) => state.tasks.robotType);
 
   const [hovered, setHovered] = useState(null);
   const [pressed, setPressed] = useState(null);
@@ -105,6 +110,8 @@ export default function InferenceControlPanel({
   const [pendingRobotDeployIntent, setPendingRobotDeployIntent] = useState(null);
   const [pendingActionPolicyMode, setPendingActionPolicyMode] = useState('');
   const [pendingRobotRltApproval, setPendingRobotRltApproval] = useState(false);
+  const [mlpActivationSequence, setMlpActivationSequence] = useState(0);
+  const [isPreparingTensorRt, setIsPreparingTensorRt] = useState(false);
 
   const { sendRecordCommand } = useRosServiceCaller();
 
@@ -116,8 +123,9 @@ export default function InferenceControlPanel({
   const isLoading = phase === InferencePhase.LOADING;
   const isInferencing = phase === InferencePhase.INFERENCING;
   const isPaused = phase === InferencePhase.PAUSED;
+  const isSyncing = phase === InferencePhase.SYNCING;
   const inferencePhaseRef = useRef(phase);
-  const isModelLoaded = isInferencing || isPaused;
+  const isModelLoaded = isInferencing || isPaused || isSyncing;
   const shouldCheckBackend = isIdle || isPaused;
 
   const {
@@ -149,12 +157,14 @@ export default function InferenceControlPanel({
   // sat frozen between transitions. setInterval gives a steady visual
   // beat while either banner is on screen.
   useEffect(() => {
-    if (!isLoading && !isInferencing && !isBackendWarming) return undefined;
+    if (!isLoading && !isInferencing && !isSyncing && !isBackendWarming) {
+      return undefined;
+    }
     const id = setInterval(() => {
       setSpinnerIndex((prev) => (prev + 1) % spinnerFrames.length);
     }, 100);
     return () => clearInterval(id);
-  }, [isLoading, isInferencing, isBackendWarming]);
+  }, [isLoading, isInferencing, isSyncing, isBackendWarming]);
 
   const validateTaskInfo = useCallback(() => {
     const missingFields = [];
@@ -172,13 +182,6 @@ export default function InferenceControlPanel({
         missingFields.push(field.label);
       }
     }
-    if (
-      taskInfo.rltEnabled &&
-      supportsRltInference(taskInfo.serviceType, taskInfo.policyType) &&
-      !String(taskInfo.rltBundlePath || '').trim()
-    ) {
-      missingFields.push('RLT Bundle Path');
-    }
     return { isValid: missingFields.length === 0, missingFields };
   }, [taskInfo]);
 
@@ -191,25 +194,72 @@ export default function InferenceControlPanel({
     }
     const policyPath = String(taskInfo.policyPath || '').trim();
     if (!policyPath) return true;
+    const enginePath = String(taskInfo.accelerationEnginePath || '').trim();
+    const actionRequestMode = normalizeActionRequestMode(
+      taskInfo.actionRequestMode
+    );
+    const statusUrl = buildTrtStatusUrl(
+      policyPath,
+      enginePath,
+      actionRequestMode
+    );
     try {
-      const response = await fetch(buildTrtStatusUrl(
-        policyPath,
-        String(taskInfo.accelerationEnginePath || '').trim()
-      ));
-      const data = await readJsonResponse(response);
+      let response = await fetch(statusUrl);
+      let data = await readJsonResponse(response);
       if (!response.ok) {
         throw new Error(data.detail || data.message || `status failed (${response.status})`);
       }
       if (data.status === 'ready') return true;
-      toast.error(
-        data.status === 'building'
-          ? 'TRT engine is still building'
-          : 'Build TRT engine before starting inference'
-      );
-      return false;
+
+      setIsPreparingTensorRt(true);
+      if (data.status !== 'building') {
+        response = await fetch(`${API_BASE}/backends/groot/trt/build`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model_path: policyPath,
+            engine_path: enginePath,
+            action_request_mode: actionRequestMode,
+            robot_type: robotType,
+            task_instruction: taskInfo.taskInstruction?.[0] || 'dummy task',
+            force: false,
+          }),
+        });
+        data = await readJsonResponse(response);
+        if (!response.ok) {
+          throw new Error(
+            data.detail || data.message || `build failed (${response.status})`
+          );
+        }
+        toast.success('TRT build started; inference will start when it is ready');
+      }
+
+      const deadline = Date.now() + TRT_BUILD_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        response = await fetch(statusUrl);
+        data = await readJsonResponse(response);
+        if (!response.ok) {
+          throw new Error(
+            data.detail || data.message || `status failed (${response.status})`
+          );
+        }
+        if (data.status === 'ready') {
+          toast.success('TRT engine ready');
+          return true;
+        }
+        if (data.status === 'failed' || data.status === 'unknown') {
+          throw new Error(data.message || `TRT build ${data.status}`);
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, TRT_BUILD_POLL_INTERVAL_MS);
+        });
+      }
+      throw new Error('TRT build timed out after 20 minutes');
     } catch (error) {
-      toast.error(`TRT engine status failed: ${error.message}`);
+      toast.error(`TRT preparation failed: ${error.message}`);
       return false;
+    } finally {
+      setIsPreparingTensorRt(false);
     }
   }, [
     taskInfo.serviceType,
@@ -217,6 +267,9 @@ export default function InferenceControlPanel({
     taskInfo.accelerationMode,
     taskInfo.policyPath,
     taskInfo.accelerationEnginePath,
+    taskInfo.actionRequestMode,
+    taskInfo.taskInstruction,
+    robotType,
   ]);
 
   const executeCommand = useCallback(
@@ -311,6 +364,20 @@ export default function InferenceControlPanel({
       return;
     }
 
+    if (
+      taskInfo.rltEnabled &&
+      supportsRltInference(taskInfo.serviceType, taskInfo.policyType) &&
+      !String(taskInfo.rltBundlePath || '').trim()
+    ) {
+      dispatch(setInferenceTaskInfo({
+        rltEnabled: false,
+        rltRobotOverride: false,
+        actionPolicyMode: 'base',
+      }));
+      dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
+      toast('RLT Bundle Path is empty; starting the base policy without RLT');
+    }
+
     let startIntent;
     if (isPaused && taskInfo.policyPath === lastPolicyPath) {
       startIntent = {
@@ -339,6 +406,23 @@ export default function InferenceControlPanel({
     }
 
     const inferenceMode = taskInfo.inferenceMode || 'simulation';
+    if (
+      inferenceMode === 'robot' &&
+      taskInfo.initialPoseSync &&
+      startIntent.commandString === 'start_inference'
+    ) {
+      const minimumDurationS = Number(taskInfo.initialPoseSyncDurationS);
+      if (
+        !Number.isFinite(minimumDurationS) ||
+        minimumDurationS < 1 ||
+        minimumDurationS > 60
+      ) {
+        toast.error(
+          'Initial Pose Sync minimum duration must be between 1 and 60 seconds'
+        );
+        return;
+      }
+    }
     if (inferenceMode === 'robot') {
       setPendingRobotDeployIntent(startIntent);
       return;
@@ -346,11 +430,18 @@ export default function InferenceControlPanel({
 
     await executeStartIntent(startIntent, 'simulation');
   }, [
+    dispatch,
     backendReadiness,
     refreshBackendStatus,
     isPaused,
     taskInfo.policyPath,
+    taskInfo.rltEnabled,
+    taskInfo.rltBundlePath,
+    taskInfo.serviceType,
+    taskInfo.policyType,
     taskInfo.inferenceMode,
+    taskInfo.initialPoseSync,
+    taskInfo.initialPoseSyncDurationS,
     lastPolicyPath,
     executeStartIntent,
     ensureTensorRtReady,
@@ -413,6 +504,9 @@ export default function InferenceControlPanel({
             ? { rltRobotOverride: true }
             : {}),
         }));
+        if (ttRtc && normalizedTarget === 'rlt') {
+          setMlpActivationSequence((previous) => previous + 1);
+        }
       }
     } finally {
       setPendingActionPolicyMode('');
@@ -469,9 +563,13 @@ export default function InferenceControlPanel({
 
   const externalStartBlocked = Boolean(String(startBlockedReason || '').trim());
   const startEnabled = (
-    shouldCheckBackend && backendReadiness.ready && !externalStartBlocked
+    shouldCheckBackend &&
+    backendReadiness.ready &&
+    !externalStartBlocked &&
+    !recordingControl.lifecycleLocked &&
+    !isPreparingTensorRt
   );
-  const stopEnabled = isInferencing;
+  const stopEnabled = isInferencing || isSyncing;
   const clearEnabled = isModelLoaded && !recordingControl.lifecycleLocked;
   const startDescription = externalStartBlocked
     ? startBlockedReason
@@ -484,8 +582,12 @@ export default function InferenceControlPanel({
     ? startBlockedReason
     : isBackendStartBlocked
       ? backendReadiness.message
+    : isPreparingTensorRt
+      ? 'Building TensorRT engine...'
     : phaseGuideMessages[phase] || '';
-  const showGuideSpinner = isInferencing || isLoading || isBackendWarming;
+  const showGuideSpinner =
+    isInferencing || isLoading || isSyncing || isBackendWarming ||
+    isPreparingTensorRt;
 
   const handleKeyAction = useCallback(
     (e) => {
@@ -692,9 +794,15 @@ export default function InferenceControlPanel({
         <InferenceRecordingControls
           variant="workspace"
           inferenceActions={controlButtons.map(renderControlButton)}
-          guideMessage={guideMessage}
+          guideMessage={String(taskInfo.recordingFolder || '').trim()
+            ? guideMessage
+            : 'Set Inference Dataset Name in Workspace Status'}
           guideSpinner={showGuideSpinner ? spinnerFrames[spinnerIndex] : ''}
           policyEpoch={policyEpoch}
+          partialRecordMode
+          mlpActivationSequence={mlpActivationSequence}
+          showIndependentInterventionRecord={false}
+          startBlocked={!String(taskInfo.recordingFolder || '').trim()}
         />
       ) : (
         <div
@@ -922,6 +1030,19 @@ export default function InferenceControlPanel({
                 Keep people clear of the robot workspace before continuing.
                 For first-time inference, test with 3D Sim Deploy before switching to Real Robot Deploy.
               </p>
+              {taskInfo.initialPoseSync && (
+                <div className="rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-orange-900">
+                  <p className="font-semibold">
+                    Initial Pose Sync minimum: {Number(
+                      taskInfo.initialPoseSyncDurationS || 5
+                    ).toFixed(1)} s
+                  </p>
+                  <p className="mt-1">
+                    Runtime extends this duration when required to keep joint
+                    speed within the configured safety limit.
+                  </p>
+                </div>
+              )}
               {taskInfo.rltEnabled && taskInfo.rltRobotOverride && (
                 <div className="rounded-md border border-orange-200 bg-orange-50 px-3 py-2 text-orange-900">
                   <p className="font-semibold">RLT experimental override approved.</p>

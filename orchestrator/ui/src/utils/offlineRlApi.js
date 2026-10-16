@@ -97,12 +97,51 @@ export async function startRLTStage2Training(request) {
   return postJson(`${RLT_STAGE2_API_BASE}/start`, request, 'RLT Stage 2 start');
 }
 
+export async function validateRLTStage2Data(request) {
+  return postJson(`${RLT_STAGE2_API_BASE}/validate-data`, request, 'Dataset validation');
+}
+
+export async function getRLTStage2DataValidation(validationId) {
+  return getJson(`${RLT_STAGE2_API_BASE}/validate-data/${encodeURIComponent(validationId)}`, 'Dataset validation');
+}
+
+export async function startRLTStage2IterativeTraining(request) {
+  return postJson(
+    `${RLT_STAGE2_API_BASE}/start-iterative`,
+    request,
+    'RLT iterative Stage 2 start'
+  );
+}
+
 export async function getRLTStage2Status() {
   return getJson(`${RLT_STAGE2_API_BASE}/status`, 'RLT Stage 2 status');
 }
 
 export async function stopRLTStage2Training(jobId) {
   return postJson(`${RLT_STAGE2_API_BASE}/stop`, { job_id: jobId }, 'RLT Stage 2 stop');
+}
+
+export async function prepareRLTStage2Replay(request) {
+  return postJson(
+    `${RLT_STAGE2_API_BASE}/replay/prepare`,
+    request,
+    'RLT Stage 2 replay preparation'
+  );
+}
+
+export async function getRLTStage2ReplayStatus() {
+  return getJson(
+    `${RLT_STAGE2_API_BASE}/replay/status`,
+    'RLT Stage 2 replay status'
+  );
+}
+
+export async function stopRLTStage2Replay(jobId) {
+  return postJson(
+    `${RLT_STAGE2_API_BASE}/replay/stop`,
+    { job_id: jobId },
+    'RLT Stage 2 replay stop'
+  );
 }
 
 export async function startFlowSDEPPOPolicyRollout(request) {
@@ -176,4 +215,16 @@ export async function deleteOfflineRLDatasetEpisodes(datasetPath, episodeIndices
       dataset_path: datasetPath,
       episode_indices: episodeIndices,
     }, 'LeRobot episode deletion');
+}
+
+export async function relabelOfflineRLDatasetEpisodes(
+  datasetPath,
+  episodeIndices,
+  episodeSuccess
+) {
+  return postJson(`${OFFLINE_RL_API_BASE}/dataset/relabel-episodes`, {
+    dataset_path: datasetPath,
+    episode_indices: episodeIndices,
+    episode_success: Boolean(episodeSuccess),
+  }, 'LeRobot episode outcome update');
 }

@@ -10,6 +10,7 @@ import {
   getOfflineRLDatasetInfo,
   getOfflineRLDatasets,
   getOfflineRLStatus,
+  relabelOfflineRLDatasetEpisodes,
 } from '../../../utils/offlineRlApi';
 import offlineRLReducer, {
   setOfflineRLConversionDestinationPath,
@@ -30,6 +31,7 @@ jest.mock('../../../utils/offlineRlApi', () => ({
   getOfflineRLDatasetInfo: jest.fn(),
   getOfflineRLDatasets: jest.fn(),
   getOfflineRLStatus: jest.fn(),
+  relabelOfflineRLDatasetEpisodes: jest.fn(),
 }));
 
 jest.mock('react-hot-toast', () => {
@@ -188,6 +190,31 @@ test('builds safe ordered LeRobot camera segments for one episode', () => {
     }),
     expect.objectContaining({ label: 'Head' }),
     expect.objectContaining({ label: 'Right wrist' }),
+  ]);
+});
+
+test('recognizes the v2.1 cam_head key as the head camera', () => {
+  const media = buildLeRobotEpisodeMedia(datasetPath, {
+    media: [
+      {
+        camera_key: 'observation.images.rgb.cam_right_wrist',
+        relative_path: 'videos/right.mp4',
+      },
+      {
+        camera_key: 'observation.images.rgb.cam_head',
+        relative_path: 'videos/head.mp4',
+      },
+      {
+        camera_key: 'observation.images.rgb.cam_left_wrist',
+        relative_path: 'videos/left.mp4',
+      },
+    ],
+  }, 15);
+
+  expect(media.map((item) => item.label)).toEqual([
+    'Left wrist',
+    'Head',
+    'Right wrist',
   ]);
 });
 
@@ -409,16 +436,23 @@ test('renders a converted v2.1 dataset with transactional episode deletion enabl
     ],
   });
 
-  renderDataset();
+  const store = renderDataset();
 
   expect(await screen.findByText('episode_001')).toBeInTheDocument();
   expect(screen.getByText('Success rate 100%')).toBeInTheDocument();
   expect(screen.getByRole('button', {
     name: 'Preview Task_test_lerobot_v21 v2.1',
   })).toHaveAttribute('aria-pressed', 'true');
-  expect(screen.getByRole('checkbox', {
+  const checkbox = screen.getByRole('checkbox', {
     name: 'Include Task_test_lerobot_v21 v2.1 in training',
-  })).toBeDisabled();
+  });
+  expect(checkbox).not.toBeDisabled();
+  fireEvent.click(checkbox);
+  expect(selectOfflineRLDatasetSelections(store.getState())).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ path: datasetPath, version: 'v2.1' }),
+    ])
+  );
   expect(screen.getByRole('button', { name: 'Delete episode 1' }))
     .toBeInTheDocument();
 });
@@ -692,6 +726,60 @@ test('deletes through the transactional dataset API and refreshes compacted indi
   });
   expect(screen.getByText('Success rate 100%')).toBeInTheDocument();
   confirmSpy.mockRestore();
+});
+
+test('labels a v2.1 episode from the All list and refreshes its outcome', async () => {
+  const v21Path = '/workspace/lerobot/Task_test_lerobot_v21';
+  getOfflineRLDatasets.mockResolvedValue({
+    root_path: '/workspace/lerobot',
+    datasets: [{
+      dataset_path: v21Path,
+      name: 'Task_test_lerobot_v21',
+      version: 'v2.1',
+    }],
+  });
+  getOfflineRLDatasetInfo
+    .mockResolvedValueOnce({
+      codebase_version: 'v2.1',
+      total_episodes: 1,
+      fps: 15,
+      episodes: [{ index: 0, outcome: 'unlabeled' }],
+    })
+    .mockResolvedValueOnce({
+      codebase_version: 'v2.1',
+      total_episodes: 1,
+      fps: 15,
+      episodes: [{ index: 0, outcome: 'success' }],
+    });
+  relabelOfflineRLDatasetEpisodes.mockResolvedValue({ ok: true });
+  const store = configureStore({
+    reducer: {
+      editDataset: editDatasetReducer,
+      offlineRL: offlineRLReducer,
+    },
+  });
+  store.dispatch(setOfflineRLDatasetSelection({ path: v21Path, version: 'v2.1' }));
+
+  render(
+    <Provider store={store}>
+      <OfflineRLLeRobotDataset />
+    </Provider>
+  );
+
+  fireEvent.click(await screen.findByRole('button', {
+    name: 'Mark episode 0 as Success',
+  }));
+  await waitFor(() => {
+    expect(relabelOfflineRLDatasetEpisodes).toHaveBeenCalledWith(
+      v21Path,
+      [0],
+      true
+    );
+  });
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: 'Success 1' }))
+      .toBeInTheDocument();
+  });
 });
 
 test('keeps a completed checkpoint Data Epoch immutable', async () => {

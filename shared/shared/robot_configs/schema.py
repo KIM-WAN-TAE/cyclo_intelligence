@@ -216,11 +216,12 @@ def get_tactile_topics(section: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 
 def get_action_groups(section: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Return ``{modality: {topic, msg_type, joint_names}}``.
+    """Return command and record topics for each action modality.
 
-    Each entry's ``topic`` is BOTH the inference command target (Process B
-    publishes here) AND the rosbag record target. ``joint_names`` is the
-    dimension layout for that slice of the action vector.
+    ``topic`` remains the inference command target. ``record_topic`` defaults
+    to the same path, but an arbiter-backed robot can point it at the selected
+    executed-action stream so policy and intervention data share one timeline.
+    ``joint_names`` is the dimension layout for that slice of the action vector.
     """
     actions = section.get("action") or {}
     result: Dict[str, Dict[str, Any]] = {}
@@ -229,6 +230,7 @@ def get_action_groups(section: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             continue
         result[modality] = {
             "topic": cfg["topic"],
+            "record_topic": cfg.get("record_topic", cfg["topic"]),
             "msg_type": cfg.get("msg_type", "trajectory_msgs/msg/JointTrajectory"),
             "joint_names": list(cfg.get("joint_names") or []),
         }
@@ -316,7 +318,7 @@ def get_mcap_record_topics(section: Dict[str, Any]) -> List[str]:
     for cfg in get_tactile_topics(section).values():
         topics.append(cfg["topic"])
     for cfg in get_action_groups(section).values():
-        topics.append(cfg["topic"])
+        topics.append(cfg["record_topic"])
     for extra in get_recording_extra_topics(section):
         if extra in info_topics:
             continue
@@ -340,7 +342,7 @@ def get_recording_topics(section: Dict[str, Any]) -> List[str]:
     for cfg in get_tactile_topics(section).values():
         topics.append(cfg["topic"])
     for cfg in get_action_groups(section).values():
-        topics.append(cfg["topic"])
+        topics.append(cfg["record_topic"])
     topics.extend(get_recording_extra_topics(section))
     return topics
 
@@ -376,10 +378,16 @@ def get_visualization_end_effector_links(section: Dict[str, Any]) -> List[str]:
     return [str(link) for link in links if link]
 
 
-def get_joystick_topics(section: Dict[str, Any]) -> Dict[str, str]:
+def get_joystick_topics(section: Dict[str, Any]) -> Dict[str, Any]:
     """Optional joystick integration topics for record triggers and UI mode."""
     joystick = section.get("joystick") or {}
     return {
         "trigger_topic": str(joystick.get("trigger_topic") or ""),
         "mode_topic": str(joystick.get("mode_topic") or ""),
+        "middle_pedal_topic": str(
+            joystick.get("middle_pedal_topic") or ""
+        ),
+        "require_middle_pedal": bool(
+            joystick.get("require_middle_pedal", False)
+        ),
     }

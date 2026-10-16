@@ -48,6 +48,13 @@ if TYPE_CHECKING:
     from rclpy.node import Node
 
 
+INITIAL_POSE_SYNC_MAX_DURATION_SEC = 60.0
+PHASE_COMPLETION_GRACE_SEC = 10.0
+RESUME_PHASE_TIMEOUT_SEC = (
+    INITIAL_POSE_SYNC_MAX_DURATION_SEC + PHASE_COMPLETION_GRACE_SEC
+)
+
+
 # Per BT command, the ordered list of (SendCommandSrv enum, target phase,
 # stage timeout, whether to attach task_info) the node executes. LOAD
 # is the only multi-stage command — it runs START_INFERENCE first so
@@ -72,7 +79,9 @@ COMMAND_STAGES = {
         {
             'command': SendCommandSrv.Request.RESUME_INFERENCE,
             'target_phase': InferenceStatus.INFERENCING,
-            'timeout': 10.0,
+            # RESUME may enter SYNCING before INFERENCING. The runtime can
+            # extend the pose transition to 60 seconds for velocity safety.
+            'timeout': RESUME_PHASE_TIMEOUT_SEC,
             'with_task_info': True,
         },
     ],

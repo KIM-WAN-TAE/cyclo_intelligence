@@ -56,3 +56,13 @@ string action_policy_mode
 # physical robot. This is consumed only by SET_ACTION_POLICY; simulation and
 # the base action path do not require the override.
 bool rlt_robot_override
+
+# Real-robot startup safety. Duration is the minimum transition time; the
+# runtime may extend it based on joint displacement and its velocity limit.
+bool initial_pose_sync
+float64 initial_pose_sync_duration_s
+
+# Explicit raw MCAP task folder. Empty keeps the legacy task_num/task_name
+# naming rules. When set, it must be a Task_*_MCAP directory directly under
+# /workspace/rosbag2.
+string recording_folder

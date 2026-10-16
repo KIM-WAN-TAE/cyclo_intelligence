@@ -25,7 +25,9 @@ import {
   getOfflineRLDatasetInfo,
   getOfflineRLStatus,
   getRLTStage1Status,
+  getRLTStage2ReplayStatus,
   getRLTStage2Status,
+  prepareRLTStage2Replay,
   startACTTD3CriticWarmup,
   startFlowSDEPPOValueWarmup,
   startImitationLearningTraining,
@@ -37,6 +39,7 @@ import {
   stopImitationLearningTraining,
   stopOfflineRLTraining,
   stopRLTStage1Training,
+  stopRLTStage2Replay,
   stopRLTStage2Training,
 } from '../../../utils/offlineRlApi';
 
@@ -48,7 +51,9 @@ jest.mock('../../../utils/offlineRlApi', () => ({
   getOfflineRLDatasetInfo: jest.fn(),
   getOfflineRLStatus: jest.fn(),
   getRLTStage1Status: jest.fn(),
+  getRLTStage2ReplayStatus: jest.fn(),
   getRLTStage2Status: jest.fn(),
+  prepareRLTStage2Replay: jest.fn(),
   startACTTD3CriticWarmup: jest.fn(),
   startFlowSDEPPOValueWarmup: jest.fn(),
   startImitationLearningTraining: jest.fn(),
@@ -60,6 +65,7 @@ jest.mock('../../../utils/offlineRlApi', () => ({
   stopImitationLearningTraining: jest.fn(),
   stopOfflineRLTraining: jest.fn(),
   stopRLTStage1Training: jest.fn(),
+  stopRLTStage2Replay: jest.fn(),
   stopRLTStage2Training: jest.fn(),
 }));
 
@@ -139,7 +145,7 @@ describe('OfflineRLTrainingSection', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Start' })).not.toBeDisabled());
   });
 
-  test('keeps dataset incompatibility and invalid settings visible', async () => {
+  test('keeps v2.1 compatibility and invalid settings visible', async () => {
     const { testStore } = renderSection();
     await screen.findByRole('button', { name: 'Start' });
     configureACTWorkflow(testStore);
@@ -150,8 +156,8 @@ describe('OfflineRLTrainingSection', () => {
     act(() => testStore.dispatch(setOfflineRLDatasetSelection({
       path: '/workspace/lerobot/legacy', version: 'v2.1',
     })));
-    expect(screen.getByLabelText('Dataset prerequisite')).toHaveTextContent('Version mismatch');
-    expect(screen.getByRole('alert')).toHaveTextContent('requires LeRobot v3.0');
+    expect(screen.getByLabelText('Dataset prerequisite')).not.toHaveTextContent('Version mismatch');
+    expect(screen.queryByText(/requires LeRobot v3\.0/i)).not.toBeInTheDocument();
   });
 
   test('shows PPO rollout requirements instead of offline dataset requirements', async () => {
@@ -218,7 +224,14 @@ describe('OfflineRLTrainingSection', () => {
     }));
     getOfflineRLStatus.mockResolvedValue({ status: 'idle', percentage: 0 });
     getRLTStage1Status.mockResolvedValue({ status: 'idle', percentage: 0 });
-    getRLTStage2Status.mockResolvedValue({ status: 'idle', percentage: 0 });
+    getRLTStage2ReplayStatus.mockResolvedValue({ status: 'idle', percentage: 0 });
+    getRLTStage2Status.mockResolvedValue({
+      phase_contract_version: 2,
+      supported_training_phases: ['actor_warmup', 'critic_warmup', 'rl'],
+      unavailable_training_phases: {},
+      status: 'idle',
+      percentage: 0,
+    });
     startImitationLearningTraining.mockResolvedValue({ status: 'starting', percentage: 0 });
     startOfflineRLTraining.mockResolvedValue({ status: 'starting', percentage: 0 });
     startRLTStage1Training.mockResolvedValue({
@@ -230,6 +243,11 @@ describe('OfflineRLTrainingSection', () => {
       status: 'starting',
       percentage: 0,
       job_id: 'rlt-stage2-job-1',
+    });
+    prepareRLTStage2Replay.mockResolvedValue({
+      status: 'running',
+      percentage: 0,
+      job_id: 'rlt-stage2-replay-job-1',
     });
     startACTTD3CriticWarmup.mockResolvedValue({
       status: 'running',
@@ -245,6 +263,7 @@ describe('OfflineRLTrainingSection', () => {
     stopImitationLearningTraining.mockResolvedValue({ status: 'running', percentage: 10 });
     stopOfflineRLTraining.mockResolvedValue({ status: 'running', percentage: 10 });
     stopRLTStage1Training.mockResolvedValue({ status: 'running', percentage: 10 });
+    stopRLTStage2Replay.mockResolvedValue({ status: 'running', percentage: 10 });
     stopRLTStage2Training.mockResolvedValue({ status: 'running', percentage: 10 });
     stopACTTD3CriticWarmup.mockResolvedValue({
       status: 'running',
@@ -2577,9 +2596,9 @@ describe('OfflineRLTrainingSection', () => {
     expect(within(rltSettings).getByText('Training settings')).toBeInTheDocument();
     const loopConnectors = within(rltLoop).getByTestId('policy-training-loop-connectors');
     expect(loopConnectors.querySelector('[data-connector="replay-to-algorithm"]'))
-      .toHaveAttribute('data-routing', 'direct');
+      .toHaveAttribute('data-routing', 'entry-top-center');
     expect(loopConnectors.querySelector('[data-connector="algorithm-to-policy"]'))
-      .toHaveAttribute('data-routing', 'direct');
+      .toHaveAttribute('data-routing', 'exit-top-center');
     expect(within(rltSettings).getByLabelText('RLT training steps')).toBeInTheDocument();
     expect(algorithmStage).toHaveAttribute('data-training-stage-width', 'wide');
     expect(algorithmStage).toHaveClass('pg-training-algorithm-wide');
@@ -2614,6 +2633,7 @@ describe('OfflineRLTrainingSection', () => {
     const seedBundlePath = '/workspace/checkpoint/rlt/stage1/run';
     const encoderPath = '/workspace/checkpoint/rlt/stage1/run/artifacts/rl_token_encoder.pt';
     const grootPath = '/workspace/model/groot/showroom';
+    const replayBundlePath = '/workspace/checkpoint/rlt/stage2/replay/run';
     getRLTStage1Status.mockResolvedValue({
       status: 'completed',
       output_dir: seedBundlePath,
@@ -2642,13 +2662,16 @@ describe('OfflineRLTrainingSection', () => {
     expect(rltButton).toHaveAttribute('aria-pressed', 'true');
 
     expect(await screen.findByTestId('rlt-stage2-training-card')).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByLabelText('RLT automatic source'))
-      .toHaveAttribute('data-source-mode', 'new'));
+    await waitFor(() => expect(screen.getByLabelText('RLT weight initialization'))
+      .toHaveValue('new'));
     expect(screen.getByLabelText('RLT training source')).toHaveTextContent(seedBundlePath);
     expect(screen.queryByRole('button', { name: 'New' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('RL Token Source')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('RLT Bundle Path')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('RLT saved replay bundle'), {
+      target: { value: replayBundlePath },
+    });
 
     const start = screen.getByRole('button', { name: 'Start' });
     await waitFor(() => expect(start).not.toBeDisabled());
@@ -2656,6 +2679,9 @@ describe('OfflineRLTrainingSection', () => {
 
     await waitFor(() => expect(startRLTStage2Training).toHaveBeenCalledWith({
       initialization_mode: 'new',
+      replay_bundle_path: replayBundlePath,
+      training_phase: 'actor_warmup',
+      actor_warmup_data_scope: 'all',
       dataset_paths: ['/workspace/lerobot/data_epoch_0000/task_lerobot_v30'],
       groot_checkpoint: grootPath,
       rl_token_encoder_path: encoderPath,
@@ -2671,6 +2697,7 @@ describe('OfflineRLTrainingSection', () => {
     const seedBundlePath = '/workspace/checkpoint/rlt/stage1/fresh';
     const encoderPath = `${seedBundlePath}/artifacts/rl_token_encoder.pt`;
     const grootPath = '/workspace/model/groot/showroom';
+    const replayBundlePath = '/workspace/checkpoint/rlt/stage2/replay/fresh';
     const onFreshLineageConsumed = jest.fn();
     getRLTStage1Status.mockResolvedValue({
       status: 'completed',
@@ -2698,6 +2725,10 @@ describe('OfflineRLTrainingSection', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'GR00T' }));
+    await screen.findByTestId('rlt-stage2-training-card');
+    fireEvent.change(screen.getByLabelText('RLT saved replay bundle'), {
+      target: { value: replayBundlePath },
+    });
     const start = await screen.findByRole('button', { name: 'Start' });
     await waitFor(() => expect(start).not.toBeDisabled());
     fireEvent.click(start);
@@ -2705,6 +2736,7 @@ describe('OfflineRLTrainingSection', () => {
     await waitFor(() => expect(startRLTStage2Training).toHaveBeenCalledWith(
       expect.objectContaining({
         initialization_mode: 'new',
+        replay_bundle_path: replayBundlePath,
         groot_checkpoint: grootPath,
         rl_token_encoder_path: encoderPath,
         rlt_bundle_path: '',
@@ -2717,6 +2749,7 @@ describe('OfflineRLTrainingSection', () => {
     const seedBundlePath = '/workspace/checkpoint/rlt/stage1/fresh-complete';
     const encoderPath = `${seedBundlePath}/artifacts/rl_token_encoder.pt`;
     const grootPath = '/workspace/model/groot/showroom';
+    const replayBundlePath = '/workspace/checkpoint/rlt/stage2/replay/fresh-complete';
     const onFreshLineageConsumed = jest.fn();
     getRLTStage1Status.mockResolvedValue({
       status: 'completed',
@@ -2750,6 +2783,10 @@ describe('OfflineRLTrainingSection', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'GR00T' }));
+    await screen.findByTestId('rlt-stage2-training-card');
+    fireEvent.change(screen.getByLabelText('RLT saved replay bundle'), {
+      target: { value: replayBundlePath },
+    });
     const start = await screen.findByRole('button', { name: 'Start' });
     await waitFor(() => expect(start).not.toBeDisabled());
     fireEvent.click(start);
@@ -2803,12 +2840,11 @@ describe('OfflineRLTrainingSection', () => {
     });
 
     expect(getRLTStage1Status).toHaveBeenCalledTimes(2);
-    expect(screen.getByLabelText('RLT automatic source'))
-      .toHaveAttribute('data-source-mode', 'new');
+    expect(screen.getByLabelText('RLT weight initialization')).toHaveValue('new');
     expect(screen.getByLabelText('RLT training source')).toHaveTextContent(seedBundlePath);
   });
 
-  test('automatically resumes GR00T RLT from the current Inference bundle', async () => {
+  test('resumes GR00T RLT from the current Inference bundle when selected', async () => {
     const bundlePath = '/workspace/checkpoint/rlt/stage2/round_0002';
     const { testStore } = renderSection();
     await screen.findByRole('button', { name: 'Start' });
@@ -2833,8 +2869,10 @@ describe('OfflineRLTrainingSection', () => {
     fireEvent.click(rltButton);
     await screen.findByTestId('rlt-stage2-training-card');
 
-    expect(screen.getByLabelText('RLT automatic source'))
-      .toHaveAttribute('data-source-mode', 'resume');
+    fireEvent.change(screen.getByLabelText('RLT weight initialization'), {
+      target: { value: 'resume' },
+    });
+    expect(screen.getByLabelText('RLT weight initialization')).toHaveValue('resume');
     expect(screen.getByLabelText('RLT training source')).toHaveTextContent(bundlePath);
 
     const start = screen.getByRole('button', { name: 'Start' });
@@ -2843,6 +2881,9 @@ describe('OfflineRLTrainingSection', () => {
 
     await waitFor(() => expect(startRLTStage2Training).toHaveBeenCalledWith({
       initialization_mode: 'resume',
+      replay_bundle_path: '',
+      training_phase: 'actor_warmup',
+      actor_warmup_data_scope: 'all',
       dataset_paths: ['/workspace/lerobot/data_epoch_0001/task_lerobot_v30'],
       groot_checkpoint: '',
       expected_groot_checkpoint: '/workspace/model/groot/showroom',
@@ -2883,7 +2924,7 @@ describe('OfflineRLTrainingSection', () => {
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(
       'Frozen-feature replay materialization is not connected yet'
     ));
-    expect(screen.getByLabelText('RLT automatic source')).toBeInTheDocument();
+    expect(screen.getByLabelText('RLT weight initialization')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Start' }));
     expect(startRLTStage2Training).not.toHaveBeenCalled();
@@ -2928,7 +2969,7 @@ describe('OfflineRLTrainingSection', () => {
       rlEpoch: 1,
       lineageMode: 'advance',
     }));
-    expect(screen.getByLabelText('Candidate RLT Bundle')).toHaveTextContent(candidatePath);
+    expect(screen.queryByLabelText('Candidate RLT Bundle')).not.toBeInTheDocument();
   });
 
   test('keeps the RLT workflow mounted while Stage 2 is running', async () => {
@@ -3559,7 +3600,7 @@ describe('OfflineRLTrainingSection', () => {
     expect(startOfflineRLTraining).not.toHaveBeenCalled();
   });
 
-  test('shows v2.1 in Step 3 but blocks it from TD3 training', async () => {
+  test('allows v2.1 to proceed to the backend training contract', async () => {
     const { testStore } = renderSection();
     await screen.findByRole('button', { name: 'Start' });
 
@@ -3573,11 +3614,8 @@ describe('OfflineRLTrainingSection', () => {
       }));
     });
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      /TD3 requires LeRobot v3\.0.*v2\.1 dataset is view only/i
-    );
-    expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
-    expect(startOfflineRLTraining).not.toHaveBeenCalled();
+    expect(screen.queryByText(/v2\.1 dataset is view only/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start' })).not.toBeDisabled();
   });
 
   test('ignores an older GET that resolves after a newer POST result', async () => {

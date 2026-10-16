@@ -36,7 +36,7 @@ import tempfile
 import time
 import ast
 from dataclasses import asdict
-from typing import Optional
+from typing import Mapping, Optional
 
 import cv2
 import numpy as np
@@ -46,6 +46,8 @@ try:
     from runtime.tt_rtc import (
         TT_RTC_ACTION_DIM,
         TT_RTC_ACTION_HORIZON,
+        TT_RTC_MAX_DELAY_STEPS,
+        TT_RTC_NUM_INFERENCE_TIMESTEPS,
         TT_RTC_REQUEST_MODE,
         TT_RTC_RLT_CHUNK_LENGTH,
         load_tt_rtc_capability,
@@ -56,6 +58,8 @@ except ModuleNotFoundError:  # pragma: no cover - repository-local import path.
     from cyclo_brain.policy.groot.runtime.tt_rtc import (
         TT_RTC_ACTION_DIM,
         TT_RTC_ACTION_HORIZON,
+        TT_RTC_MAX_DELAY_STEPS,
+        TT_RTC_NUM_INFERENCE_TIMESTEPS,
         TT_RTC_REQUEST_MODE,
         TT_RTC_RLT_CHUNK_LENGTH,
         load_tt_rtc_capability,
@@ -107,6 +111,31 @@ def _env_int(name: str, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
+def _env_nonnegative_int(name: str, default: int = 0) -> int:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        parsed = int(value)
+    except ValueError:
+        logging.getLogger("groot_inference").warning(
+            "Ignoring invalid %s=%r; using %s",
+            name,
+            value,
+            default,
+        )
+        return default
+    if parsed < 0:
+        logging.getLogger("groot_inference").warning(
+            "Ignoring negative %s=%r; using %s",
+            name,
+            value,
+            default,
+        )
+        return default
+    return parsed
+
+
 def _env_float(name: str, default: float) -> float:
     value = os.environ.get(name)
     if value is None:
@@ -127,6 +156,8 @@ def _env_float(name: str, default: float) -> float:
 ACCELERATION_PYTORCH = "pytorch"
 ACCELERATION_TENSORRT_DIT = "tensorrt_dit"
 ACCELERATION_TENSORRT_FULL_PIPELINE = "tensorrt_full_pipeline"
+TT_RTC_TRT_ENGINE_NAME = "dit_model_bf16_ttrtc.trt"
+LEGACY_TT_RTC_TRT_ENGINE_NAME = "dit_model_tt_rtc_bf16.trt"
 SUPPORTED_ACCELERATION_MODES = {
     ACCELERATION_PYTORCH,
     ACCELERATION_TENSORRT_DIT,
@@ -319,6 +350,20 @@ class GR00TInference:
             0.5,
         )
         self._tt_rtc_capability = None
+        self._tt_rtc_num_inference_timesteps = _env_int(
+            "CYCLO_TT_RTC_NUM_INFERENCE_TIMESTEPS",
+            TT_RTC_NUM_INFERENCE_TIMESTEPS,
+        )
+        if self._tt_rtc_num_inference_timesteps > 64:
+            self.logger.warning(
+                "Ignoring CYCLO_TT_RTC_NUM_INFERENCE_TIMESTEPS=%s; maximum is 64",
+                self._tt_rtc_num_inference_timesteps,
+            )
+            self._tt_rtc_num_inference_timesteps = TT_RTC_NUM_INFERENCE_TIMESTEPS
+        self._tt_rtc_temporal_overlap_steps = _env_nonnegative_int(
+            "CYCLO_TT_RTC_TEMPORAL_OVERLAP_STEPS",
+            0,
+        )
         self.policy_info: dict = {
             "video": [],       # e.g. ["cam_left_head", "cam_left_wrist", ...]
             "state": [],       # e.g. ["arm_left", "arm_right"]
@@ -374,7 +419,7 @@ class GR00TInference:
                     )
                 tt_rtc_capability = load_tt_rtc_capability(
                     model_path,
-                    require_rlt=rlt_enabled,
+                    require_rlt=False,
                 )
                 if not callable(getattr(Gr00tPolicy, "get_action_tt_rtc", None)):
                     raise RuntimeError(
@@ -497,6 +542,10 @@ class GR00TInference:
                     rlt_bundle_path,
                     model_path,
                 )
+                if tt_rtc_capability is not None:
+                    self._rlt_adapter.bind_tt_rtc_capability(
+                        tt_rtc_capability
+                    )
                 self._ensure_rlt_recording()
                 qualification = self._rlt_adapter.qualification
                 if self._rlt_adapter.deployment_qualified:
@@ -592,9 +641,16 @@ class GR00TInference:
             if not os.path.isabs(engine_path):
                 engine_path = os.path.join(model_path, engine_path)
         else:
-            engine_name = ("dit_model_tt_rtc_bf16.trt"
-                           if getattr(request, "action_request_mode", "") == TT_RTC_REQUEST_MODE
-                           else "dit_model_bf16.trt")
+            engine_name = "dit_model_bf16.trt"
+            if getattr(request, "action_request_mode", "") == TT_RTC_REQUEST_MODE:
+                engine_name = TT_RTC_TRT_ENGINE_NAME
+                canonical_engine = os.path.join(model_path, engine_name)
+                legacy_engine = os.path.join(
+                    model_path,
+                    LEGACY_TT_RTC_TRT_ENGINE_NAME,
+                )
+                if not os.path.exists(canonical_engine) and os.path.exists(legacy_engine):
+                    engine_name = LEGACY_TT_RTC_TRT_ENGINE_NAME
             engine_path = os.path.join(model_path, engine_name)
         return mode, os.path.normpath(engine_path), strict
 
@@ -914,7 +970,12 @@ class GR00TInference:
         if self._tt_rtc_capability is None:
             return {}
         rtc = self._tt_rtc_capability.payload["training_time_rtc"]
-        return {"chunk_size": rtc["action_horizon"], "action_dim": rtc["action_dimension"]}
+        return {
+            "chunk_size": rtc["action_horizon"],
+            "action_dim": rtc["action_dimension"],
+            "rtc_min_delay_steps": rtc["min_delay_steps"],
+            "rtc_max_delay_steps": rtc["max_delay_steps"],
+        }
 
     def _require_tt_rtc_capability(self, action_policy_mode: str) -> None:
         if self._loaded_acceleration_mode != ACCELERATION_PYTORCH and not (
@@ -951,18 +1012,24 @@ class GR00TInference:
     def _validate_loaded_tt_rtc_policy(self, capability) -> None:
         """Bind a manifest to the model/processor configuration in GPU memory."""
 
-        if capability.source.name == "tt_rtc_training_manifest.json":
-            # External training uses different field names. Alias only after
-            # its manifest/config/processor have passed validation.
-            config = self.policy.model.config
-            if getattr(config, "training_time_rtc", None) is not True:
-                raise RuntimeError("Loaded model disagrees with TT-RTC training metadata")
+        # Checkpoint configs produced by the training workflow use the
+        # ``training_time_rtc`` field, whereas the upstream GR00T runtime
+        # exposes its contract through ``training_time_rtc_enabled``.  The
+        # dedicated receiver manifest takes precedence over the training
+        # manifest, so the old source-name guard skipped this normalization for
+        # otherwise valid checkpoints.  Normalize only after the loaded config
+        # itself has positively declared TT-RTC and agrees with the validated
+        # manifest; this must not make a legacy checkpoint appear capable.
+        config = self.policy.model.config
+        if getattr(config, "training_time_rtc", None) is True:
             rtc = capability.payload["training_time_rtc"]
             if getattr(config, "tt_rtc_max_delay_steps", None) != rtc["max_delay_steps"]:
                 raise RuntimeError("Loaded model TT-RTC delay differs from training metadata")
             config.training_time_rtc_enabled = True
             config.training_time_rtc_max_delay_steps = rtc["max_delay_steps"]
             config.training_time_rtc_action_hz = rtc["action_hz"]
+        elif getattr(config, "training_time_rtc_enabled", None) is not True:
+            raise RuntimeError("Loaded model disagrees with TT-RTC training metadata")
         getter = getattr(self.policy, "get_tt_rtc_model_contract", None)
         if not callable(getter):
             raise RuntimeError(
@@ -970,6 +1037,18 @@ class GR00TInference:
                 "contract; rebuild the GR00T image from the TT-RTC source"
             )
         validate_tt_rtc_model_contract(capability, getter())
+        action_head = getattr(self.policy.model, "action_head", None)
+        loaded_steps = getattr(action_head, "num_inference_timesteps", None)
+        if isinstance(loaded_steps, bool) or not isinstance(loaded_steps, int):
+            raise RuntimeError(
+                "Loaded GR00T action head does not expose integer denoising steps"
+            )
+        action_head.num_inference_timesteps = self._tt_rtc_num_inference_timesteps
+        self.logger.info(
+            "TT-RTC denoising steps: checkpoint=%s runtime=%s",
+            loaded_steps,
+            self._tt_rtc_num_inference_timesteps,
+        )
 
     @staticmethod
     def _missing_tt_rtc_runtime_message(action_policy_mode: str) -> str:
@@ -997,7 +1076,7 @@ class GR00TInference:
         tt_request,
         action_policy_mode: str,
         capture_rlt_context: bool = False,
-    ) -> dict:
+    ) -> tuple[dict, Mapping]:
         """Invoke only an explicitly TT-RTC-aware policy/adapter entry point."""
 
         target = self._rlt_adapter if action_policy_mode == "rlt" else self.policy
@@ -1011,19 +1090,51 @@ class GR00TInference:
             tt_request.prefix_actions,
             dtype=np.float32,
         ).reshape(1, tt_request.delay_steps, tt_request.action_dim)
+        runner_kwargs = {
+            'committed_action_prefix': committed_prefix,
+            'delay_steps': tt_request.delay_steps,
+            'action_horizon': self._tt_rtc_capability.payload[
+                "training_time_rtc"
+            ]["action_horizon"],
+        }
+        reset_noise_cache = getattr(
+            self.policy,
+            "reset_tt_rtc_noise_cache",
+            None,
+        )
+        if action_policy_mode == "base" and self._tt_rtc_temporal_overlap_steps:
+            overlap_steps = (
+                0
+                if tt_request.delay_steps == 0
+                else self._tt_rtc_temporal_overlap_steps
+            )
+            action_horizon = int(runner_kwargs['action_horizon'])
+            if overlap_steps > action_horizon - tt_request.delay_steps:
+                raise RuntimeError(
+                    "TT-RTC temporal overlap exceeds the generated postfix"
+            )
+            runner_kwargs['temporal_overlap_steps'] = overlap_steps
+            if tt_request.delay_steps == 0 and callable(reset_noise_cache):
+                reset_noise_cache()
+        elif action_policy_mode == "rlt" and callable(reset_noise_cache):
+            reset_noise_cache()
+
         result = runner(
             observation,
-            committed_action_prefix=committed_prefix,
-            delay_steps=tt_request.delay_steps,
-            action_horizon=self._tt_rtc_capability.payload["training_time_rtc"]["action_horizon"],
+            **runner_kwargs,
             **({'capture_context': True} if capture_rlt_context else {}),
         )
-        # Match Gr00tPolicy.get_action's public convention while allowing a
-        # focused future TT-RTC adapter to return only the action dictionary.
-        action = result[0] if isinstance(result, tuple) and len(result) == 2 else result
+        # Match Gr00tPolicy.get_action's public convention while preserving
+        # RLT's raw VLA reference as metadata for the next TT-RTC prefix.
+        if isinstance(result, tuple) and len(result) == 2:
+            action, info = result
+        else:
+            action, info = result, {}
         if not isinstance(action, dict):
             raise RuntimeError("TT-RTC policy returned an invalid action mapping")
-        return action
+        if not isinstance(info, Mapping):
+            raise RuntimeError("TT-RTC policy returned invalid action metadata")
+        return action, info
 
     def _validate_tt_rtc_output(self, result: dict, action_policy_mode: str) -> dict:
         if not result.get("success"):
@@ -1045,6 +1156,25 @@ class GR00TInference:
                 f"{expected_dim}, got "
                 f"{result.get('action_dim')}"
             )
+        if action_policy_mode == "rlt":
+            if int(result.get("rtc_reference_chunk_size", -1)) != TT_RTC_RLT_CHUNK_LENGTH:
+                return GR00TInference.fail(
+                    "TT-RTC RLT VLA reference horizon mismatch: expected "
+                    f"{TT_RTC_RLT_CHUNK_LENGTH}, got "
+                    f"{result.get('rtc_reference_chunk_size')}"
+                )
+            reference = np.asarray(
+                result.get("rtc_reference_action_chunk", []),
+                dtype=np.float64,
+            )
+            if reference.size != TT_RTC_RLT_CHUNK_LENGTH * expected_dim:
+                return GR00TInference.fail(
+                    "TT-RTC RLT VLA reference size mismatch"
+                )
+            if not bool(np.isfinite(reference).all()):
+                return GR00TInference.fail(
+                    "TT-RTC RLT VLA reference contains NaN or Inf"
+                )
         return result
 
     def policy_update_command(self, request) -> dict:
@@ -1125,11 +1255,26 @@ class GR00TInference:
 
             if str(getattr(request, "action_request_mode", "") or "").strip().lower() == TT_RTC_REQUEST_MODE:
                 self._require_tt_rtc_capability(action_policy_mode)
-            expected_dim = (
-                self._tt_rtc_capability.payload["training_time_rtc"]["action_dimension"]
-                if self._tt_rtc_capability else TT_RTC_ACTION_DIM
+            rtc_contract = (
+                self._tt_rtc_capability.payload["training_time_rtc"]
+                if self._tt_rtc_capability
+                else None
             )
-            tt_request = parse_tt_rtc_request(request, action_dim=expected_dim)
+            expected_dim = (
+                rtc_contract["action_dimension"]
+                if rtc_contract
+                else TT_RTC_ACTION_DIM
+            )
+            tt_request = parse_tt_rtc_request(
+                request,
+                action_dim=expected_dim,
+                min_delay_steps=(rtc_contract["min_delay_steps"] if rtc_contract else 0),
+                max_delay_steps=(
+                    rtc_contract["max_delay_steps"]
+                    if rtc_contract
+                    else TT_RTC_MAX_DELAY_STEPS
+                ),
+            )
 
             if action_policy_mode == 'rlt':
                 self._ensure_rlt_recording()
@@ -1152,8 +1297,9 @@ class GR00TInference:
                 request_mode,
                 action_policy_mode,
             )
+            tt_rtc_info: Mapping = {}
             if tt_request is not None:
-                action = self._run_tt_rtc_action(
+                action, tt_rtc_info = self._run_tt_rtc_action(
                     observation,
                     tt_request,
                     action_policy_mode,
@@ -1172,6 +1318,30 @@ class GR00TInference:
                 action_policy_mode,
             )
             result = self.postprocess_action(action)
+            if (
+                tt_request is not None
+                and action_policy_mode == "rlt"
+                and result.get("success")
+            ):
+                reference_action = tt_rtc_info.get(
+                    "tt_rtc_vla_reference_action"
+                )
+                if not isinstance(reference_action, dict):
+                    return self.fail(
+                        "TT-RTC RLT did not return its VLA reference action"
+                    )
+                reference_result = self.postprocess_action(reference_action)
+                if not reference_result.get("success"):
+                    return self.fail(
+                        "TT-RTC RLT VLA reference could not be decoded: "
+                        f"{reference_result.get('message', 'unknown error')}"
+                    )
+                result["rtc_reference_action_chunk"] = reference_result[
+                    "action_chunk"
+                ]
+                result["rtc_reference_chunk_size"] = reference_result[
+                    "chunk_size"
+                ]
             if tt_request is not None:
                 result = self._validate_tt_rtc_output(result, action_policy_mode)
             if capture_context and result.get('success'):
@@ -1180,6 +1350,13 @@ class GR00TInference:
                 arrays['physical_action_chunk'] = np.asarray(result['action_chunk']).reshape(
                     result['chunk_size'], result['action_dim'],
                 ).copy()
+                if tt_request is not None and action_policy_mode == 'rlt':
+                    arrays['physical_vla_reference_chunk'] = np.asarray(
+                        result['rtc_reference_action_chunk']
+                    ).reshape(
+                        result['rtc_reference_chunk_size'],
+                        result['action_dim'],
+                    ).copy()
                 arrays['physical_prefix'] = np.asarray(
                     tt_request.prefix_actions if tt_request else [], dtype=np.float32,
                 ).reshape(-1, result['action_dim'])
@@ -1197,7 +1374,8 @@ class GR00TInference:
                     'contract': asdict(self._rlt_adapter.spec),
                     'policy_identity': self._rlt_adapter.recording_identity,
                     'task_instruction': task,
-                    'action_domain': 'normalized_except_physical_arrays',
+                    'action_domain': ('mlp_joint_normalized_except_physical_arrays' if getattr(self._rlt_adapter.shadow_policy.actor, 'mlp_normalization', None) else 'normalized_except_physical_arrays'),
+                    'mlp_normalization': getattr(self._rlt_adapter.shadow_policy.actor, 'mlp_normalization', None),
                     'action_keys': list(self.policy_info['action']),
                     'execution_verified': False,
                 }, arrays, recording_id=recording_id)

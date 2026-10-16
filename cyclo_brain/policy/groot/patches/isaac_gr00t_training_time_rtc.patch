@@ -50,7 +50,7 @@ index 3bebaca..bdfa04e 100644
  
              normalized_values[joint_group] = normalized
 diff --git a/gr00t/model/gr00t_n1d7/gr00t_n1d7.py b/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
-index 16c8916..4082cf2 100644
+index 16c8916..3384a19 100644
 --- a/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
 +++ b/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
 @@ -165,6 +165,67 @@ class Gr00tN1d7ActionHead(nn.Module):
@@ -134,7 +134,7 @@ index 16c8916..4082cf2 100644
          # Embed noised action trajectory.
          actions = action_input.action
          noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
-@@ -428,6 +495,121 @@ class Gr00tN1d7ActionHead(nn.Module):
+@@ -428,6 +495,162 @@ class Gr00tN1d7ActionHead(nn.Module):
              }
          )
  
@@ -148,6 +148,8 @@ index 16c8916..4082cf2 100644
 +        backbone_output: BatchFeature,
 +        normalized_action_prefix: torch.Tensor,
 +        delay_steps: int,
++        logical_action_horizon: int,
++        temporal_overlap_steps: int = 0,
 +    ) -> BatchFeature:
 +        """Sample a chunk conditioned on an exact normalized clean prefix."""
 +
@@ -167,12 +169,41 @@ index 16c8916..4082cf2 100644
 +            )
 +        if not bool(torch.isfinite(normalized_action_prefix).all()):
 +            raise ValueError("TT-RTC normalized_action_prefix must be finite")
++        if (
++            isinstance(logical_action_horizon, bool)
++            or not isinstance(logical_action_horizon, int)
++            or not 0 < logical_action_horizon <= self.action_horizon
++        ):
++            raise ValueError(
++                "TT-RTC logical_action_horizon must be in "
++                f"[1, {self.action_horizon}]"
++            )
++        if (
++            isinstance(temporal_overlap_steps, bool)
++            or not isinstance(temporal_overlap_steps, int)
++            or not 0 <= temporal_overlap_steps
++            <= logical_action_horizon - delay_steps
++        ):
++            raise ValueError(
++                "TT-RTC temporal_overlap_steps must fit in the logical postfix"
++            )
 +
 +        actions = torch.randn(
 +            size=(batch_size, self.action_horizon, self.action_dim),
 +            dtype=vl_embeds.dtype,
 +            device=vl_embeds.device,
 +        )
++        previous_noise = getattr(self, "_tt_rtc_previous_initial_noise", None)
++        if temporal_overlap_steps and previous_noise is not None:
++            if tuple(previous_noise.shape) == tuple(actions.shape):
++                previous_start = logical_action_horizon - temporal_overlap_steps
++                current_start = delay_steps
++                actions[:, current_start : current_start + temporal_overlap_steps] = (
++                    previous_noise[
++                        :, previous_start:logical_action_horizon
++                    ].to(device=actions.device, dtype=actions.dtype)
++                )
++        initial_noise = actions.detach().clone()
 +        normalized_action_prefix = normalized_action_prefix.to(
 +            device=actions.device,
 +            dtype=actions.dtype,
@@ -223,6 +254,7 @@ index 16c8916..4082cf2 100644
 +            # final clamp also guarantees the returned reference is exact.
 +            actions = torch.where(prefix_mask[..., None], prefix_values, updated)
 +
++        self._tt_rtc_previous_initial_noise = initial_noise
 +        return BatchFeature(
 +            data={
 +                "action_pred": actions,
@@ -240,6 +272,8 @@ index 16c8916..4082cf2 100644
 +        *,
 +        normalized_action_prefix: torch.Tensor,
 +        delay_steps: int,
++        logical_action_horizon: int,
++        temporal_overlap_steps: int = 0,
 +    ) -> BatchFeature:
 +        """Encode observation features once and run the TT-RTC sampler."""
 +
@@ -251,7 +285,14 @@ index 16c8916..4082cf2 100644
 +            backbone_output=backbone_output,
 +            normalized_action_prefix=normalized_action_prefix,
 +            delay_steps=delay_steps,
++            logical_action_horizon=logical_action_horizon,
++            temporal_overlap_steps=temporal_overlap_steps,
 +        )
++
++    def reset_tt_rtc_noise_cache(self) -> None:
++        """Drop temporal diffusion state at a trajectory boundary."""
++
++        self._tt_rtc_previous_initial_noise = None
 +
      @torch.no_grad()
      def get_action(
@@ -406,7 +447,7 @@ index 504785d..732a047 100644
  
          # 2) Standard action MLP step for shape => (B, T, w)
 diff --git a/gr00t/policy/gr00t_policy.py b/gr00t/policy/gr00t_policy.py
-index 0abb10e..c2f0a5e 100644
+index 0abb10e..bb1e49c 100644
 --- a/gr00t/policy/gr00t_policy.py
 +++ b/gr00t/policy/gr00t_policy.py
 @@ -165,6 +165,48 @@ class Gr00tPolicy(BasePolicy):
@@ -458,7 +499,7 @@ index 0abb10e..c2f0a5e 100644
      def _unbatch_observation(self, value: dict[str, Any]) -> list[dict[str, Any]]:
          """Unbatch a batched observation into a list of single observations.
  
-@@ -422,6 +464,254 @@ class Gr00tPolicy(BasePolicy):
+@@ -422,6 +464,273 @@ class Gr00tPolicy(BasePolicy):
          }
          return casted_action, {}
  
@@ -554,6 +595,7 @@ index 0abb10e..c2f0a5e 100644
 +        committed_action_prefix: np.ndarray,
 +        delay_steps: int,
 +        action_horizon: int,
++        temporal_overlap_steps: int = 0,
 +        return_rlt_context: bool = False,
 +    ) -> tuple[dict[str, Any], dict[str, Any]]:
 +        """Generate a TT-RTC chunk from a physical committed action prefix.
@@ -586,6 +628,15 @@ index 0abb10e..c2f0a5e 100644
 +            )
 +        if delay_steps >= logical_horizon:
 +            raise ValueError("TT-RTC delay must leave a non-empty logical postfix")
++        if (
++            isinstance(temporal_overlap_steps, bool)
++            or not isinstance(temporal_overlap_steps, int)
++            or not 0 <= temporal_overlap_steps
++            <= logical_horizon - delay_steps
++        ):
++            raise ValueError(
++                "TT-RTC temporal_overlap_steps must fit in the logical postfix"
++            )
 +
 +        unbatched_observations = self._unbatch_observation(observation)
 +        processed_inputs = []
@@ -634,6 +685,8 @@ index 0abb10e..c2f0a5e 100644
 +            action_inputs,
 +            normalized_action_prefix=normalized_prefix,
 +            delay_steps=delay_steps,
++            logical_action_horizon=logical_horizon,
++            temporal_overlap_steps=temporal_overlap_steps,
 +        )
 +        normalized_action = model_pred["action_pred"].float()
 +
@@ -710,6 +763,13 @@ index 0abb10e..c2f0a5e 100644
 +            }
 +        return casted_action, info
 +
++    def reset_tt_rtc_noise_cache(self) -> None:
++        """Reset cached initial noise when trajectory continuity is broken."""
++
++        reset = getattr(self.model.action_head, "reset_tt_rtc_noise_cache", None)
++        if callable(reset):
++            reset()
++
      def check_action(self, action: dict[str, Any]) -> None:
          """Validate that the action has the correct structure and types.
  
@@ -763,7 +823,7 @@ index 8b64ef2..22da610 100644
          _, action_keys = modality_keys
          # Use values within the normalization range to avoid clipping
 diff --git a/tests/gr00t/model/test_action_head.py b/tests/gr00t/model/test_action_head.py
-index 87ad561..8be8d28 100644
+index 87ad561..d9f5602 100644
 --- a/tests/gr00t/model/test_action_head.py
 +++ b/tests/gr00t/model/test_action_head.py
 @@ -97,6 +97,33 @@ def _make_action_input(config, batch_size=2):
@@ -800,7 +860,7 @@ index 87ad561..8be8d28 100644
  class TestActionHeadForward:
      """Test training forward pass."""
  
-@@ -151,6 +178,93 @@ class TestActionHeadGetAction:
+@@ -151,6 +178,150 @@ class TestActionHeadGetAction:
          assert out["action_pred"].shape[0] == 1
  
  
@@ -819,6 +879,7 @@ index 87ad561..8be8d28 100644
 +            backbone_output=_make_backbone_output(config, seq_len=5),
 +            normalized_action_prefix=prefix,
 +            delay_steps=2,
++            logical_action_horizon=16,
 +        )
 +
 +        assert result["action_pred"].shape == (
@@ -840,6 +901,7 @@ index 87ad561..8be8d28 100644
 +            backbone_output=_make_backbone_output(config, batch_size=1, seq_len=5),
 +            normalized_action_prefix=torch.empty(1, 0, config.max_action_dim),
 +            delay_steps=0,
++            logical_action_horizon=16,
 +        )
 +
 +        assert result["action_pred"].shape == (
@@ -874,12 +936,67 @@ index 87ad561..8be8d28 100644
 +            backbone_output=_make_backbone_output(config, seq_len=5),
 +            normalized_action_prefix=prefix,
 +            delay_steps=2,
++            logical_action_horizon=16,
 +        )
 +
 +        assert len(observed_prefixes) == config.num_inference_timesteps
 +        assert all(torch.equal(value, prefix) for value in observed_prefixes)
 +        assert all(torch.all(value == 1000) for value in observed_time_codes)
 +        assert torch.equal(result["action_pred"][:, :2], prefix)
++
++    def test_sampler_reuses_initial_noise_for_same_time_overlap(self, monkeypatch):
++        config = _tt_rtc_config()
++        head = Gr00tN1d7ActionHead(config)
++        head.eval()
++        first_noise = torch.arange(
++            config.action_horizon * config.max_action_dim,
++            dtype=torch.float32,
++        ).reshape(1, config.action_horizon, config.max_action_dim)
++        second_noise = -first_noise - 1
++        noise_values = iter((first_noise, second_noise))
++
++        def fake_randn(*_args, **kwargs):
++            return next(noise_values).to(
++                device=kwargs["device"],
++                dtype=kwargs["dtype"],
++            )
++
++        common = {
++            "backbone_features": torch.zeros(
++                1, 5, config.backbone_embedding_dim
++            ),
++            "state_features": torch.zeros(1, 1, config.input_embedding_dim),
++            "embodiment_id": torch.zeros(1, dtype=torch.long),
++            "backbone_output": _make_backbone_output(
++                config, batch_size=1, seq_len=5
++            ),
++            "logical_action_horizon": 20,
++        }
++        observed_actions = []
++        monkeypatch.setattr(torch, "randn", fake_randn)
++        monkeypatch.setattr(
++            head,
++            "_predict_tt_rtc_velocity",
++            lambda **kwargs: (
++                observed_actions.append(kwargs["actions"].clone())
++                or torch.zeros_like(kwargs["actions"])
++            ),
++        )
++        head.get_action_tt_rtc_with_features(
++            **common,
++            normalized_action_prefix=torch.empty(1, 0, config.max_action_dim),
++            delay_steps=0,
++        )
++        first_request_steps = config.num_inference_timesteps
++        head.get_action_tt_rtc_with_features(
++            **common,
++            normalized_action_prefix=torch.zeros(1, 8, config.max_action_dim),
++            delay_steps=8,
++            temporal_overlap_steps=4,
++        )
++        second_initial = observed_actions[first_request_steps]
++        assert torch.equal(second_initial[:, 8:12], first_noise[:, 16:20])
++        assert torch.equal(second_initial[:, 12:20], second_noise[:, 12:20])
 +
 +    def test_local_tt_rtc_training_fails_closed(self):
 +        config = _tt_rtc_config()

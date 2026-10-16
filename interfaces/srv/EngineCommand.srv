@@ -57,4 +57,10 @@ string[] action_keys
 # chunk_size * action_dim == len(action_list).
 int32 chunk_size
 int32 action_dim
+# LOAD_POLICY TT-RTC timing profile. Both are zero for non-TT-RTC loads.
+int32 rtc_min_delay_steps
+int32 rtc_max_delay_steps
+# RLT-only raw VLA reference R=VLA[d:d+10], kept separate from MLP actions.
+int32 rtc_reference_chunk_size
 float64[] action_list
+float64[] rtc_reference_action_list

@@ -66,6 +66,11 @@ export const normalizeInferenceTaskInfo = (taskInfo = {}) => {
     rltBundlePath: String(taskInfo.rltBundlePath ?? '').trim(),
     rltRobotOverride: Boolean(taskInfo.rltRobotOverride),
     actionPolicyMode: actionPolicyModeOrDefault(taskInfo.actionPolicyMode),
+    initialPoseSync: Boolean(taskInfo.initialPoseSync),
+    initialPoseSyncDurationS: numberOrDefault(
+      taskInfo.initialPoseSyncDurationS ?? 5.0,
+      5.0
+    ),
   };
 };
 
@@ -98,6 +103,7 @@ export const rosTaskInfoToUiTaskInfo = (taskInfo = {}) => {
     subtaskInstruction: taskInfo.subtask_instruction || [],
     policyPath: taskInfo.policy_path || '',
     recordInferenceMode: Boolean(taskInfo.record_inference_mode),
+    recordingFolder: String(taskInfo.recording_folder || '').trim(),
     serviceType,
     ...(policyType ? { policyType } : {}),
     inferenceMode: taskInfo.inference_mode || 'simulation',
@@ -108,6 +114,11 @@ export const rosTaskInfoToUiTaskInfo = (taskInfo = {}) => {
     rltBundlePath: taskInfo.rlt_bundle_path || '',
     rltRobotOverride: Boolean(taskInfo.rlt_robot_override),
     actionPolicyMode: actionPolicyModeOrDefault(taskInfo.action_policy_mode),
+    initialPoseSync: Boolean(taskInfo.initial_pose_sync),
+    initialPoseSyncDurationS: numberOrDefault(
+      taskInfo.initial_pose_sync_duration_s,
+      5.0
+    ),
     userId: taskInfo.user_id || '',
     controlHz: taskInfo.control_hz || 100,
     inferenceHz: taskInfo.inference_hz || 15,

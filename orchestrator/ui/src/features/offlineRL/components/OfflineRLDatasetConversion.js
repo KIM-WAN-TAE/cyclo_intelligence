@@ -107,7 +107,7 @@ export default function OfflineRLDatasetConversion({ isActive = true }) {
       `Convert ${sourcePath} to LeRobot?\n\n` +
       `Collection root: ${destinationPath}\n` +
       'The next Data Epoch will be reserved automatically.\n\n' +
-      'After every selected output is verified, the source MCAP episode folders will be deleted.'
+      'Stationary edges are filtered during conversion. The source rosbag2 dataset is preserved.'
     )) return;
 
     baselineJobIdRef.current = conversionStatus.jobId || '';
@@ -176,7 +176,7 @@ export default function OfflineRLDatasetConversion({ isActive = true }) {
       convertV21: Boolean(formats.v21),
       convertV30: Boolean(formats.v30),
       lerobotOutputRoot: reservedEpoch.output_root,
-      deleteSourceAfterSuccess: true,
+      deleteSourceAfterSuccess: false,
       cameraRotations: {},
       imageResize: null,
     }).then((result) => {
@@ -241,7 +241,7 @@ export default function OfflineRLDatasetConversion({ isActive = true }) {
         ? { path: outputs.v30, version: 'v3.0' }
         : { path: outputs.v21, version: 'v2.1' }));
       setFeedback(
-        `Complete · ${reservedEpoch?.epoch_name || 'Data Epoch'} · source MCAP episodes removed`
+        `Complete · ${reservedEpoch?.epoch_name || 'Data Epoch'} · source rosbag2 preserved`
       );
       setRequestActive(false);
       setStartAccepted(false);

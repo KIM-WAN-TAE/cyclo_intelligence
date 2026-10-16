@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="650" viewBox="0 0 1400 650">
+  <style>.t{font-family:'Noto Sans CJK KR',sans-serif;fill:#10233f}.h{font-size:30px;font-weight:700}.b{font-size:21px}.s{font-size:18px;fill:#516078}.tick{font-size:17px;fill:#66758d}.grid{stroke:#dbe2eb;stroke-width:2}.axis{stroke:#94a3b8;stroke-width:3}</style>
+  <rect width="1400" height="650" rx="28" fill="#f5f8fc"/>
+  <text x="55" y="60" class="t h">Stage 2 optimizer 예산: 전체 replay 노출량</text>
+  <text x="55" y="97" class="t s">P = batch × critic steps / 3,063 windows. 반복 횟수는 선택 기준이 아니라 과적합을 관리하는 예산이다.</text>
+  <line x1="170" y1="535" x2="1310" y2="535" class="axis"/>
+  <g class="grid"><line x1="170" y1="135" x2="170" y2="535"/><line x1="398" y1="135" x2="398" y2="535"/><line x1="626" y1="135" x2="626" y2="535"/><line x1="854" y1="135" x2="854" y2="535"/><line x1="1082" y1="135" x2="1082" y2="535"/><line x1="1310" y1="135" x2="1310" y2="535"/></g>
+  <g class="t tick" text-anchor="middle"><text x="170" y="570">0회</text><text x="398" y="570">5회</text><text x="626" y="570">10회</text><text x="854" y="570">15회</text><text x="1082" y="570">20회</text><text x="1310" y="570">25회</text></g>
+  <text x="55" y="187" class="t b">B16 · 1,500 step</text><rect x="170" y="150" width="356" height="56" rx="11" fill="#7aa2e3"/><text x="540" y="187" class="t b">7.8회</text>
+  <text x="55" y="287" class="t b" font-weight="700">B32 · 1,500 step</text><rect x="170" y="250" width="716" height="56" rx="11" fill="#3aa675"/><text x="900" y="287" class="t b" font-weight="700">15.7회 · 권장 시작점</text>
+  <text x="55" y="387" class="t b">B32 · 2,000 step</text><rect x="170" y="350" width="953" height="56" rx="11" fill="#efb24d"/><text x="1137" y="387" class="t b">20.9회</text>
+  <text x="55" y="487" class="t b">B16 · 5,000 step</text><rect x="170" y="450" width="1140" height="56" rx="11" fill="#e07171"/><text x="1280" y="487" text-anchor="end" fill="white" class="t b">26.1회</text>
+  <rect x="55" y="594" width="1290" height="38" rx="12" fill="#fff0df"/>
+  <text x="700" y="620" text-anchor="middle" class="t s">권고: 1,000 / 1,500 / 2,000 step 체크포인트를 실제 rollout 성공률로 비교한다.</text>
+</svg>

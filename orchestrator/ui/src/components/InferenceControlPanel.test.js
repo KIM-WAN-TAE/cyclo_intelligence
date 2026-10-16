@@ -20,6 +20,7 @@ import taskReducer, {
 import rosReducer from '../features/ros/rosSlice';
 import { InferencePhase, RecordPhase } from '../constants/taskPhases';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
+import { getInterventionState } from '../utils/interventionApi';
 
 jest.mock('react-hot-toast', () => {
   const toast = jest.fn();
@@ -50,7 +51,13 @@ jest.mock('../hooks/usePolicyBackendStatus', () => ({
   getPolicyBackendReadiness: (status) => status,
 }));
 
+jest.mock('../utils/interventionApi', () => ({
+  getInterventionState: jest.fn(),
+  sendInterventionAction: jest.fn().mockResolvedValue({ ok: true }),
+}));
+
 const renderPanel = ({
+  robotType = 'ffw_sg2_rev1',
   inferenceMode = 'robot',
   inferencePhase = InferencePhase.READY,
   taskOverrides = {},
@@ -78,6 +85,7 @@ const renderPanel = ({
     preloadedState: {
       tasks: {
         ...initialTasks,
+        robotType,
         sharedTaskInfo: {
           ...initialTasks.sharedTaskInfo,
           taskInstruction: sharedTaskInstruction,
@@ -122,6 +130,7 @@ const renderPanel = ({
 describe('InferenceControlPanel deploy safety', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    getInterventionState.mockResolvedValue({ active: false, current: null });
   });
 
   test('shows a warning instead of starting immediately for Real Robot Deploy', async () => {
@@ -132,6 +141,95 @@ describe('InferenceControlPanel deploy safety', () => {
     expect(await screen.findByRole('dialog', { name: /real robot deploy/i }))
       .toBeInTheDocument();
     expect(sendRecordCommand).not.toHaveBeenCalled();
+  });
+
+  test('checks the TT-RTC TensorRT engine with the TT-RTC request mode', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      text: async () => JSON.stringify({ status: 'ready' }),
+    });
+    try {
+      const { sendRecordCommand } = renderPanel({
+        inferenceMode: 'simulation',
+        taskOverrides: {
+          serviceType: 'groot',
+          policyType: 'n17',
+          policyPath: '/workspace/model/groot/example',
+          taskInstruction: ['Drill into screw.'],
+          accelerationMode: 'tensorrt_dit',
+          accelerationEnginePath: '',
+          actionRequestMode: 'tt_rtc',
+        },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /start inference/i }));
+
+      await waitFor(() => {
+        expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining(
+          'action_request_mode=tt_rtc'
+        ));
+        expect(sendRecordCommand).toHaveBeenCalledWith('start_inference', {
+          inferenceMode: 'simulation',
+          taskSource: 'inference',
+        });
+      });
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  test('builds a missing TensorRT engine from Start and continues inference', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ status: 'missing' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ status: 'building' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({ status: 'ready' }),
+      });
+    try {
+      const { sendRecordCommand } = renderPanel({
+        inferenceMode: 'simulation',
+        taskOverrides: {
+          serviceType: 'groot',
+          policyType: 'n17',
+          policyPath: '/workspace/model/groot/example',
+          taskInstruction: ['Drill into screw.'],
+          accelerationMode: 'tensorrt_dit',
+          accelerationEnginePath: '',
+          actionRequestMode: 'tt_rtc',
+        },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /start inference/i }));
+
+      await waitFor(() => {
+        expect(global.fetch).toHaveBeenNthCalledWith(
+          2,
+          '/api/backends/groot/trt/build',
+          expect.objectContaining({ method: 'POST' })
+        );
+        const buildRequest = JSON.parse(global.fetch.mock.calls[1][1].body);
+        expect(buildRequest).toEqual(expect.objectContaining({
+          model_path: '/workspace/model/groot/example',
+          robot_type: 'ffw_sg2_rev1',
+          action_request_mode: 'tt_rtc',
+        }));
+        expect(sendRecordCommand).toHaveBeenCalledWith('start_inference', {
+          inferenceMode: 'simulation',
+          taskSource: 'inference',
+        });
+      });
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 
   test('explains the approved RLT override and base-policy start in the robot warning', async () => {
@@ -240,7 +338,10 @@ describe('InferenceControlPanel deploy safety', () => {
     renderPanel({
       inferenceMode: 'robot',
       inferencePhase: InferencePhase.INFERENCING,
-      taskOverrides: { recordInferenceMode: true },
+      taskOverrides: {
+        recordInferenceMode: true,
+        recordingFolder: '/workspace/rosbag2/Task_playground_MCAP',
+      },
     });
 
     const inferenceControls = screen.getByRole('group', {
@@ -277,7 +378,10 @@ describe('InferenceControlPanel deploy safety', () => {
     renderPanel({
       inferenceMode: 'robot',
       inferencePhase: InferencePhase.READY,
-      taskOverrides: { recordInferenceMode: true },
+      taskOverrides: {
+        recordInferenceMode: true,
+        recordingFolder: '/workspace/rosbag2/Task_playground_MCAP',
+      },
       variant: 'offlineRL',
       policyEpoch: 2,
     });
@@ -290,13 +394,21 @@ describe('InferenceControlPanel deploy safety', () => {
       .toHaveTextContent('RL Epoch E0002');
     expect(within(combined).getByRole('status')).toHaveTextContent('Ready to start');
 
-    const buttons = within(combined).getAllByRole('button');
-    expect(buttons.slice(0, 4).map((button) => button.textContent.trim()))
-      .toEqual(['Record', 'Start', 'Stop', 'Clear']);
-    expect(buttons[0]).toBeDisabled();
-    expect(buttons[1]).toBeEnabled();
-    expect(buttons[2]).toBeDisabled();
-    expect(buttons[3]).toBeDisabled();
+    expect(within(combined).getByRole('button', {
+      name: /start partial recording/i,
+    })).toBeDisabled();
+    expect(within(combined).queryByRole('button', {
+      name: /start intervention recording/i,
+    })).not.toBeInTheDocument();
+    expect(within(combined).getByRole('button', {
+      name: /start inference/i,
+    })).toBeEnabled();
+    expect(within(combined).getByRole('button', {
+      name: /pause inference/i,
+    })).toBeDisabled();
+    expect(within(combined).getByRole('button', {
+      name: /unload model/i,
+    })).toBeDisabled();
   });
 
   test('blocks Clear but keeps Pause available during RL recording', async () => {
@@ -398,8 +510,8 @@ describe('InferenceControlPanel deploy safety', () => {
     });
   });
 
-  test('requires an RLT bundle path before starting preload', async () => {
-    const { sendRecordCommand } = renderPanel({
+  test('falls back to the base policy when RLT is enabled without a bundle', async () => {
+    const { store, sendRecordCommand } = renderPanel({
       inferenceMode: 'simulation',
       taskOverrides: {
         serviceType: 'groot',
@@ -413,10 +525,15 @@ describe('InferenceControlPanel deploy safety', () => {
     fireEvent.click(screen.getByRole('button', { name: /start inference/i }));
 
     await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith(
-        'Missing required fields: RLT Bundle Path'
+      expect(toast).toHaveBeenCalledWith(
+        'RLT Bundle Path is empty; starting the base policy without RLT'
       );
-      expect(sendRecordCommand).not.toHaveBeenCalled();
+      expect(sendRecordCommand).toHaveBeenCalledWith('start_inference', {
+        inferenceMode: 'simulation',
+        taskSource: 'inference',
+      });
+      expect(store.getState().tasks.inferenceTaskInfo.rltEnabled).toBe(false);
+      expect(store.getState().tasks.inferenceTaskInfo.actionPolicyMode).toBe('base');
     });
   });
 
@@ -508,6 +625,48 @@ describe('InferenceControlPanel deploy safety', () => {
       });
       expect(store.getState().tasks.inferenceTaskInfo.actionPolicyMode)
         .toBe('rlt');
+    });
+  });
+
+  test('starts Partial Record after the MLP action route is confirmed active', async () => {
+    const { store, sendRecordCommand } = renderPanel({
+      inferenceMode: 'robot',
+      inferencePhase: InferencePhase.INFERENCING,
+      variant: 'offlineRL',
+      taskOverrides: {
+        serviceType: 'groot',
+        policyType: 'n17',
+        actionRequestMode: 'tt_rtc',
+        rltEnabled: true,
+        rltBundlePath: '/workspace/checkpoint/rlt/showroom_groot_bundle',
+        rltRobotOverride: true,
+        actionPolicyMode: 'base',
+        recordInferenceMode: false,
+        recordingFolder: '/workspace/rosbag2/Task_mlp_partial_MCAP',
+      },
+    });
+
+    const autoTriggers = screen.getByRole('group', {
+      name: /automatic partial record triggers/i,
+    });
+    expect(within(autoTriggers).getAllByRole('button')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Use MLP Action' }));
+
+    await waitFor(() => {
+      expect(store.getState().tasks.inferenceTaskInfo.actionPolicyMode)
+        .toBe('rlt');
+      expect(sendRecordCommand).toHaveBeenCalledWith('set_action_policy', {
+        actionPolicyMode: 'rlt',
+        taskSource: 'inference',
+      });
+      expect(sendRecordCommand).toHaveBeenCalledWith(
+        'start_inference_record',
+        {
+          forceInferenceRecording: true,
+          recordingSource: 'inference',
+          taskSource: 'inference',
+        }
+      );
     });
   });
 

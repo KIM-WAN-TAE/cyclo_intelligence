@@ -140,6 +140,30 @@ class RLTRecordingTests(unittest.TestCase):
             self.assertTrue(recorder.recording_warnings())
             self.assertTrue(self.errors)
 
+    def test_command_stream_summary_is_complete_only_for_successful_publishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            recorder, publisher = RLTRecorder(self.node), RLTTracePublisher()
+            self.addCleanup(recorder.close)
+            self.addCleanup(publisher.close)
+            recorder.start_episode(Path(temporary))
+            publisher.submit({
+                'event': 'action_commanded',
+                'publish_success': True,
+                'command_started_ns': 10,
+                'command_completed_ns': 11,
+                'action_policy_mode': 'rlt',
+            }, {'commanded_action': np.ones((1, 16), dtype=np.float64)})
+            publisher.close()
+            recorder.stop_episode()
+
+            summary = json.loads(next(
+                (Path(temporary) / 'rlt').glob('*_summary.json')
+            ).read_text())
+            self.assertEqual(summary['command_records'], 1)
+            self.assertEqual(summary['command_publish_failures'], 0)
+            self.assertTrue(summary['command_stream_complete'])
+            self.assertFalse(summary['execution_verified'])
+
     def test_expired_recording_heartbeat_disables_capture(self):
         publisher = RLTTracePublisher()
         self.addCleanup(publisher.close)

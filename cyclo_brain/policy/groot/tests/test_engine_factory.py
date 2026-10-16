@@ -296,6 +296,56 @@ class GR00TEngineFactoryTests(unittest.TestCase):
         self.assertEqual(engine_path, "/models/policy/custom.trt")
         self.assertTrue(strict)
 
+    def test_tt_rtc_acceleration_uses_canonical_model_local_engine_path(self):
+        spec = importlib.util.spec_from_file_location(
+            "groot_runtime_inference_engine_under_test",
+            INFERENCE_ENGINE,
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        engine = module.create_engine()
+
+        mode, engine_path, strict = engine._resolve_acceleration_request(
+            types.SimpleNamespace(
+                acceleration_mode="tensorrt_dit",
+                acceleration_engine_path="",
+                action_request_mode="tt_rtc",
+            ),
+            "/models/policy",
+        )
+
+        self.assertEqual(mode, "tensorrt_dit")
+        self.assertEqual(
+            engine_path,
+            "/models/policy/dit_model_bf16_ttrtc.trt",
+        )
+        self.assertTrue(strict)
+
+    def test_tt_rtc_acceleration_accepts_existing_legacy_engine_path(self):
+        spec = importlib.util.spec_from_file_location(
+            "groot_runtime_inference_engine_under_test",
+            INFERENCE_ENGINE,
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        engine = module.create_engine()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            legacy_engine = Path(temporary) / "dit_model_tt_rtc_bf16.trt"
+            legacy_engine.write_bytes(b"engine")
+            _, engine_path, _ = engine._resolve_acceleration_request(
+                types.SimpleNamespace(
+                    acceleration_mode="tensorrt_dit",
+                    acceleration_engine_path="",
+                    action_request_mode="tt_rtc",
+                ),
+                temporary,
+            )
+
+        self.assertEqual(engine_path, str(legacy_engine))
+
     def test_synthetic_observation_uses_model_schema(self):
         spec = importlib.util.spec_from_file_location(
             "groot_runtime_inference_engine_under_test",
@@ -411,6 +461,65 @@ class GR00TEngineFactoryTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertIn("get_action_tt_rtc", result["message"])
         self.assertIsNone(engine.policy)
+
+    def test_tt_rtc_dedicated_manifest_normalizes_training_config(self):
+        """A receiver manifest must not skip the config compatibility alias."""
+        spec = importlib.util.spec_from_file_location(
+            "groot_runtime_inference_engine_under_test",
+            INFERENCE_ENGINE,
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+
+        contract = {
+            "enabled": True,
+            "max_delay_steps": 6,
+            "action_horizon": 16,
+            "action_dimension": 19,
+            "action_hz": 15.0,
+            "model_action_horizon": 40,
+            "model_action_dimension": 132,
+            "processor_action_horizon": 40,
+            "processor_action_dimension": 132,
+            "num_inference_timesteps": 4,
+            "num_timestep_buckets": 1000,
+        }
+        config = types.SimpleNamespace(
+            training_time_rtc=True,
+            tt_rtc_max_delay_steps=6,
+        )
+        engine = module.create_engine()
+        engine._tt_rtc_num_inference_timesteps = 8
+        engine.policy = types.SimpleNamespace(
+            model=types.SimpleNamespace(
+                config=config,
+                action_head=types.SimpleNamespace(num_inference_timesteps=4),
+            ),
+            get_tt_rtc_model_contract=lambda: contract,
+        )
+        capability = types.SimpleNamespace(
+            source=Path("tt_rtc_manifest.json"),
+            payload={"training_time_rtc": {
+                "max_delay_steps": 6,
+                "action_hz": 15.0,
+                "action_horizon": 16,
+                "action_dimension": 19,
+                "model_action_horizon": 40,
+                "model_action_dimension": 132,
+                "processor_action_horizon": 40,
+                "processor_action_dimension": 132,
+                "num_inference_timesteps": 4,
+                "num_timestep_buckets": 1000,
+            }},
+        )
+
+        engine._validate_loaded_tt_rtc_policy(capability)
+
+        self.assertTrue(config.training_time_rtc_enabled)
+        self.assertEqual(config.training_time_rtc_max_delay_steps, 6)
+        self.assertEqual(config.training_time_rtc_action_hz, 15.0)
+        self.assertEqual(engine.policy.model.action_head.num_inference_timesteps, 8)
 
     def test_tt_rtc_real_robot_load_without_qualification_still_checks_model_api(self):
         spec = importlib.util.spec_from_file_location(
@@ -605,7 +714,9 @@ class GR00TEngineFactoryTests(unittest.TestCase):
                 self.validated = True
 
             def get_action_tt_rtc(self, _observation, **_kwargs):
-                return {"action": np.zeros((1, 10, 19), dtype=np.float32)}
+                action = {"action": np.zeros((1, 10, 19), dtype=np.float32)}
+                reference = {"action": np.ones((1, 10, 19), dtype=np.float32)}
+                return action, {"tt_rtc_vla_reference_action": reference}
 
         with tempfile.TemporaryDirectory() as temporary:
             model_root = Path(temporary)
@@ -624,6 +735,11 @@ class GR00TEngineFactoryTests(unittest.TestCase):
 
         self.assertTrue(result["success"])
         self.assertEqual(result["chunk_size"], 10)
+        self.assertEqual(result["rtc_reference_chunk_size"], 10)
+        np.testing.assert_array_equal(
+            np.asarray(result["rtc_reference_action_chunk"]).reshape(10, 19),
+            np.ones((10, 19), dtype=np.float64),
+        )
         self.assertTrue(engine._rlt_adapter.validated)
 
     def test_rlt_recording_keeps_request_identity_and_numeric_context(self):
@@ -642,7 +758,7 @@ class GR00TEngineFactoryTests(unittest.TestCase):
         adapter = types.SimpleNamespace(
             recording_identity={'actor_sha256': 'a' * 64},
             spec=make_dataclass('TraceSpec', [('action_dim', int)])(19),
-            bundle=types.SimpleNamespace(root=Path('/bundle')),
+            bundle=types.SimpleNamespace(root=Path('/bundle')), shadow_policy=types.SimpleNamespace(actor=types.SimpleNamespace(mlp_normalization=None)),
         )
 
         def infer(_observation, *, capture_context):
@@ -696,7 +812,7 @@ class GR00TEngineFactoryTests(unittest.TestCase):
                     adapter = types.SimpleNamespace(
                         recording_identity={'actor_sha256': 'a' * 64},
                         spec=make_dataclass('TraceSpec', [('action_dim', int)])(dimension),
-                        bundle=types.SimpleNamespace(root=root),
+                        bundle=types.SimpleNamespace(root=root), shadow_policy=types.SimpleNamespace(actor=types.SimpleNamespace(mlp_normalization=None)),
                         require_tt_rtc_capability=lambda: None,
                     )
                     prefix = np.arange(delay * dimension, dtype=np.float32).reshape(delay, dimension)
@@ -706,7 +822,12 @@ class GR00TEngineFactoryTests(unittest.TestCase):
                         self.assertTrue(kwargs['capture_context'])
                         np.testing.assert_array_equal(kwargs['committed_action_prefix'][0], prefix)
                         adapter.recording_context = {'z_rl': np.ones((1, 4), dtype=np.float32)}
-                        return {'action': action}
+                        reference = np.full(
+                            (1, 10, dimension), 456.0, dtype=np.float32
+                        )
+                        return {'action': action}, {
+                            'tt_rtc_vla_reference_action': {'action': reference},
+                        }
 
                     adapter.get_action_tt_rtc = infer
                     engine._rlt_adapter = adapter
@@ -727,8 +848,57 @@ class GR00TEngineFactoryTests(unittest.TestCase):
                     self.assertEqual(kwargs['recording_id'], 'episode-a')
                     np.testing.assert_array_equal(arrays['physical_prefix'], prefix)
                     np.testing.assert_array_equal(arrays['physical_action_chunk'], action[0])
+                    np.testing.assert_array_equal(
+                        arrays['physical_vla_reference_chunk'],
+                        np.full((10, dimension), 456.0, dtype=np.float32),
+                    )
                     self.assertIsNone(adapter.recording_context)
 
+    def test_tt_rtc_base_passes_overlap_and_resets_noise_at_bootstrap(self):
+        spec = importlib.util.spec_from_file_location(
+            "groot_temporal_overlap_test",
+            INFERENCE_ENGINE,
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+
+        calls = []
+        reset_calls = []
+
+        def infer(_observation, **kwargs):
+            calls.append(kwargs)
+            return {"action": np.zeros((1, 20, 16), dtype=np.float32)}
+
+        engine = module.create_engine()
+        engine.policy = types.SimpleNamespace(
+            get_action_tt_rtc=infer,
+            reset_tt_rtc_noise_cache=lambda: reset_calls.append(True),
+        )
+        engine._tt_rtc_temporal_overlap_steps = 4
+        engine._tt_rtc_capability = types.SimpleNamespace(payload={
+            "training_time_rtc": {
+                "action_horizon": 20,
+                "action_dimension": 16,
+            },
+        })
+
+        bootstrap = types.SimpleNamespace(
+            prefix_actions=np.empty((0, 16), dtype=np.float32),
+            delay_steps=0,
+            action_dim=16,
+        )
+        engine._run_tt_rtc_action({}, bootstrap, "base")
+        refill = types.SimpleNamespace(
+            prefix_actions=np.zeros((8, 16), dtype=np.float32),
+            delay_steps=8,
+            action_dim=16,
+        )
+        engine._run_tt_rtc_action({}, refill, "base")
+
+        self.assertEqual(calls[0]["temporal_overlap_steps"], 0)
+        self.assertEqual(calls[1]["temporal_overlap_steps"], 4)
+        self.assertEqual(len(reset_calls), 1)
 
 if __name__ == "__main__":
     unittest.main()

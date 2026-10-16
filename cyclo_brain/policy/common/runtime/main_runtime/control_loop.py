@@ -65,6 +65,28 @@ TT_RTC_HORIZON = 16
 TT_RTC_DELAY_STEPS = 6
 TT_RTC_ACTION_DIM = 19
 TT_RTC_RLT_CHUNK_SIZE = 10
+RIGHT_GRIPPER_ACTION_INDEX = 15
+MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD = 0.7
+MLP_TO_VLA_GRIPPER_HOLD_VALUE = 0.95
+TT_RTC_PREFIX_MODE_ENV = "CYCLO_TT_RTC_PREFIX_MODE"
+TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX = "fixed_first_6"
+TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT = "fixed_first_8"
+TT_RTC_PREFIX_MODE_LATENCY_ADAPTIVE = "latency_adaptive"
+TT_RTC_PREFIX_MODES = {
+    TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX,
+    TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT,
+    TT_RTC_PREFIX_MODE_LATENCY_ADAPTIVE,
+}
+TT_RTC_FIXED_PREFIX_STEPS = {
+    TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX: 6,
+    TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT: 8,
+}
+TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV = "CYCLO_TT_RTC_TEMPORAL_OVERLAP_STEPS"
+TT_RTC_PROFILE_DELAY_RANGES = {
+    (16, 19): (0, 6),
+    (32, 16): (0, 6),
+    (20, 16): (6, 8),
+}
 
 
 def normalize_action_request_mode(value: object) -> str:
@@ -79,6 +101,38 @@ def normalize_action_policy_mode(value: object) -> str:
     if mode not in ACTION_POLICY_MODES:
         raise ValueError("action_policy_mode must be 'base' or 'rlt'")
     return mode
+
+
+def normalize_tt_rtc_prefix_mode(value: object) -> str:
+    mode = str(value or "").strip().lower()
+    if not mode:
+        return TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX
+    if mode not in TT_RTC_PREFIX_MODES:
+        supported = ", ".join(sorted(TT_RTC_PREFIX_MODES))
+        raise ValueError(
+            f"{TT_RTC_PREFIX_MODE_ENV} must be one of: {supported}"
+        )
+    return mode
+
+
+def normalize_tt_rtc_temporal_overlap_steps(value: object) -> int:
+    if value is None or str(value).strip() == "":
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV} must be a non-negative integer"
+        )
+    try:
+        steps = int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"{TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV} must be a non-negative integer"
+        ) from error
+    if steps < 0 or str(value).strip() not in {str(steps), f"+{steps}"}:
+        raise ValueError(
+            f"{TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV} must be a non-negative integer"
+        )
+    return steps
 
 
 class ControlLoop:
@@ -97,6 +151,8 @@ class ControlLoop:
         latency_warmup_samples: int = 1,
         max_refill_latency_s: Optional[float] = 2.0,
         action_request_mode: str = ACTION_REQUEST_MODE_ASYNC,
+        tt_rtc_prefix_mode: Optional[str] = None,
+        tt_rtc_temporal_overlap_steps: Optional[int] = None,
     ) -> None:
         self._requester = requester
         self._inference_hz = float(inference_hz)
@@ -119,6 +175,18 @@ class ControlLoop:
             action_request_mode
         )
         self._action_request_mode = self._default_action_request_mode
+        self._tt_rtc_prefix_mode = normalize_tt_rtc_prefix_mode(
+            os.environ.get(TT_RTC_PREFIX_MODE_ENV)
+            if tt_rtc_prefix_mode is None
+            else tt_rtc_prefix_mode
+        )
+        self._tt_rtc_temporal_overlap_steps = (
+            normalize_tt_rtc_temporal_overlap_steps(
+                os.environ.get(TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV)
+                if tt_rtc_temporal_overlap_steps is None
+                else tt_rtc_temporal_overlap_steps
+            )
+        )
 
         self._lock = threading.RLock()
         self._mode_condition = threading.Condition(self._lock)
@@ -128,6 +196,16 @@ class ControlLoop:
         self._action_keys: list[str] = []
         self._publish_to_robot = False
         self._running = False
+        self._initial_pose_sync_enabled = False
+        self._initial_pose_sync_min_duration_s = 5.0
+        self._initial_pose_sync_max_duration_s = 60.0
+        self._initial_pose_sync_deferred_activation = False
+        self._initial_pose_sync_effective_duration_s: Optional[float] = None
+        self._initial_pose_sync_in_progress = False
+        self._initial_pose_sync_completed = False
+        self._initial_pose_sync_deadline: Optional[float] = None
+        self._initial_pose_sync_hold_pending = False
+        self._stream_handoff_pending = False
         self._generation = 0
         self._shutdown = threading.Event()
         self._request_thread: Optional[threading.Thread] = None
@@ -142,7 +220,11 @@ class ControlLoop:
         self._tt_rtc_failure_reason: Optional[str] = None
         self._tt_rtc_horizon = TT_RTC_HORIZON
         self._tt_rtc_action_dim = TT_RTC_ACTION_DIM
+        self._tt_rtc_min_delay_steps = 0
+        self._tt_rtc_max_delay_steps = TT_RTC_DELAY_STEPS
         self._tt_rtc_bootstrap_pending = True
+        self._tt_rtc_rlt_vla_reference: Optional[np.ndarray] = None
+        self._vla_right_gripper_hold_active = False
 
     def configure(
         self,
@@ -154,8 +236,21 @@ class ControlLoop:
         rlt_enabled: bool = False,
         tt_rtc_horizon: int = TT_RTC_HORIZON,
         tt_rtc_action_dim: int = TT_RTC_ACTION_DIM,
+        tt_rtc_min_delay_steps: Optional[int] = None,
+        tt_rtc_max_delay_steps: Optional[int] = None,
         control_hz: float = 0.0,
+        initial_pose_sync: bool = False,
+        initial_pose_sync_duration_s: float = 5.0,
+        defer_initial_pose_sync_activation: bool = False,
     ) -> None:
+        minimum_duration_s = float(initial_pose_sync_duration_s)
+        if (
+            not math.isfinite(minimum_duration_s)
+            or not 1.0 <= minimum_duration_s <= 60.0
+        ):
+            raise ValueError(
+                "initial_pose_sync_duration_s must be between 1.0 and 60.0"
+            )
         with self._lock:
             self.deconfigure()
             self._action_request_mode = normalize_action_request_mode(
@@ -167,10 +262,60 @@ class ControlLoop:
                 control_hz = float(control_hz or self._control_hz)
                 if not math.isfinite(control_hz) or control_hz < TT_RTC_SOURCE_HZ:
                     raise ValueError("TT-RTC Control Hz must be finite and at least 15")
-                if (tt_rtc_horizon, tt_rtc_action_dim) not in {(16, 19), (32, 16)}:
+                profile_delay_range = TT_RTC_PROFILE_DELAY_RANGES.get(
+                    (tt_rtc_horizon, tt_rtc_action_dim)
+                )
+                if profile_delay_range is None:
                     raise ValueError("Unsupported TT-RTC model action shape")
+                expected_min_delay, expected_max_delay = profile_delay_range
+                resolved_min_delay = (
+                    expected_min_delay
+                    if tt_rtc_min_delay_steps is None
+                    else tt_rtc_min_delay_steps
+                )
+                resolved_max_delay = (
+                    expected_max_delay
+                    if tt_rtc_max_delay_steps is None
+                    else tt_rtc_max_delay_steps
+                )
+                if (
+                    type(resolved_min_delay) is not int
+                    or type(resolved_max_delay) is not int
+                    or (resolved_min_delay, resolved_max_delay)
+                    != profile_delay_range
+                ):
+                    raise ValueError(
+                        "TT-RTC delay range does not match the model action shape"
+                    )
+            else:
+                resolved_min_delay = 0
+                resolved_max_delay = TT_RTC_DELAY_STEPS
             self._tt_rtc_horizon = tt_rtc_horizon
             self._tt_rtc_action_dim = tt_rtc_action_dim
+            self._tt_rtc_min_delay_steps = resolved_min_delay
+            self._tt_rtc_max_delay_steps = resolved_max_delay
+            if (
+                self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC
+                and self._tt_rtc_prefix_mode in TT_RTC_FIXED_PREFIX_STEPS
+                and not (
+                    resolved_min_delay
+                    <= TT_RTC_FIXED_PREFIX_STEPS[self._tt_rtc_prefix_mode]
+                    <= resolved_max_delay
+                )
+            ):
+                raise ValueError(
+                    f"{self._tt_rtc_prefix_mode} requires a TT-RTC model "
+                    "trained for that delay"
+                )
+            if (
+                self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC
+                and self._tt_rtc_temporal_overlap_steps
+                > tt_rtc_horizon - resolved_max_delay
+            ):
+                raise ValueError(
+                    f"{TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV} leaves no fresh "
+                    "TT-RTC postfix"
+                )
             self._robot = RobotClient(
                 robot_type,
                 enable_command_publishers=True,
@@ -196,6 +341,17 @@ class ControlLoop:
             self._task_instruction = task_instruction or ""
             self._action_keys = list(action_keys or self._robot.action_keys)
             self._publish_to_robot = bool(publish_to_robot)
+            self._initial_pose_sync_enabled = bool(initial_pose_sync)
+            self._initial_pose_sync_min_duration_s = minimum_duration_s
+            self._initial_pose_sync_deferred_activation = bool(
+                defer_initial_pose_sync_activation
+            )
+            self._initial_pose_sync_effective_duration_s = None
+            self._initial_pose_sync_in_progress = False
+            self._initial_pose_sync_completed = False
+            self._initial_pose_sync_deadline = None
+            self._initial_pose_sync_hold_pending = False
+            self._stream_handoff_pending = bool(publish_to_robot)
             self._rlt_enabled = bool(rlt_enabled)
             if self._rlt_enabled:
                 self._rlt_trace = create_rlt_trace_publisher()
@@ -205,14 +361,23 @@ class ControlLoop:
             self._active_rlt_robot_override = False
             self._pending_rlt_robot_override = None
             self._tt_rtc_failure_reason = None
+            self._tt_rtc_rlt_vla_reference = None
+            self._vla_right_gripper_hold_active = False
             self._reset_request_latency_locked()
             self._generation += 1
             logger.info(
                 "configured RobotClient command path for %s "
-                "(publish_to_robot=%s action_request_mode=%s)",
+                "(publish_to_robot=%s action_request_mode=%s "
+                "tt_rtc_prefix_mode=%s tt_rtc_temporal_overlap_steps=%d "
+                "initial_pose_sync=%s "
+                "initial_pose_sync_min_duration_s=%g)",
                 robot_type,
                 self._publish_to_robot,
                 self._action_request_mode,
+                self._tt_rtc_prefix_mode,
+                self._tt_rtc_temporal_overlap_steps,
+                self._initial_pose_sync_enabled,
+                self._initial_pose_sync_min_duration_s,
             )
 
     def deconfigure(self) -> None:
@@ -227,6 +392,19 @@ class ControlLoop:
             self._action_keys = []
             self._publish_to_robot = False
             self._action_request_mode = self._default_action_request_mode
+            self._tt_rtc_horizon = TT_RTC_HORIZON
+            self._tt_rtc_action_dim = TT_RTC_ACTION_DIM
+            self._tt_rtc_min_delay_steps = 0
+            self._tt_rtc_max_delay_steps = TT_RTC_DELAY_STEPS
+            self._initial_pose_sync_enabled = False
+            self._initial_pose_sync_min_duration_s = 5.0
+            self._initial_pose_sync_deferred_activation = False
+            self._initial_pose_sync_effective_duration_s = None
+            self._initial_pose_sync_in_progress = False
+            self._initial_pose_sync_completed = False
+            self._initial_pose_sync_deadline = None
+            self._initial_pose_sync_hold_pending = False
+            self._stream_handoff_pending = False
             self._rlt_enabled = False
             self._active_action_policy_mode = ACTION_POLICY_BASE
             self._pending_action_policy_mode = None
@@ -234,6 +412,8 @@ class ControlLoop:
             self._active_rlt_robot_override = False
             self._pending_rlt_robot_override = None
             self._tt_rtc_failure_reason = None
+            self._tt_rtc_rlt_vla_reference = None
+            self._vla_right_gripper_hold_active = False
             self._processor = None
             self._generation += 1
             if self._robot is not None:
@@ -242,24 +422,133 @@ class ControlLoop:
             self._reset_request_latency_locked()
             self._mode_condition.notify_all()
 
-    def start(self, publish_to_robot: Optional[bool] = None) -> None:
+    def start(self, publish_to_robot: Optional[bool] = None) -> float:
         with self._lock:
+            if self._initial_pose_sync_hold_pending:
+                raise RuntimeError(
+                    "initial pose sync hold is still pending - STOP again first"
+                )
             if publish_to_robot is not None:
                 self._set_publish_to_robot_locked(bool(publish_to_robot))
+            if self._initial_pose_sync_in_progress:
+                if (
+                    self._initial_pose_sync_deferred_activation
+                    and self._initial_pose_sync_deadline is None
+                    and self._initial_pose_sync_effective_duration_s is not None
+                ):
+                    effective_duration_s = (
+                        self._initial_pose_sync_effective_duration_s
+                    )
+                    self._initial_pose_sync_deadline = (
+                        time.monotonic() + effective_duration_s
+                    )
+                    logger.info(
+                        "deferred initial pose sync activated: effective=%.3fs",
+                        effective_duration_s,
+                    )
+                    return effective_duration_s
+                raise RuntimeError("initial pose sync is already in progress")
             # A TT-RTC failure is latched until an explicit START/RESUME.  The
             # lifecycle command is the operator acknowledgement that permits a
             # fresh, bounded bootstrap request.
             self._tt_rtc_failure_reason = None
             if not self._running:
                 self._tt_rtc_bootstrap_pending = True
-            self._running = True
+            should_sync = (
+                self._initial_pose_sync_enabled
+                and self._publish_to_robot
+                and not self._initial_pose_sync_completed
+            )
+            if not should_sync:
+                self._running = True
+                return 0.0
+            if self._robot is None or self._processor is None:
+                raise RuntimeError("LOAD first")
+            robot = self._robot
+            processor = self._processor
+            task_instruction = self._task_instruction
+            action_keys = list(self._action_keys)
+            request_mode = self._action_request_mode
+            minimum_duration_s = self._initial_pose_sync_min_duration_s
+            maximum_duration_s = self._initial_pose_sync_max_duration_s
+            generation = self._generation
+            self._running = False
+            self._initial_pose_sync_in_progress = False
+            self._initial_pose_sync_deadline = None
 
-    def pause(self) -> None:
+        started_at = time.monotonic()
+        response = self._request_initial_pose_action(task_instruction, request_mode)
+        self._record_request_latency(time.monotonic() - started_at)
+        chunk = self._decode_action_response(response)
+
+        with self._lock:
+            if (
+                generation != self._generation
+                or robot is not self._robot
+                or processor is not self._processor
+            ):
+                raise RuntimeError("initial pose sync cancelled")
+            processor.clear()
+            self._tt_rtc_rlt_vla_reference = None
+            try:
+                effective_duration_s = robot.publish_initial_pose_sync(
+                    chunk[0],
+                    action_keys,
+                    minimum_duration_s=minimum_duration_s,
+                    maximum_duration_s=maximum_duration_s,
+                )
+            except Exception:
+                self._running = False
+                self._initial_pose_sync_in_progress = False
+                self._initial_pose_sync_deadline = None
+                raise
+            self._initial_pose_sync_in_progress = True
+            self._initial_pose_sync_effective_duration_s = effective_duration_s
+            self._initial_pose_sync_deadline = (
+                None
+                if self._initial_pose_sync_deferred_activation
+                else time.monotonic() + effective_duration_s
+            )
+            self._running = True
+            logger.info(
+                "initial pose sync target published: minimum=%.3fs "
+                "effective=%.3fs; discarded source chunk=%d",
+                minimum_duration_s,
+                effective_duration_s,
+                int(getattr(response, "chunk_size", len(chunk))),
+            )
+            return effective_duration_s
+
+    def pause(self) -> bool:
+        robot = None
+        action_keys: list[str] = []
         with self._lock:
             self._record_rlt_event('buffer_cleared', reason='pause')
+            should_hold = (
+                (
+                    self._initial_pose_sync_in_progress
+                    or self._initial_pose_sync_hold_pending
+                )
+                and self._publish_to_robot
+                and self._robot is not None
+            )
+            if should_hold:
+                robot = self._robot
+                action_keys = list(self._action_keys)
             self._running = False
             if self._processor is not None:
                 self._processor.clear()
+            self._tt_rtc_rlt_vla_reference = None
+            self._vla_right_gripper_hold_active = False
+            if self._publish_to_robot:
+                # Any later START/RESUME must bridge from fresh follower
+                # feedback.  Intervention may have moved the robot far away
+                # from the policy trajectory while this buffer was paused.
+                self._stream_handoff_pending = True
+                if self._initial_pose_sync_enabled:
+                    self._initial_pose_sync_completed = False
+            self._initial_pose_sync_deadline = None
+            self._initial_pose_sync_effective_duration_s = None
             self._generation += 1
             self._active_action_policy_mode = ACTION_POLICY_BASE
             self._pending_action_policy_mode = None
@@ -267,22 +556,39 @@ class ControlLoop:
             self._active_rlt_robot_override = False
             self._pending_rlt_robot_override = None
             self._tt_rtc_failure_reason = None
+            if should_hold:
+                self._initial_pose_sync_hold_pending = True
+            else:
+                self._initial_pose_sync_in_progress = False
+                self._initial_pose_sync_hold_pending = False
             self._mode_condition.notify_all()
+        if robot is not None:
+            try:
+                robot.publish_current_pose_hold(action_keys, duration_s=0.1)
+                logger.info("initial pose sync interrupted; current pose hold published")
+            except Exception as error:
+                with self._lock:
+                    if robot is self._robot:
+                        self._initial_pose_sync_in_progress = True
+                        self._initial_pose_sync_hold_pending = True
+                logger.error("failed to hold current pose during sync pause: %s", error)
+                return False
+            with self._lock:
+                if robot is not self._robot:
+                    return False
+                self._initial_pose_sync_in_progress = False
+                self._initial_pose_sync_hold_pending = False
+        return True
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        return self.pause()
+
+    def initial_pose_sync_hold_required(self) -> bool:
         with self._lock:
-            self._record_rlt_event('buffer_cleared', reason='stop')
-            self._running = False
-            if self._processor is not None:
-                self._processor.clear()
-            self._generation += 1
-            self._active_action_policy_mode = ACTION_POLICY_BASE
-            self._pending_action_policy_mode = None
-            self._action_policy_switch_error = None
-            self._active_rlt_robot_override = False
-            self._pending_rlt_robot_override = None
-            self._tt_rtc_failure_reason = None
-            self._mode_condition.notify_all()
+            return (
+                self._initial_pose_sync_in_progress
+                or self._initial_pose_sync_hold_pending
+            )
 
     @property
     def tt_rtc_failure_reason(self) -> Optional[str]:
@@ -300,9 +606,9 @@ class ControlLoop:
         """Switch policy routes without reloading the Engine.
 
         A generation bump invalidates any old-mode async request already in
-        flight. Sync/async switch at a drained buffer; TT-RTC hands over by
-        preserving the current prefix and atomically buffering the new route's
-        postfix. Actions already committed to the processor remain untouched.
+        flight. TT-RTC VLA->MLP preserves the committed prefix; MLP->VLA
+        drains the current chunk and restarts from fresh observations with
+        prefix=0 once. Commit the route only after buffering its response.
         """
         try:
             target = normalize_action_policy_mode(action_policy_mode)
@@ -313,6 +619,10 @@ class ControlLoop:
         with self._mode_condition:
             if not self._running or self._processor is None:
                 return False, "inference is not running"
+            if self._initial_pose_sync_in_progress:
+                return False, "action policy cannot change during initial pose sync"
+            if self._pending_action_policy_mode is not None:
+                return False, "action policy switch already in progress"
             requested_robot_override = False
             if target == ACTION_POLICY_RLT:
                 if not self._rlt_enabled:
@@ -334,12 +644,11 @@ class ControlLoop:
             self._pending_action_policy_mode = target
             self._pending_rlt_robot_override = requested_robot_override
             self._action_policy_switch_error = None
-            if self._action_request_mode != ACTION_REQUEST_MODE_TT_RTC:
-                # Async/sync cannot merge an old-route response across a
-                # switch. TT-RTC can: the old postfix safely bridges the
-                # committed prefix, then the target route takes the following
-                # refill. Keeping its generation prevents a switch requested
-                # mid-inference from draining the queue idle.
+            if (self._action_request_mode != ACTION_REQUEST_MODE_TT_RTC
+                    or self._tt_rtc_base_restart_pending()):
+                # Discard an in-flight MLP refill when restarting VLA. The
+                # commands already committed to the queue still run to the end.
+                # VLA->MLP retains its existing prefix-preserving handoff.
                 self._generation += 1
             self._mode_condition.notify_all()
             while (
@@ -353,7 +662,8 @@ class ControlLoop:
                 self._mode_condition.wait(timeout=remaining)
 
             if (
-                self._active_action_policy_mode == target
+                self._running
+                and self._active_action_policy_mode == target
                 and self._pending_action_policy_mode is None
             ):
                 return True, f"{target.upper()} action active"
@@ -362,6 +672,10 @@ class ControlLoop:
                 self._action_policy_switch_error = None
                 return False, message
             if self._pending_action_policy_mode == target:
+                if self._tt_rtc_base_restart_pending():
+                    message = "MLP->VLA switch timed out; inference paused"
+                    self._latch_tt_rtc_failure_locked(message)
+                    return False, message
                 self._pending_action_policy_mode = None
                 self._pending_rlt_robot_override = None
                 self._generation += 1
@@ -380,6 +694,8 @@ class ControlLoop:
         self._publish_to_robot = publish_to_robot
         if self._processor is not None:
             self._processor.clear()
+        self._tt_rtc_rlt_vla_reference = None
+        self._stream_handoff_pending = bool(publish_to_robot)
         if publish_to_robot:
             active_rlt_is_unsafe = (
                 self._active_action_policy_mode == ACTION_POLICY_RLT
@@ -440,6 +756,41 @@ class ControlLoop:
             publish_to_robot = self._publish_to_robot
             action_request_mode = self._action_request_mode
 
+            if self._initial_pose_sync_in_progress:
+                deadline = self._initial_pose_sync_deadline
+                if deadline is None:
+                    if publish_to_robot:
+                        idle = getattr(robot, "publish_idle_action", None)
+                        if callable(idle):
+                            try:
+                                idle(action_keys)
+                            except Exception as error:
+                                logger.error(
+                                    "failed to publish idle action while waiting "
+                                    "for pose-sync activation: %s",
+                                    error,
+                                )
+                    return
+                if deadline is not None and time.monotonic() < deadline:
+                    if publish_to_robot:
+                        idle = getattr(robot, "publish_idle_action", None)
+                        if callable(idle):
+                            try:
+                                idle(action_keys)
+                            except Exception as error:
+                                logger.error(
+                                    "failed to publish idle action during pose sync: %s",
+                                    error,
+                                )
+                    return
+                self._initial_pose_sync_in_progress = False
+                self._initial_pose_sync_completed = True
+                self._initial_pose_sync_deadline = None
+                self._initial_pose_sync_effective_duration_s = None
+                logger.info(
+                    "initial pose sync complete; requesting a fresh action chunk"
+                )
+
             if (
                 publish_to_robot
                 and self._active_action_policy_mode == ACTION_POLICY_RLT
@@ -451,17 +802,42 @@ class ControlLoop:
 
             action = processor.pop_action()
             if action is not None:
+                action = self._apply_vla_right_gripper_command_hold_locked(action)
+                command_started_ns = time.time_ns()
+                command_started_monotonic_ns = time.monotonic_ns()
                 preview = getattr(robot, "publish_action_preview", None)
                 if callable(preview):
                     try:
                         preview(action, action_keys)
                     except Exception as e:
                         logger.warning("failed to publish action preview: %s", e)
+                publish_success = False
+                publish_error = ""
                 if publish_to_robot:
                     try:
                         robot.publish_action(action, action_keys)
+                        publish_success = True
                     except Exception as e:
+                        publish_error = f"{type(e).__name__}: {e}"
                         logger.error("failed to publish robot action: %s", e)
+                self._record_rlt_event(
+                    "action_commanded" if publish_to_robot else "action_previewed",
+                    arrays={
+                        "commanded_action": np.asarray(
+                            action, dtype=np.float64
+                        ).reshape(1, -1),
+                    },
+                    control_monotonic_ns=command_started_monotonic_ns,
+                    command_started_ns=command_started_ns,
+                    command_completed_ns=time.time_ns(),
+                    publish_to_robot=bool(publish_to_robot),
+                    publish_success=bool(publish_success),
+                    publish_error=publish_error,
+                    action_policy_mode=self._active_action_policy_mode,
+                    action_request_mode=action_request_mode,
+                    action_keys=action_keys,
+                    remaining_control_samples=processor.buffer_size,
+                )
             elif publish_to_robot:
                 idle = getattr(robot, "publish_idle_action", None)
                 if callable(idle):
@@ -481,14 +857,38 @@ class ControlLoop:
                 # Keep executing the old route's committed prefix, but ask the
                 # target route for the next postfix instead of draining idle.
                 action_policy_mode = self._pending_action_policy_mode
-            should_request = self._should_request_actions(processor)
+            should_request = self._should_request_actions(
+                processor,
+                action_policy_mode=action_policy_mode,
+            )
             rtc_prefix_actions = None
+            rtc_execution_prefix_actions = None
+            rtc_captured_actions = None
             rtc_prefix_captured_at = None
             if (
                 should_request
                 and action_request_mode == ACTION_REQUEST_MODE_TT_RTC
             ):
-                rtc_prefix_actions = processor.peek_actions()
+                if self._tt_rtc_base_restart_pending():
+                    # The queue is empty. Reuse the existing feedback-based,
+                    # velocity-bounded handoff for the first VLA chunk only.
+                    self._stream_handoff_pending = True
+                rtc_execution_prefix_actions = self._capture_tt_rtc_prefix(
+                    processor
+                )
+                try:
+                    rtc_prefix_actions = self._select_tt_rtc_vla_prefix(
+                        rtc_execution_prefix_actions
+                    )
+                except RuntimeError as error:
+                    self._latch_tt_rtc_failure_locked(
+                        f"TT-RTC VLA prefix unavailable; inference paused: {error}"
+                    )
+                    should_request = False
+                rtc_captured_actions = self._capture_tt_rtc_actions(
+                    processor,
+                    action_policy_mode=action_policy_mode,
+                )
                 rtc_prefix_captured_at = time.monotonic()
 
         if should_request:
@@ -501,10 +901,62 @@ class ControlLoop:
                     action_policy_mode,
                     rtc_prefix_actions,
                     rtc_prefix_captured_at,
+                    rtc_captured_actions,
+                    rtc_execution_prefix_actions,
                 ),
                 daemon=True,
             )
             self._request_thread.start()
+
+    def _request_initial_pose_action(self, task_instruction: str, mode: str):
+        """Request a disposable base-policy chunk for initial pose sync."""
+        mode = normalize_action_request_mode(mode)
+        if mode != ACTION_REQUEST_MODE_TT_RTC:
+            return self._requester.get_action(
+                task_instruction,
+                action_policy_mode=ACTION_POLICY_BASE,
+                action_request_mode=mode,
+            )
+        timeout_s = self._tt_rtc_remaining_timeout_s(
+            prefix_captured_at=time.monotonic()
+        )
+        if timeout_s <= 0.0:
+            raise RuntimeError("TT-RTC deadline expired before initial pose request")
+        return self._requester.get_action(
+            task_instruction,
+            action_policy_mode=ACTION_POLICY_BASE,
+            action_request_mode=mode,
+            rtc_delay_steps=0,
+            rtc_action_dim=self._tt_rtc_action_dim,
+            rtc_prefix_action_list=[],
+            timeout_s=timeout_s,
+        )
+
+    @staticmethod
+    def _decode_action_response(response) -> np.ndarray:
+        if not bool(getattr(response, "success", False)):
+            raise RuntimeError(
+                str(getattr(response, "message", "") or "get_action failed")
+            )
+        try:
+            chunk_size = int(getattr(response, "chunk_size", 0))
+            action_dim = int(getattr(response, "action_dim", 0))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"get_action returned invalid chunk shape: {error}") from error
+        if chunk_size <= 0 or action_dim <= 0:
+            raise ValueError("get_action returned empty action list")
+        try:
+            data = np.asarray(getattr(response, "action_list", []), dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"action list is not numeric: {error}") from error
+        if data.size != chunk_size * action_dim:
+            raise ValueError(
+                f"action list size mismatch: {data.size} != "
+                f"{chunk_size} * {action_dim}"
+            )
+        if not bool(np.isfinite(data).all()):
+            raise ValueError("action list contains NaN or Inf")
+        return data.reshape(chunk_size, action_dim)
 
     def _request_and_buffer(
         self,
@@ -514,15 +966,26 @@ class ControlLoop:
         action_policy_mode: str = ACTION_POLICY_BASE,
         rtc_prefix_actions: Optional[np.ndarray] = None,
         rtc_prefix_captured_at: Optional[float] = None,
+        rtc_captured_actions: Optional[np.ndarray] = None,
+        rtc_execution_prefix_actions: Optional[np.ndarray] = None,
     ) -> None:
         action_request_mode = normalize_action_request_mode(action_request_mode)
         action_policy_mode = normalize_action_policy_mode(action_policy_mode)
+        with self._lock:
+            if generation != self._generation or not self._running:
+                return
         rtc_prefix = np.empty((0, self._tt_rtc_action_dim), dtype=np.float64)
+        rtc_captured_queue = np.empty(
+            (0, self._tt_rtc_action_dim),
+            dtype=np.float64,
+        )
         rtc_delay_steps = 0
         if action_request_mode == ACTION_REQUEST_MODE_TT_RTC:
             try:
                 rtc_prefix = self._validate_tt_rtc_request_prefix(
-                    rtc_prefix_actions, action_dim=self._tt_rtc_action_dim,
+                    rtc_prefix_actions,
+                    action_dim=self._tt_rtc_action_dim,
+                    max_delay_steps=self._tt_rtc_max_delay_steps,
                 )
             except ValueError as error:
                 self._handle_tt_rtc_failure(
@@ -531,6 +994,36 @@ class ControlLoop:
                 )
                 return
             rtc_delay_steps = int(rtc_prefix.shape[0])
+            try:
+                rtc_execution_prefix = self._validate_tt_rtc_request_prefix(
+                    (
+                        rtc_prefix
+                        if rtc_execution_prefix_actions is None
+                        else rtc_execution_prefix_actions
+                    ),
+                    action_dim=self._tt_rtc_action_dim,
+                    max_delay_steps=self._tt_rtc_max_delay_steps,
+                )
+                if rtc_execution_prefix.shape[0] != rtc_delay_steps:
+                    raise ValueError(
+                        "VLA prefix and execution prefix must have equal length"
+                    )
+                rtc_captured_queue = self._validate_tt_rtc_captured_queue(
+                    rtc_execution_prefix,
+                    (
+                        rtc_execution_prefix
+                        if rtc_captured_actions is None
+                        else rtc_captured_actions
+                    ),
+                    action_dim=self._tt_rtc_action_dim,
+                    action_horizon=self._tt_rtc_horizon,
+                )
+            except ValueError as error:
+                self._handle_tt_rtc_failure(
+                    generation,
+                    f"TT-RTC captured queue invalid; inference paused: {error}",
+                )
+                return
         started_at = time.monotonic()
         recording_id = self._rlt_trace.recording_id if self._rlt_trace else ''
         if (
@@ -543,14 +1036,67 @@ class ControlLoop:
         if action_request_mode == ACTION_REQUEST_MODE_TT_RTC:
             with self._lock:
                 tt_rtc_bootstrap = (
-                    self._tt_rtc_bootstrap_pending
+                    (self._tt_rtc_bootstrap_pending or (
+                        self._tt_rtc_base_restart_pending()
+                        and action_policy_mode == ACTION_POLICY_BASE
+                    ))
                     and rtc_delay_steps == 0
                     and self._processor is not None
                     and self._processor.buffer_size == 0
                 )
+            actual_overlap_steps = (
+                rtc_captured_queue.shape[0] - rtc_delay_steps
+            )
+            expected_overlap_steps = (
+                self._tt_rtc_temporal_overlap_steps
+                if action_policy_mode == ACTION_POLICY_BASE
+                and not tt_rtc_bootstrap
+                else 0
+            )
+            if actual_overlap_steps != expected_overlap_steps:
+                self._handle_tt_rtc_failure(
+                    generation,
+                    "TT-RTC temporal overlap capture is incomplete: "
+                    f"expected {expected_overlap_steps}, got "
+                    f"{actual_overlap_steps}",
+                )
+                return
             if rtc_delay_steps == 0 and not tt_rtc_bootstrap:
                 self._handle_tt_rtc_failure(
                     generation, "TT-RTC execution buffer exhausted; explicit START/RESUME required",
+                )
+                return
+            if (
+                not tt_rtc_bootstrap
+                and self._tt_rtc_prefix_mode in TT_RTC_FIXED_PREFIX_STEPS
+                and rtc_delay_steps
+                != TT_RTC_FIXED_PREFIX_STEPS[self._tt_rtc_prefix_mode]
+            ):
+                expected_steps = TT_RTC_FIXED_PREFIX_STEPS[
+                    self._tt_rtc_prefix_mode
+                ]
+                expected_text = {6: "six", 8: "eight"}.get(
+                    expected_steps,
+                    str(expected_steps),
+                )
+                self._handle_tt_rtc_failure(
+                    generation,
+                    f"TT-RTC {self._tt_rtc_prefix_mode} requires exactly "
+                    f"{expected_text} committed source actions, got "
+                    f"{rtc_delay_steps}",
+                )
+                return
+            if (
+                not tt_rtc_bootstrap
+                and not self._tt_rtc_min_delay_steps
+                <= rtc_delay_steps
+                <= self._tt_rtc_max_delay_steps
+            ):
+                self._handle_tt_rtc_failure(
+                    generation,
+                    "TT-RTC delay is outside the loaded model's trained range: "
+                    f"{rtc_delay_steps} not in "
+                    f"{self._tt_rtc_min_delay_steps}..{self._tt_rtc_max_delay_steps}",
                 )
                 return
             tt_rtc_timeout_s = self._tt_rtc_remaining_timeout_s(
@@ -657,6 +1203,45 @@ class ControlLoop:
                 action_request_mode=action_request_mode,
             )
             return
+        rtc_reference_chunk = None
+        if (
+            action_request_mode == ACTION_REQUEST_MODE_TT_RTC
+            and action_policy_mode == ACTION_POLICY_RLT
+        ):
+            try:
+                reference_chunk_size = int(
+                    getattr(response, "rtc_reference_chunk_size", 0)
+                )
+                reference_data = np.asarray(
+                    getattr(response, "rtc_reference_action_list", []),
+                    dtype=np.float64,
+                )
+            except (TypeError, ValueError, OverflowError) as error:
+                self._handle_action_request_failure(
+                    generation,
+                    action_policy_mode,
+                    f"VLA reference action is invalid: {error}",
+                    action_request_mode=action_request_mode,
+                )
+                return
+            expected_reference_size = reference_chunk_size * action_dim
+            if (
+                reference_chunk_size != TT_RTC_RLT_CHUNK_SIZE
+                or reference_data.size != expected_reference_size
+                or not bool(np.isfinite(reference_data).all())
+            ):
+                self._handle_action_request_failure(
+                    generation,
+                    action_policy_mode,
+                    "TT-RTC RLT response requires a finite raw VLA "
+                    f"reference of shape ({TT_RTC_RLT_CHUNK_SIZE}, {action_dim})",
+                    action_request_mode=action_request_mode,
+                )
+                return
+            rtc_reference_chunk = reference_data.reshape(
+                reference_chunk_size,
+                action_dim,
+            )
         with self._lock:
             if (
                 generation == self._generation
@@ -668,9 +1253,11 @@ class ControlLoop:
                         self._commit_tt_rtc_chunk_locked(
                             chunk=chunk,
                             captured_prefix=rtc_prefix,
+                            captured_actions=rtc_captured_queue,
                             delay_steps=rtc_delay_steps,
                             prefix_captured_at=float(rtc_prefix_captured_at),
                             action_policy_mode=action_policy_mode,
+                            vla_reference_chunk=rtc_reference_chunk,
                         )
                     )
                     if committed:
@@ -702,16 +1289,49 @@ class ControlLoop:
                     1.0,
                     self._processor.output_hz,
                 )
+                handoff_applied = False
+                handoff_duration_s = 0.0
+                if self._stream_handoff_pending:
+                    try:
+                        chunk, handoff_duration_s = (
+                            self._prepend_policy_handoff_locked(chunk)
+                        )
+                        handoff_applied = True
+                    except Exception as error:
+                        self._latch_stream_handoff_failure_locked(str(error))
+                        return
                 scheduled_start_delay_s = (
                     None
-                    if action_request_mode == ACTION_REQUEST_MODE_SYNC
+                    if (
+                        action_request_mode == ACTION_REQUEST_MODE_SYNC
+                        or handoff_applied
+                    )
                     else latency_s + buffer_delay_s
                 )
-                produced = self._processor.push_actions(
-                    chunk,
-                    scheduled_start_delay_s=scheduled_start_delay_s,
-                    align=action_request_mode != ACTION_REQUEST_MODE_SYNC,
-                )
+                try:
+                    produced = self._processor.push_actions(
+                        chunk,
+                        scheduled_start_delay_s=scheduled_start_delay_s,
+                        align=(
+                            action_request_mode != ACTION_REQUEST_MODE_SYNC
+                            and not handoff_applied
+                        ),
+                        boundary_blend_source_steps=(
+                            2 if action_policy_mode == ACTION_POLICY_RLT else None
+                        ),
+                    )
+                except Exception as error:
+                    if handoff_applied:
+                        self._stream_handoff_pending = True
+                    self._latch_stream_handoff_failure_locked(str(error))
+                    return
+                if handoff_applied:
+                    logger.info(
+                        "policy stream handoff ramp buffered: duration=%.3fs "
+                        "samples=%d",
+                        handoff_duration_s,
+                        len(chunk),
+                    )
                 self._record_rlt_event(
                     'buffer_accepted', recording_id=recording_id,
                     request_seq=getattr(response, 'seq_id', 0),
@@ -739,7 +1359,9 @@ class ControlLoop:
     @staticmethod
     def _validate_tt_rtc_request_prefix(
         prefix_actions: Optional[np.ndarray],
-        *, action_dim: int = TT_RTC_ACTION_DIM,
+        *,
+        action_dim: int = TT_RTC_ACTION_DIM,
+        max_delay_steps: int = TT_RTC_DELAY_STEPS,
     ) -> np.ndarray:
         if prefix_actions is None:
             return np.empty((0, action_dim), dtype=np.float64)
@@ -755,23 +1377,61 @@ class ControlLoop:
                 f"prefix action_dim must be {action_dim}; "
                 f"got {prefix.shape[1]}"
             )
-        if prefix.shape[0] > TT_RTC_DELAY_STEPS:
+        if prefix.shape[0] > max_delay_steps:
             raise ValueError(
-                f"prefix may contain at most {TT_RTC_DELAY_STEPS} actions; "
+                f"prefix may contain at most {max_delay_steps} actions; "
                 f"got {prefix.shape[0]}"
             )
         if not bool(np.isfinite(prefix).all()):
             raise ValueError("prefix contains NaN or Inf")
         return prefix.copy()
 
+    @staticmethod
+    def _validate_tt_rtc_captured_queue(
+        prefix_actions: np.ndarray,
+        captured_actions: np.ndarray,
+        *,
+        action_dim: int,
+        action_horizon: int,
+    ) -> np.ndarray:
+        """Validate the committed prefix plus optional future overlap."""
+
+        prefix = np.asarray(prefix_actions, dtype=np.float64)
+        captured = np.asarray(captured_actions, dtype=np.float64)
+        if captured.ndim != 2:
+            raise ValueError(
+                f"captured actions must be 2D (T, D); got {captured.shape}"
+            )
+        if captured.shape[1] != action_dim:
+            raise ValueError(
+                f"captured action_dim must be {action_dim}; "
+                f"got {captured.shape[1]}"
+            )
+        if captured.shape[0] > action_horizon:
+            raise ValueError(
+                f"captured queue may contain at most {action_horizon} actions; "
+                f"got {captured.shape[0]}"
+            )
+        if captured.shape[0] < prefix.shape[0]:
+            raise ValueError("captured queue is shorter than the committed prefix")
+        if not bool(np.isfinite(captured).all()):
+            raise ValueError("captured actions contain NaN or Inf")
+        if prefix.shape[0] and not bool(
+            np.array_equal(captured[: prefix.shape[0]], prefix)
+        ):
+            raise ValueError("captured queue does not start with the committed prefix")
+        return captured.copy()
+
     def _commit_tt_rtc_chunk_locked(
         self,
         *,
         chunk: np.ndarray,
         captured_prefix: np.ndarray,
+        captured_actions: np.ndarray,
         delay_steps: int,
         prefix_captured_at: float,
         action_policy_mode: str,
+        vla_reference_chunk: Optional[np.ndarray] = None,
     ) -> tuple[bool, str]:
         """Atomically validate and append one TT-RTC postfix.
 
@@ -793,10 +1453,10 @@ class ControlLoop:
                 tuple(chunk.shape),
             )
             return False, reason
-        remaining_prefix = processor.peek_actions()
+        remaining_actions = processor.peek_actions()
         consumed_steps = self._tt_rtc_consumed_prefix_steps(
-            captured_prefix,
-            remaining_prefix,
+            captured_actions,
+            remaining_actions,
         )
         if consumed_steps is None:
             reason = (
@@ -847,7 +1507,39 @@ class ControlLoop:
                     chunk.shape[0],
                 )
                 return False, reason
+            if (
+                vla_reference_chunk is None
+                or vla_reference_chunk.shape
+                != (TT_RTC_RLT_CHUNK_SIZE, self._tt_rtc_action_dim)
+                or not bool(np.isfinite(vla_reference_chunk).all())
+            ):
+                return False, (
+                    "TT-RTC MLP response did not include its 10-step raw "
+                    "VLA reference"
+                )
             postfix = chunk
+
+        postfix = self._apply_vla_right_gripper_hold_locked(
+            postfix,
+            captured_prefix=captured_prefix,
+            action_policy_mode=action_policy_mode,
+            processor=processor,
+        )
+
+        if (
+            action_policy_mode == ACTION_POLICY_RLT
+            and not self._stream_handoff_pending
+        ):
+            boundary_anchor = (
+                remaining_actions[-1]
+                if len(remaining_actions)
+                else getattr(processor, "last_action", None)
+            )
+            postfix = self._smooth_rlt_chunk_boundary(
+                postfix,
+                boundary_anchor,
+                source_steps=2,
+            )
 
         # Check the deadline immediately before enqueue so model execution,
         # response parsing, lock contention, and validation are all included.
@@ -871,38 +1563,273 @@ class ControlLoop:
             )
             return False, reason
 
-        produced = processor.push_actions(
-            postfix,
-            scheduled_start_delay_s=None,
-            align=False,
-        )
+        overlap_steps = captured_actions.shape[0] - delay_steps
+        if overlap_steps and action_policy_mode != ACTION_POLICY_BASE:
+            return False, "TT-RTC temporal overlap is only valid for base GR00T"
+        if overlap_steps and consumed_steps > delay_steps:
+            return False, (
+                "TT-RTC response arrived after the committed prefix; "
+                "the temporal overlap already started executing"
+            )
+        if overlap_steps > postfix.shape[0]:
+            return False, "TT-RTC overlap exceeds the generated postfix"
+
+        handoff_applied = False
+        handoff_duration_s = 0.0
+        if self._stream_handoff_pending:
+            try:
+                postfix, handoff_duration_s = (
+                    self._prepend_policy_handoff_locked(postfix)
+                )
+                # Feedback-based ramps must not reopen the gripper already
+                # latched by the existing MLP->VLA hold policy.
+                if (action_policy_mode == ACTION_POLICY_BASE
+                        and self._vla_right_gripper_hold_active):
+                    postfix[:, RIGHT_GRIPPER_ACTION_INDEX] = MLP_TO_VLA_GRIPPER_HOLD_VALUE
+                handoff_applied = True
+            except Exception as error:
+                return False, f"policy handoff rejected: {error}"
+        try:
+            if overlap_steps:
+                if handoff_applied:
+                    return False, (
+                        "policy handoff cannot replace an in-flight temporal overlap"
+                    )
+                old_overlap = captured_actions[delay_steps:]
+                weights = self._tt_rtc_overlap_blend_weights(overlap_steps)
+                blended_overlap = (
+                    (1.0 - weights[:, None]) * old_overlap
+                    + weights[:, None] * postfix[:overlap_steps]
+                )
+                remaining_committed = captured_actions[
+                    consumed_steps:delay_steps
+                ]
+                replacement = np.concatenate(
+                    (
+                        remaining_committed,
+                        blended_overlap,
+                        postfix[overlap_steps:],
+                    ),
+                    axis=0,
+                )
+                replace = getattr(processor, "replace_queued_actions", None)
+                if not callable(replace):
+                    return False, (
+                        "TT-RTC action processor cannot atomically replace overlap"
+                    )
+                produced = replace(remaining_actions, replacement)
+            else:
+                produced = processor.push_actions(
+                    postfix,
+                    scheduled_start_delay_s=None,
+                    align=False,
+                )
+        except Exception as error:
+            if handoff_applied:
+                self._stream_handoff_pending = True
+            return False, f"policy handoff enqueue failed: {error}"
+        if handoff_applied:
+            logger.info(
+                "TT-RTC policy handoff ramp buffered: duration=%.3fs "
+                "source_samples=%d",
+                handoff_duration_s,
+                len(postfix),
+            )
+        if action_policy_mode == ACTION_POLICY_RLT:
+            self._tt_rtc_rlt_vla_reference = vla_reference_chunk.copy()
+        else:
+            self._tt_rtc_rlt_vla_reference = None
         logger.debug(
             "buffered TT-RTC postfix: policy=%s delay=%d source=%d "
             "produced=%d capture_to_enqueue=%.3fs consumed_prefix=%d "
-            "remaining_prefix=%d",
+            "remaining_prefix=%d overlap=%d",
             action_policy_mode,
             delay_steps,
             chunk.shape[0],
             produced,
             elapsed_since_capture_s,
             consumed_steps,
-            remaining_prefix.shape[0],
+            remaining_actions.shape[0],
+            overlap_steps,
         )
         return True, ""
 
-    def _record_rlt_event(self, event, *, recording_id=None, **metadata):
+    def _apply_vla_right_gripper_hold_locked(
+        self,
+        postfix: np.ndarray,
+        *,
+        captured_prefix: np.ndarray,
+        action_policy_mode: str,
+        processor: ActionChunkProcessor,
+    ) -> np.ndarray:
+        """Keep a closed MLP gripper closed after switching back to VLA."""
+
+        if (
+            action_policy_mode != ACTION_POLICY_BASE
+            or postfix.shape[1] <= RIGHT_GRIPPER_ACTION_INDEX
+        ):
+            return postfix
+
+        switching_from_rlt = (
+            self._active_action_policy_mode == ACTION_POLICY_RLT
+            and self._pending_action_policy_mode == ACTION_POLICY_BASE
+        )
+        if switching_from_rlt:
+            boundary_action = (
+                captured_prefix[-1]
+                if len(captured_prefix)
+                else getattr(processor, "last_action", None)
+            )
+            boundary_gripper = (
+                float(boundary_action[RIGHT_GRIPPER_ACTION_INDEX])
+                if boundary_action is not None
+                and len(boundary_action) > RIGHT_GRIPPER_ACTION_INDEX
+                else float("nan")
+            )
+            self._vla_right_gripper_hold_active = (
+                math.isfinite(boundary_gripper)
+                and boundary_gripper >= MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD
+                and boundary_gripper <= 1.0
+            )
+            if self._vla_right_gripper_hold_active:
+                logger.info(
+                    "MLP-to-VLA right gripper hold enabled: boundary=%.6f "
+                    "threshold=%.3f command=%.3f",
+                    boundary_gripper,
+                    MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD,
+                    MLP_TO_VLA_GRIPPER_HOLD_VALUE,
+                )
+
+        if not self._vla_right_gripper_hold_active:
+            return postfix
+        held = postfix.copy()
+        held[:, RIGHT_GRIPPER_ACTION_INDEX] = MLP_TO_VLA_GRIPPER_HOLD_VALUE
+        return held
+
+    def _apply_vla_right_gripper_command_hold_locked(
+        self,
+        action: np.ndarray,
+    ) -> np.ndarray:
+        """Latch an executed VLA gripper command once it reaches the threshold."""
+
+        if self._active_action_policy_mode != ACTION_POLICY_BASE:
+            return action
+        command = np.asarray(action, dtype=np.float64)
+        if command.ndim != 1 or command.size <= RIGHT_GRIPPER_ACTION_INDEX:
+            return action
+
+        gripper = float(command[RIGHT_GRIPPER_ACTION_INDEX])
+        if (
+            not self._vla_right_gripper_hold_active
+            and math.isfinite(gripper)
+            and MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD <= gripper <= 1.0
+        ):
+            self._vla_right_gripper_hold_active = True
+            logger.info(
+                "VLA right gripper hold enabled during inference: "
+                "command=%.6f threshold=%.3f fixed=%.3f",
+                gripper,
+                MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD,
+                MLP_TO_VLA_GRIPPER_HOLD_VALUE,
+            )
+
+        if not self._vla_right_gripper_hold_active:
+            return action
+        held = command.copy()
+        held[RIGHT_GRIPPER_ACTION_INDEX] = MLP_TO_VLA_GRIPPER_HOLD_VALUE
+        return held
+
+    @staticmethod
+    def _smooth_rlt_chunk_boundary(
+        chunk: np.ndarray,
+        anchor: Optional[np.ndarray],
+        source_steps: int = 2,
+    ) -> np.ndarray:
+        """Bridge only the MLP chunk boundary and rejoin it exactly."""
+
+        if anchor is None or len(chunk) == 0:
+            return chunk
+        smoothed = chunk.copy()
+        blend_steps = min(max(1, int(source_steps)), len(smoothed))
+        blend_target = smoothed[blend_steps - 1].copy()
+        for index in range(blend_steps):
+            progress = (index + 1) / blend_steps
+            weight = progress * progress * (3.0 - 2.0 * progress)
+            smoothed[index] = (
+                (1.0 - weight) * anchor + weight * blend_target
+            )
+        # A constant 0.9 gripper command is an explicit hold policy, not an
+        # arm waypoint. Do not weaken it during the first boundary sample.
+        if smoothed.shape[1] >= 16 and np.all(np.isclose(chunk[:, 15], 0.9, atol=1e-6, rtol=0)):
+            smoothed[:, 15] = chunk[:, 15]
+        return smoothed
+
+    @staticmethod
+    def _tt_rtc_overlap_blend_weights(overlap_steps: int) -> np.ndarray:
+        """Cosine cross-fade from the established plan to the fresh plan."""
+
+        if overlap_steps <= 0:
+            return np.empty((0,), dtype=np.float64)
+        phase = np.arange(1, overlap_steps + 1, dtype=np.float64)
+        phase /= overlap_steps + 1
+        return 0.5 - 0.5 * np.cos(np.pi * phase)
+
+    def _prepend_policy_handoff_locked(
+        self,
+        chunk: np.ndarray,
+    ) -> tuple[np.ndarray, float]:
+        """Prepend a velocity-bounded ramp from live feedback to chunk[0]."""
+        if not self._stream_handoff_pending:
+            return chunk, 0.0
+        if self._robot is None:
+            raise RuntimeError("RobotClient is unavailable")
+        if chunk.ndim != 2 or len(chunk) == 0:
+            raise ValueError("policy handoff requires a non-empty action chunk")
+        ramp, duration_s = self._robot.build_policy_handoff_ramp(
+            chunk[0],
+            list(self._action_keys),
+            sample_hz=self._inference_hz,
+            maximum_duration_s=self._initial_pose_sync_max_duration_s,
+        )
+        combined = np.concatenate((ramp, chunk[1:]), axis=0)
+        self._stream_handoff_pending = False
+        return combined, duration_s
+
+    def _latch_stream_handoff_failure_locked(self, reason: str) -> None:
+        """Fail closed when a current-pose handoff cannot be constructed."""
+        message = f"policy handoff rejected; inference paused: {reason}"
+        logger.error(message)
+        self._running = False
+        if self._processor is not None:
+            self._processor.clear()
+        self._tt_rtc_rlt_vla_reference = None
+        self._generation += 1
+        self._tt_rtc_failure_reason = message
+        self._stream_handoff_pending = True
+        self._mode_condition.notify_all()
+
+    def _record_rlt_event(
+        self,
+        event,
+        *,
+        recording_id=None,
+        arrays=None,
+        **metadata,
+    ):
         if self._rlt_trace is not None:
             self._rlt_trace.submit(dict(
                 metadata, event=event, control_time_ns=time.time_ns(),
                 timebase='unix_wall_clock_ns', generation=self._generation,
                 execution_verified=False,
-            ), recording_id=recording_id)
+            ), arrays, recording_id=recording_id)
 
     def _commit_tt_rtc_action_policy_locked(self, action_policy_mode: str) -> None:
         """Commit a pending TT-RTC route only after its postfix is buffered."""
         if self._pending_action_policy_mode != action_policy_mode:
             return
         self._active_action_policy_mode = action_policy_mode
+        if action_policy_mode == ACTION_POLICY_RLT:
+            self._vla_right_gripper_hold_active = False
         self._active_rlt_robot_override = (
             bool(self._pending_rlt_robot_override)
             if action_policy_mode == ACTION_POLICY_RLT
@@ -912,7 +1839,7 @@ class ControlLoop:
         self._pending_rlt_robot_override = None
         self._action_policy_switch_error = None
         logger.info(
-            "TT-RTC action policy switched with prefix handoff: %s",
+            "TT-RTC action policy switch completed: %s",
             action_policy_mode,
         )
         self._mode_condition.notify_all()
@@ -965,6 +1892,7 @@ class ControlLoop:
         self._running = False
         if self._processor is not None:
             self._processor.clear()
+        self._tt_rtc_rlt_vla_reference = None
         self._tt_rtc_failure_reason = message
         self._action_policy_switch_error = message
         self._active_action_policy_mode = ACTION_POLICY_BASE
@@ -1090,7 +2018,19 @@ class ControlLoop:
         logger.info("action policy switched at chunk boundary: %s", target)
         self._mode_condition.notify_all()
 
-    def _should_request_actions(self, processor: ActionChunkProcessor) -> bool:
+    def _tt_rtc_base_restart_pending(self) -> bool:
+        """One-shot zero-prefix restart owned by the pending MLP->VLA switch."""
+        return (
+            self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC
+            and self._active_action_policy_mode == ACTION_POLICY_RLT
+            and self._pending_action_policy_mode == ACTION_POLICY_BASE
+        )
+
+    def _should_request_actions(
+        self,
+        processor: ActionChunkProcessor,
+        action_policy_mode: Optional[str] = None,
+    ) -> bool:
         if self._request_thread is not None and self._request_thread.is_alive():
             return False
         if (
@@ -1101,15 +2041,94 @@ class ControlLoop:
         if self._action_request_mode == ACTION_REQUEST_MODE_SYNC:
             return processor.buffer_size <= 0
         if self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC:
-            if self._request_latency_ema_s is None:
-                prefix_steps = TT_RTC_DELAY_STEPS
-            else:
-                prefix_steps = min(TT_RTC_DELAY_STEPS, max(1, math.ceil(
-                    (self._request_latency_ema_s + max(0.0, self._refill_margin_s))
-                    * TT_RTC_SOURCE_HZ,
-                )))
-            return processor.buffer_size <= prefix_steps
+            if self._tt_rtc_base_restart_pending():
+                return processor.buffer_size == 0
+            return processor.buffer_size <= self._tt_rtc_refill_threshold(
+                action_policy_mode=action_policy_mode,
+            )
         return processor.buffer_size < self._refill_threshold(processor)
+
+    def _tt_rtc_prefix_steps(self) -> int:
+        """Return the clean committed-prefix length for the next request."""
+
+        fixed_steps = TT_RTC_FIXED_PREFIX_STEPS.get(self._tt_rtc_prefix_mode)
+        if fixed_steps is not None:
+            return fixed_steps
+        if self._request_latency_ema_s is None:
+            return self._tt_rtc_max_delay_steps
+        return min(self._tt_rtc_max_delay_steps, max(
+            max(1, self._tt_rtc_min_delay_steps), math.ceil(
+            (
+                self._request_latency_ema_s
+                + max(0.0, self._refill_margin_s)
+            )
+            * TT_RTC_SOURCE_HZ,
+        )))
+
+    def _tt_rtc_overlap_steps_for_policy(
+        self,
+        action_policy_mode: Optional[str],
+    ) -> int:
+        mode = action_policy_mode or self._active_action_policy_mode
+        if (
+            mode != ACTION_POLICY_BASE
+            or self._stream_handoff_pending
+        ):
+            return 0
+        return self._tt_rtc_temporal_overlap_steps
+
+    def _tt_rtc_refill_threshold(
+        self,
+        action_policy_mode: Optional[str] = None,
+    ) -> int:
+        """Return committed prefix plus same-time future overlap."""
+
+        return (
+            self._tt_rtc_prefix_steps()
+            + self._tt_rtc_overlap_steps_for_policy(action_policy_mode)
+        )
+
+    def _capture_tt_rtc_prefix(self, processor) -> np.ndarray:
+        """Copy only the clean committed prefix from the execution queue."""
+
+        actions = processor.peek_actions(count=self._tt_rtc_prefix_steps())
+        if actions.size == 0:
+            # A freshly cleared TTActionTimeline has not learned its action
+            # dimension yet.  This is expected immediately after the
+            # disposable initial-pose request, so preserve the model contract
+            # instead of exposing the timeline's internal (0, 0) sentinel.
+            return np.empty((0, self._tt_rtc_action_dim), dtype=np.float64)
+        return actions
+
+    def _select_tt_rtc_vla_prefix(
+        self,
+        execution_prefix: np.ndarray,
+    ) -> np.ndarray:
+        """Use the commands still queued for execution as the next VLA prefix.
+
+        In RLT mode those commands are the unconsumed tail of the 10-step MLP
+        output M.  The raw VLA reference R=VLA[d:d+10] remains an MLP input and
+        trace artifact; it must not replace the commands the robot will execute.
+        """
+
+        return np.asarray(execution_prefix, dtype=np.float64).copy()
+
+    def _capture_tt_rtc_actions(
+        self,
+        processor,
+        *,
+        action_policy_mode: Optional[str] = None,
+    ) -> np.ndarray:
+        """Copy the committed prefix and optional uncommitted overlap."""
+
+        actions = processor.peek_actions(
+            count=self._tt_rtc_refill_threshold(
+                action_policy_mode=action_policy_mode,
+            )
+        )
+        if actions.size == 0:
+            return np.empty((0, self._tt_rtc_action_dim), dtype=np.float64)
+        return actions
 
     def _refill_threshold(self, processor: ActionChunkProcessor) -> int:
         threshold_s = max(0.0, self._refill_margin_s)

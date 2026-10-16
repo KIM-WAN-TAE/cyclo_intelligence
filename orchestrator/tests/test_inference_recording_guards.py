@@ -113,6 +113,51 @@ def test_selected_inference_folder_rejects_missing_and_wrong_robot(
     )
 
 
+def test_standard_record_folder_is_a_valid_explicit_recording_target(
+    monkeypatch,
+    tmp_path,
+):
+    folder = tmp_path / 'Task_700009_OMX_Insert_F2_Intern_MCAP' / '0'
+    folder.mkdir(parents=True)
+    (folder / 'episode_info.json').write_text(json.dumps({
+        'robot_type': 'ffw_sg2_rev1',
+    }))
+    node = _node()
+    monkeypatch.setattr(node, 'INFERENCE_RECORD_ROOT', tmp_path)
+    task_info = _task_info()
+    task_info.recording_folder = str(folder.parent)
+
+    assert node._inference_record_folder_error(task_info) is None
+
+
+def test_new_explicit_recording_target_is_allowed_but_nested_path_is_not(
+    monkeypatch,
+    tmp_path,
+):
+    node = _node()
+    monkeypatch.setattr(node, 'INFERENCE_RECORD_ROOT', tmp_path)
+    task_info = _task_info()
+    task_info.recording_folder = str(tmp_path / 'Task_new_record_MCAP')
+
+    assert node._inference_record_folder_error(task_info) is None
+
+    task_info.recording_folder = str(
+        tmp_path / 'nested' / 'Task_new_record_MCAP'
+    )
+    assert 'directly under' in node._inference_record_folder_error(task_info)
+
+
+def test_legacy_record_task_num_is_not_treated_as_inference_folder(tmp_path):
+    node = _node()
+    node.INFERENCE_RECORD_ROOT = tmp_path
+    task_info = TaskInfo()
+    task_info.task_type = 'record'
+    task_info.task_num = '700009'
+    task_info.task_name = 'OMX_Insert_F2_Intern'
+
+    assert node._inference_record_folder_error(task_info) is None
+
+
 def test_simulation_inference_recording_is_rejected():
     node = _node()
     node._loaded_inference_publish_to_robot = False
@@ -171,15 +216,53 @@ def test_act_and_groot_use_the_same_recording_forwarder():
     assert calls[1]['task_info'].service_type == 'groot'
 
 
-def test_inference_joystick_does_not_control_recording():
+def test_inference_joystick_controls_recording_when_session_is_prepared():
     node = _node()
-    node.communicator = object()
-    node._forward_recording = Mock()
+    node.communicator = SimpleNamespace(recording_trigger_enabled=lambda: True)
+    node._start_inference_trigger_recording = Mock()
+    node._stop_inference_trigger_recording = Mock()
+    node._cancel_inference_trigger_recording = Mock()
 
+    node.handle_joystick_trigger('right')
+    node._start_inference_trigger_recording.assert_called_once_with()
+
+    node.on_recording = True
     node.handle_joystick_trigger('right')
     node.handle_joystick_trigger('left')
 
-    node._forward_recording.assert_not_called()
+    node._stop_inference_trigger_recording.assert_called_once_with()
+    node._cancel_inference_trigger_recording.assert_called_once_with()
+
+
+def test_middle_pedal_interlock_blocks_joystick_recording_trigger():
+    node = _node()
+    node.communicator = SimpleNamespace(recording_trigger_enabled=lambda: False)
+    node._start_inference_trigger_recording = Mock()
+
+    node.handle_joystick_trigger('right')
+
+    node._start_inference_trigger_recording.assert_not_called()
+
+
+def test_prepared_playground_session_uses_standalone_trigger_controls():
+    node = _node()
+    node.on_inference = False
+    node._prepared_trigger_task_info = _task_info()
+    node._trigger_record_next_segment_index = 0
+    node.communicator = SimpleNamespace(recording_trigger_enabled=lambda: True)
+    node._start_record_trigger_segment = Mock()
+    node._stop_record_trigger_segment = Mock()
+    node._cancel_record_trigger_segment = Mock()
+
+    node.handle_joystick_trigger('right')
+    node._start_record_trigger_segment.assert_called_once_with(0)
+
+    node.on_recording = True
+    node.handle_joystick_trigger('right')
+    node.handle_joystick_trigger('left')
+
+    node._stop_record_trigger_segment.assert_called_once_with()
+    node._cancel_record_trigger_segment.assert_called_once_with()
 
 
 def test_copy_task_info_preserves_rlt_runtime_fields():

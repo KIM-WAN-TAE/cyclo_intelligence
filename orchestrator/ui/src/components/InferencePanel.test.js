@@ -28,10 +28,10 @@ jest.mock('./FileBrowserModal', () => function MockFileBrowserModal(props) {
             is_directory: true,
             name: isRltBundle
               ? 'showroom_groot_bundle'
-              : 'Task_existing_inference_MCAP',
+              : 'Task_900003_Drill_into_Screw_Fast_MCAP',
             full_path: isRltBundle
               ? '/workspace/checkpoint/rlt/showroom_groot_bundle'
-              : '/workspace/rosbag2/Task_existing_inference_MCAP',
+              : '/workspace/rosbag2/Task_900003_Drill_into_Screw_Fast_MCAP',
           })}
         >
           Choose {props.title}
@@ -67,6 +67,8 @@ const renderPanel = ({
   rltEnabled = false,
   rltBundlePath = '',
   rltRobotOverride = false,
+  initialPoseSync = false,
+  initialPoseSyncDurationS = 5.0,
   taskInstruction = ['Pick up the object'],
   panelProps = {},
 } = {}) => {
@@ -97,6 +99,8 @@ const renderPanel = ({
           rltEnabled,
           rltBundlePath,
           rltRobotOverride,
+          initialPoseSync,
+          initialPoseSyncDurationS,
           taskInstruction,
         },
         inferenceStatus: {
@@ -147,7 +151,7 @@ describe('InferencePanel RL Recording', () => {
       .toBe(true);
   });
 
-  test('selects and clears an existing RL Recording folder', () => {
+  test('selects and clears an existing ROS bag dataset as the RL Recording folder', () => {
     const { store } = renderPanel({
       inferenceMode: 'robot',
       recordInferenceMode: true,
@@ -162,9 +166,10 @@ describe('InferencePanel RL Recording', () => {
     }));
 
     expect(store.getState().tasks.inferenceTaskInfo.recordingFolder).toBe(
-      '/workspace/rosbag2/Task_existing_inference_MCAP'
+      '/workspace/rosbag2/Task_900003_Drill_into_Screw_Fast_MCAP'
     );
-    expect(screen.getByText('Task_existing_inference_MCAP')).toBeInTheDocument();
+    expect(screen.getByText('Task_900003_Drill_into_Screw_Fast_MCAP'))
+      .toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', {
       name: /clear rl recording folder/i,
@@ -494,5 +499,49 @@ describe('InferencePanel RL Recording', () => {
       'update_instruction',
       { taskSource: 'inference' }
     ));
+  });
+});
+
+describe('InferencePanel Initial Pose Sync', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test('is opt-in and disabled for simulation', () => {
+    renderPanel({ inferenceMode: 'simulation' });
+
+    expect(screen.getByRole('checkbox', { name: 'Initial Pose Sync' }))
+      .toBeDisabled();
+  });
+
+  test('stores a real-robot minimum duration for automatic extension', () => {
+    const { store } = renderPanel({
+      inferenceMode: 'robot',
+      initialPoseSync: true,
+      initialPoseSyncDurationS: 5.0,
+    });
+    const duration = screen.getByRole('spinbutton', {
+      name: 'Initial Pose Sync minimum duration',
+    });
+
+    expect(duration).toBeEnabled();
+    fireEvent.change(duration, { target: { value: '3.5' } });
+
+    expect(store.getState().tasks.inferenceTaskInfo.initialPoseSyncDurationS)
+      .toBe(3.5);
+  });
+
+  test('locks controls while syncing', () => {
+    renderPanel({
+      inferenceMode: 'robot',
+      inferencePhase: InferencePhase.SYNCING,
+      initialPoseSync: true,
+    });
+
+    expect(screen.getByRole('checkbox', { name: 'Initial Pose Sync' }))
+      .toBeDisabled();
+    expect(screen.getByRole('spinbutton', {
+      name: 'Initial Pose Sync minimum duration',
+    })).toBeDisabled();
   });
 });

@@ -62,7 +62,7 @@ import {
 } from '../utils/taskInfoSync';
 import {
   getInferenceRecordingFolderName,
-  getInferenceRecordingSessionId,
+  getRecordingDatasetFolderInfo,
 } from '../utils/inferenceRecordingFolder';
 
 const AUTO_SYNC_DELAY_MS = 700;
@@ -113,6 +113,7 @@ const InferencePanel = ({
     info.policyType
   );
   const isTensorRtEnabled = info.accelerationMode === 'tensorrt_dit';
+  const initialPoseSyncEnabled = Boolean(info.initialPoseSync);
   const trtTaskInstruction = (info.taskInstruction?.[0] || '').trim();
   const isModeSwitchLocked =
     inferenceStatus.inferencePhase === InferencePhase.LOADING ||
@@ -120,6 +121,7 @@ const InferencePanel = ({
   const isModelActive = [
     InferencePhase.INFERENCING,
     InferencePhase.PAUSED,
+    InferencePhase.SYNCING,
   ].includes(inferenceStatus.inferencePhase);
   const disabled = isTaskRunning;
   const [isEditable, setIsEditable] = useState(!disabled);
@@ -306,9 +308,9 @@ const InferencePanel = ({
 
   const handleRecordingFolderSelect = useCallback((item) => {
     const fullPath = String(item?.full_path || '').trim();
-    if (!getInferenceRecordingSessionId(fullPath)) {
+    if (!getRecordingDatasetFolderInfo(fullPath)) {
       toast.error(
-        'Select a Task_*_inference_MCAP folder directly under /workspace/rosbag2'
+        'Select a Task_*_MCAP folder directly under /workspace/rosbag2'
       );
       return;
     }
@@ -967,6 +969,67 @@ const InferencePanel = ({
               )}
             </div>
           </div>
+
+          <div className={clsx('flex', 'items-center', 'mb-2.5')}>
+            <div className={clsx(classLabel, 'flex', 'items-center', 'gap-1')}>
+              <Tooltip
+                content="Move slowly to the first predicted pose before real-robot inference."
+                position="bottom"
+              >
+                <MdInfoOutline className="text-gray-400 hover:text-gray-600 cursor-help" size={14} />
+              </Tooltip>
+              <span>Initial Pose Sync</span>
+            </div>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                className={clsx('h-4 w-4', {
+                  'cursor-not-allowed opacity-50':
+                    !isEditable || isTaskRunning || !isRobotMode,
+                  'cursor-pointer': isEditable && !isTaskRunning && isRobotMode,
+                })}
+                checked={initialPoseSyncEnabled}
+                onChange={(event) => handleChange(
+                  'initialPoseSync',
+                  event.target.checked
+                )}
+                disabled={!isEditable || isTaskRunning || !isRobotMode}
+                aria-label="Initial Pose Sync"
+              />
+              <span className="text-gray-500">Enable</span>
+            </label>
+          </div>
+
+          {initialPoseSyncEnabled && (
+            <div className={clsx('flex', 'items-center', 'mb-2.5')}>
+              <div className={clsx(classLabel, 'flex', 'items-center', 'gap-1')}>
+                <Tooltip
+                  content="Minimum transition time. Runtime automatically extends it to respect the 0.25 rad/s default safety limit."
+                  position="bottom"
+                >
+                  <MdInfoOutline className="text-gray-400 hover:text-gray-600 cursor-help" size={14} />
+                </Tooltip>
+                <span>Minimum Sync (s)</span>
+              </div>
+              <input
+                className={classTextInput}
+                type="number"
+                step="0.5"
+                min="1"
+                max="60"
+                value={info.initialPoseSyncDurationS ?? 5.0}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  handleChange(
+                    'initialPoseSyncDurationS',
+                    value === '' ? '' : Number(value)
+                  );
+                }}
+                disabled={!isEditable || isTaskRunning || !isRobotMode}
+                aria-label="Initial Pose Sync minimum duration"
+              />
+            </div>
+          )}
 
           <div className={clsx('flex', 'items-center', 'mb-2.5')}>
             <div className={clsx(classLabel, 'flex', 'items-center', 'gap-1')}>

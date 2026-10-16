@@ -72,12 +72,16 @@ string[] rlt_dataset_paths
 uint32 rlt_max_updates
 string action_policy_mode
 bool rlt_robot_override
+bool initial_pose_sync
+float64 initial_pose_sync_duration_s
+bool initial_pose_sync_defer_activation
 """
 
 INFERENCE_COMMAND_RESPONSE_DEF = """\
 bool success
 string message
 string[] action_keys
+float64 initial_pose_sync_duration_s
 """
 
 # --- EngineCommand (interfaces/srv/EngineCommand.srv) ---
@@ -89,6 +93,7 @@ uint64 seq_id
 string model_path
 string embodiment_tag
 string robot_type
+bool publish_to_robot
 string task_instruction
 string acceleration_mode
 string acceleration_engine_path
@@ -110,7 +115,11 @@ string message
 string[] action_keys
 int32 chunk_size
 int32 action_dim
+int32 rtc_min_delay_steps
+int32 rtc_max_delay_steps
+int32 rtc_reference_chunk_size
 float64[] action_list
+float64[] rtc_reference_action_list
 """
 
 # --- StopTraining (interfaces/srv/StopTraining.srv) ---

@@ -142,6 +142,8 @@ const inferenceTaskInfoInitialState = {
   // physical robot. Simulation remains available without this override.
   rltRobotOverride: false,
   actionPolicyMode: 'base',
+  initialPoseSync: false,
+  initialPoseSyncDurationS: 5.0,
 };
 
 const stringArray = (items) => (
@@ -382,6 +384,16 @@ const applyInferenceTaskInfo = (state, taskInfo = {}) => {
       ).trim().toLowerCase() === 'rlt'
         ? 'rlt'
         : 'base',
+    initialPoseSync: Object.prototype.hasOwnProperty.call(
+      taskInfo,
+      'initialPoseSync'
+    )
+      ? Boolean(taskInfo.initialPoseSync)
+      : Boolean(state.inferenceTaskInfo.initialPoseSync),
+    initialPoseSyncDurationS:
+      taskInfo.initialPoseSyncDurationS ??
+      state.inferenceTaskInfo.initialPoseSyncDurationS ??
+      5.0,
   };
   syncLegacyTaskInfo(state, 'inference');
 };
@@ -406,7 +418,9 @@ const initialState = {
     taskName: 'idle',
     taskType: '',
     recordInferenceMode: false,
+    tags: [],
     taskNum: '',
+    recordingFolder: '',
     running: false,
     recordPhase: RecordPhase.READY,
     progress: 0,
