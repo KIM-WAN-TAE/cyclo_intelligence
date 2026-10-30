@@ -71,21 +71,22 @@ class EngineWorker:
             else request_from_message(request)
         )
         try:
-            if req.command in POLICY_UPDATE_COMMANDS:
-                handler = getattr(self._engine, "policy_update_command", None)
-                result = handler(req) if callable(handler) else {
-                    "success": False, "message": "RLT policy updates require GR00T",
-                }
-                return EngineCommandResponse(
-                    success=bool(result.get("success", False)),
-                    seq_id=req.seq_id, message=str(result.get("message", "")),
-                )
             if req.command == CMD_LOAD_POLICY:
                 return self._load_policy(req)
             if req.command == CMD_GET_ACTION:
                 return self._get_action(req)
             if req.command == CMD_UNLOAD_POLICY:
                 return self._unload_policy(req)
+            if req.command in POLICY_UPDATE_COMMANDS:
+                handler = getattr(self._engine, "policy_update_command", None)
+                if not callable(handler):
+                    return EngineCommandResponse(success=False, seq_id=req.seq_id,
+                        message="This backend does not support RLT policy updates")
+                result = handler(req)
+                return EngineCommandResponse(
+                    success=bool(result.get("success", False)), seq_id=req.seq_id,
+                    message=str(result.get("message", "")),
+                )
             return EngineCommandResponse(
                 success=False,
                 seq_id=req.seq_id,
@@ -110,6 +111,7 @@ class EngineWorker:
             action_dim=int(result.get("action_dim", 0)),
             rtc_min_delay_steps=int(result.get("rtc_min_delay_steps", 0)),
             rtc_max_delay_steps=int(result.get("rtc_max_delay_steps", 0)),
+            rlt_execution_mode=str(result.get("rlt_execution_mode", "")),
         )
 
     def _get_action(self, request: EngineCommandRequest) -> EngineCommandResponse:
@@ -144,6 +146,10 @@ class EngineWorker:
             rtc_reference_action_list=flatten_action_list(
                 result.get("rtc_reference_action_chunk", [])
             ),
+            action_domain=str(result.get("action_domain", "physical")),
+            rlt_z_rl=flatten_action_list(result.get("rlt_z_rl", [])),
+            rlt_reference_actions=flatten_action_list(result.get("rlt_reference_actions", [])),
+            rlt_context_time_ns=int(result.get("rlt_context_time_ns", 0)),
         )
 
     def _unload_policy(self, request: EngineCommandRequest) -> EngineCommandResponse:

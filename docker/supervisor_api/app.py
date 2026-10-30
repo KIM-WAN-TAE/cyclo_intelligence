@@ -267,6 +267,7 @@ class BackendStatus(BaseModel):
     container_state: Literal["running", "exited", "not_created", "unknown"]
     container_id: Optional[str] = None
     raw_state: Optional[str] = None
+    health_status: Optional[str] = None
     services: List[ServiceStatus] = Field(default_factory=list)
 
 
@@ -603,6 +604,18 @@ class OfflineRLDatasetRelabelResult(BaseModel):
     dataset: OfflineRLDatasetSummary
 
 
+class OfflineRLDatasetRelabelRequest(BaseModel):
+    dataset_path: str
+    episode_indices: List[int] = Field(min_length=1)
+    episode_success: bool
+
+
+class OfflineRLDatasetRelabelResult(BaseModel):
+    ok: bool
+    message: str
+    dataset: OfflineRLDatasetSummary
+
+
 # -- Backend (policy container) wiring -----------------------------------------
 
 
@@ -672,8 +685,6 @@ _REQUIRED_BACKEND_MOUNTS: Dict[str, tuple[str, ...]] = {
 }
 
 _GROOT_MODEL_ROOT = "/workspace/model/groot"
-_GROOT_TT_RTC_ENGINE_NAME = "dit_model_bf16_ttrtc.trt"
-_GROOT_LEGACY_TT_RTC_ENGINE_NAME = "dit_model_tt_rtc_bf16.trt"
 
 
 @dataclass
@@ -2622,13 +2633,8 @@ def _offline_rl_rebuild_v21_dataset(
         else []
     )
     stats_by_index = {int(row["episode_index"]): row for row in stats_rows}
-    kept_indices = set(episode_mapping)
     if len(metadata_by_index) != total_episodes or (
-        stats_rows
-        and (
-            not kept_indices.issubset(stats_by_index)
-            or any(index < 0 or index >= total_episodes for index in stats_by_index)
-        )
+        stats_rows and len(stats_by_index) != total_episodes
     ):
         raise HTTPException(400, "Incomplete LeRobot v2.1 episode metadata")
 
@@ -3103,6 +3109,281 @@ def _offline_rl_delete_dataset_episodes(
             shutil.rmtree(temporary, ignore_errors=True)
         if backup is not None and backup.exists():
             logger.error("dataset edit rollback backup retained at %s", backup)
+        with _OFFLINE_RL_DATASET_EDIT_LOCK:
+            _OFFLINE_RL_DATASET_EDIT_ACTIVE = False
+
+
+def _offline_rl_atomic_write_text(path: Path, text: str) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _offline_rl_v21_add_outcomes(
+    source: Path,
+    destination: Path,
+    info: dict,
+    outcomes: Dict[int, bool],
+) -> None:
+    """Stage v2.1 outcome labels without re-encoding its video files."""
+    try:
+        import pyarrow as arrow  # type: ignore[import-not-found]
+        import pyarrow.parquet as parquet  # type: ignore[import-not-found]
+    except ImportError as exc:  # pragma: no cover - production images pin pyarrow
+        raise HTTPException(503, "PyArrow is unavailable for dataset editing") from exc
+
+    metadata_rows = _offline_rl_v21_jsonl(
+        source / "meta" / "episodes.jsonl",
+        dataset=source,
+        label="LeRobot v2.1 episode metadata",
+    )
+    total_episodes = int(info.get("total_episodes", 0))
+    metadata_by_index = {int(row["episode_index"]): row for row in metadata_rows}
+    if sorted(metadata_by_index) != list(range(total_episodes)):
+        raise HTTPException(400, "Incomplete LeRobot v2.1 episode metadata")
+
+    stats_path = source / "meta" / "episodes_stats.jsonl"
+    stats_rows = (
+        _offline_rl_v21_jsonl(
+            stats_path,
+            dataset=source,
+            label="LeRobot v2.1 episode statistics",
+        )
+        if stats_path.is_file() and not stats_path.is_symlink()
+        else []
+    )
+    stats_by_index = {int(row["episode_index"]): row for row in stats_rows}
+    if stats_rows and sorted(stats_by_index) != list(range(total_episodes)):
+        raise HTTPException(400, "Incomplete LeRobot v2.1 episode statistics")
+
+    shutil.copytree(source, destination, copy_function=os.link, symlinks=True)
+    for episode_index in range(total_episodes):
+        metadata = metadata_by_index[episode_index]
+        try:
+            expected_frames = int(metadata["length"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(
+                400,
+                f"Invalid LeRobot v2.1 episode {episode_index}",
+            ) from exc
+        source_data = _offline_rl_v21_episode_path(
+            source,
+            info,
+            template_name="data_path",
+            episode_index=episode_index,
+        )
+        if source_data.is_symlink() or not source_data.is_file():
+            raise HTTPException(
+                400,
+                f"Missing LeRobot v2.1 episode data {episode_index}",
+            )
+        try:
+            source_data.resolve(strict=True).relative_to(source)
+            table = parquet.read_table(source_data)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                400,
+                f"Unsafe LeRobot v2.1 episode data {episode_index}",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - Arrow validation boundary
+            raise HTTPException(
+                400,
+                f"Invalid LeRobot v2.1 episode data {episode_index}",
+            ) from exc
+        if table.num_rows != expected_frames:
+            raise HTTPException(
+                400,
+                f"LeRobot v2.1 episode {episode_index} length mismatch",
+            )
+
+        field_index = table.schema.get_field_index("episode_success")
+        if field_index >= 0:
+            values = table.column(field_index).to_pylist()
+            if any(value is not None and not isinstance(value, bool) for value in values):
+                raise HTTPException(
+                    400,
+                    f"Invalid episode_success values for episode {episode_index}",
+                )
+        else:
+            values = [None] * expected_frames
+        if episode_index in outcomes:
+            values = [outcomes[episode_index]] * expected_frames
+        outcome_array = arrow.array(values, type=arrow.bool_())
+        if field_index >= 0:
+            table = table.set_column(
+                field_index,
+                arrow.field("episode_success", arrow.bool_()),
+                outcome_array,
+            )
+        else:
+            table = table.append_column("episode_success", outcome_array)
+
+        schema_metadata = dict(table.schema.metadata or {})
+        try:
+            huggingface = json.loads(
+                schema_metadata.get(b"huggingface", b"{}").decode("utf-8")
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                400,
+                f"Invalid Hugging Face schema metadata for episode {episode_index}",
+            ) from exc
+        hf_info = huggingface.setdefault("info", {})
+        hf_features = hf_info.setdefault("features", {})
+        if not isinstance(hf_features, dict):
+            raise HTTPException(400, "Invalid Hugging Face feature metadata")
+        hf_features["episode_success"] = {"dtype": "bool", "_type": "Value"}
+        schema_metadata[b"huggingface"] = json.dumps(huggingface).encode("utf-8")
+        table = table.replace_schema_metadata(schema_metadata)
+
+        destination_data = _offline_rl_v21_episode_path(
+            destination,
+            info,
+            template_name="data_path",
+            episode_index=episode_index,
+        )
+        temporary_data = destination_data.with_name(
+            f".{destination_data.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            parquet.write_table(table, temporary_data)
+            os.replace(temporary_data, destination_data)
+        finally:
+            temporary_data.unlink(missing_ok=True)
+
+    output_stats: List[dict] = []
+    for episode_index in range(total_episodes):
+        row = json.loads(json.dumps(stats_by_index.get(episode_index, {
+            "episode_index": episode_index,
+            "stats": {},
+        })))
+        stats = row.setdefault("stats", {})
+        if not isinstance(stats, dict):
+            raise HTTPException(
+                400,
+                f"Invalid LeRobot v2.1 statistics for episode {episode_index}",
+            )
+        if episode_index in outcomes:
+            value = outcomes[episode_index]
+            count = int(metadata_by_index[episode_index]["length"])
+            stats["episode_success"] = {
+                "min": [value],
+                "max": [value],
+                "mean": [1.0 if value else 0.0],
+                "std": [0.0],
+                "count": [count],
+            }
+        output_stats.append(row)
+
+    output_info = json.loads(json.dumps(info))
+    features = output_info.setdefault("features", {})
+    if not isinstance(features, dict):
+        raise HTTPException(400, "Invalid LeRobot feature metadata")
+    features["episode_success"] = {
+        "dtype": "bool",
+        "shape": [1],
+        "names": None,
+    }
+    _offline_rl_atomic_write_text(
+        destination / "meta" / "info.json",
+        json.dumps(output_info, indent=4, ensure_ascii=False) + "\n",
+    )
+    _offline_rl_atomic_write_text(
+        destination / "meta" / "episodes_stats.jsonl",
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in output_stats),
+    )
+
+
+def _offline_rl_relabel_dataset_episodes(
+    raw_path: str,
+    requested_indices: List[int],
+    episode_success: bool,
+) -> OfflineRLDatasetSummary:
+    global _OFFLINE_RL_DATASET_EDIT_ACTIVE
+
+    indices = sorted(set(requested_indices))
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in requested_indices
+    ):
+        raise HTTPException(400, "episode_indices must contain non-negative integers")
+    if len(indices) != len(requested_indices):
+        raise HTTPException(400, "episode_indices must not contain duplicates")
+    if not isinstance(episode_success, bool):
+        raise HTTPException(400, "episode_success must be a boolean")
+
+    with _OFFLINE_RL_DATASET_EDIT_LOCK:
+        if _OFFLINE_RL_DATASET_EDIT_ACTIVE:
+            raise HTTPException(409, "Another LeRobot dataset edit is already running")
+        _OFFLINE_RL_DATASET_EDIT_ACTIVE = True
+
+    temporary: Optional[Path] = None
+    backup: Optional[Path] = None
+    try:
+        with _OFFLINE_RL_LOCK:
+            if _OFFLINE_RL_JOB is not None and _OFFLINE_RL_JOB.status == "running":
+                raise HTTPException(409, "Cannot edit a dataset while offline RL is running")
+        with _ACT_TD3_CRITIC_WARMUP_LOCK:
+            if (
+                _ACT_TD3_CRITIC_WARMUP_JOB is not None
+                and _ACT_TD3_CRITIC_WARMUP_JOB.status == "running"
+            ):
+                raise HTTPException(
+                    409,
+                    "Cannot edit a dataset while ACT-TD3 critic warm-up is running",
+                )
+        with _OfflineRLDatasetOperationLock():
+            dataset, info = _offline_rl_dataset_metadata(raw_path)
+            if info.get("codebase_version") != "v2.1":
+                raise HTTPException(
+                    400,
+                    "Episode outcome editing currently requires a LeRobot v2.1 dataset",
+                )
+            before = _offline_rl_dataset_summary(raw_path)
+            invalid = [index for index in indices if index >= before.total_episodes]
+            if invalid:
+                raise HTTPException(400, f"Invalid episode indices: {invalid}")
+
+            token = uuid.uuid4().hex
+            temporary = dataset.parent / f".{dataset.name}.relabel-{token}.tmp"
+            backup = dataset.parent / f".{dataset.name}.relabel-{token}.backup"
+            if temporary.exists() or backup.exists():
+                raise HTTPException(409, "Dataset edit staging path already exists")
+            _offline_rl_v21_add_outcomes(
+                dataset,
+                temporary,
+                info,
+                {index: episode_success for index in indices},
+            )
+            staged = _offline_rl_dataset_summary(str(temporary))
+            expected_outcome = "success" if episode_success else "failure"
+            staged_by_index = {episode.index: episode for episode in staged.episodes}
+            if staged.total_episodes != before.total_episodes or any(
+                staged_by_index[index].outcome != expected_outcome for index in indices
+            ):
+                raise HTTPException(500, "Relabeled dataset failed outcome validation")
+
+            os.replace(dataset, backup)
+            try:
+                os.replace(temporary, dataset)
+            except Exception:
+                os.replace(backup, dataset)
+                raise
+            temporary = None
+            try:
+                shutil.rmtree(backup)
+            except OSError as exc:
+                logger.warning("could not remove dataset edit backup %s: %s", backup, exc)
+            backup = None
+            return _offline_rl_dataset_summary(str(dataset))
+    finally:
+        if temporary is not None and temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+        if backup is not None and backup.exists():
+            logger.error("dataset relabel rollback backup retained at %s", backup)
         with _OFFLINE_RL_DATASET_EDIT_LOCK:
             _OFFLINE_RL_DATASET_EDIT_ACTIVE = False
 
@@ -5487,14 +5768,12 @@ def _resolve_groot_trt_paths(
             engine = os.path.join(model, engine)
         engine = os.path.normpath(engine)
     else:
-        engine_name = "dit_model_bf16.trt"
-        if action_request_mode == "tt_rtc":
-            engine_name = _GROOT_TT_RTC_ENGINE_NAME
-            canonical_engine = os.path.join(model, engine_name)
-            legacy_engine = os.path.join(model, _GROOT_LEGACY_TT_RTC_ENGINE_NAME)
-            if not os.path.exists(canonical_engine) and os.path.exists(legacy_engine):
-                engine_name = _GROOT_LEGACY_TT_RTC_ENGINE_NAME
-        engine = os.path.join(model, engine_name)
+        engine = os.path.join(model, "dit_model_bf16_ttrtc.trt"
+                              if action_request_mode == "tt_rtc" else "dit_model_bf16.trt")
+        if action_request_mode == "tt_rtc" and not os.path.exists(engine):
+            legacy_engine = os.path.join(model, "dit_model_tt_rtc_bf16.trt")
+            if os.path.exists(legacy_engine):
+                engine = legacy_engine
     if action_request_mode == "tt_rtc" and engine == os.path.join(model, "dit_model_bf16.trt"):
         raise HTTPException(400, "TT-RTC must use a separate TensorRT engine path")
 
@@ -6300,6 +6579,29 @@ async def offline_rl_dataset_delete_episodes(
     return OfflineRLDatasetDeleteResult(
         ok=True,
         message=f"Deleted episode(s) {deleted}; remaining episodes were reindexed",
+        dataset=dataset,
+    )
+
+
+@app.post(
+    "/offline-rl/dataset/relabel-episodes",
+    response_model=OfflineRLDatasetRelabelResult,
+)
+async def offline_rl_dataset_relabel_episodes(
+    request: OfflineRLDatasetRelabelRequest,
+) -> OfflineRLDatasetRelabelResult:
+    """Persist Success/Fail labels into a LeRobot v2.1 dataset."""
+    dataset = await asyncio.to_thread(
+        _offline_rl_relabel_dataset_episodes,
+        request.dataset_path,
+        request.episode_indices,
+        request.episode_success,
+    )
+    labeled = ", ".join(str(index) for index in sorted(request.episode_indices))
+    outcome = "Success" if request.episode_success else "Fail"
+    return OfflineRLDatasetRelabelResult(
+        ok=True,
+        message=f"Marked episode(s) {labeled} as {outcome}",
         dataset=dataset,
     )
 
@@ -7265,7 +7567,7 @@ async def backend_status(name: str) -> BackendStatus:
         try:
             ctr = client.containers.get(spec["container"])
         except NotFound:
-            return pulled, image_status, "not_created", None, None, []
+            return pulled, image_status, "not_created", None, None, [], None
         except DockerException as e:
             raise HTTPException(500, f"docker inspect failed: {e}")
         stale_reason = _backend_container_stale_reason(
@@ -7283,6 +7585,7 @@ async def backend_status(name: str) -> BackendStatus:
                 ctr.id,
                 _backend_raw_state_for_stale_reason(stale_reason),
                 [],
+                None,
             )
         raw = _container_raw_state(ctr)
         if raw == "running":
@@ -7293,9 +7596,10 @@ async def backend_status(name: str) -> BackendStatus:
             mapped = "unknown"
         service_names = spec.get("services", ["main-runtime", "engine-process"])
         services = _backend_service_statuses(ctr, raw, service_names)
-        return pulled, image_status, mapped, ctr.id, raw, services
+        health = ctr.attrs.get("State", {}).get("Health", {}).get("Status")
+        return pulled, image_status, mapped, ctr.id, raw, services, health
 
-    pulled, image_status, container_state, container_id, raw, services = await asyncio.to_thread(_inspect)
+    pulled, image_status, container_state, container_id, raw, services, health = await asyncio.to_thread(_inspect)
     return BackendStatus(
         name=name,
         image=spec["image"],
@@ -7305,4 +7609,5 @@ async def backend_status(name: str) -> BackendStatus:
         container_id=container_id,
         raw_state=raw,
         services=services,
+        health_status=health,
     )

@@ -216,6 +216,8 @@ class RobotClient:
         self._preview_publisher: Optional[ROS2Publisher] = None
         self._command_msg_types: dict[str, str] = {}
         self._command_joint_names: dict[str, list[str]] = {}
+        self._executed_commands: dict[str, tuple] = {}
+        self._executed_feedback_enabled = False
         self._action_keys = sorted(self._action_groups.keys())
         self._cmd_vel_linear_deadband = max(
             0.0,
@@ -723,7 +725,51 @@ class RobotClient:
     def action_keys(self) -> list[str]:
         return list(self._action_keys)
 
-    def publish_action(self, action: np.ndarray, action_keys: Optional[list[str]] = None) -> None:
+    def enable_executed_command_feedback(self) -> None:
+        """Subscribe to selected arbiter output, not the policy command echo."""
+        if self._executed_feedback_enabled:
+            return
+        cfg = self._action_groups.get('arm_right', {})
+        topic = cfg.get('record_topic')
+        if not topic or topic == cfg.get('topic'):
+            raise RuntimeError('Insertion feedback requires a distinct executed-command record_topic')
+        subscriber = ROS2Subscriber(
+            topic=topic, msg_type=cfg['msg_type'],
+            callback=lambda msg: self._update_executed_command('arm_right', msg),
+        )
+        self._subscribers.append(subscriber)
+        self._executed_feedback_enabled = True
+
+    def _update_executed_command(self, group: str, msg) -> None:
+        try:
+            expected = self._action_groups[group]['joint_names']
+            names = list(msg.joint_names)
+            if len(names) != len(set(names)) or len(msg.points) != 1:
+                raise ValueError('Executed command must have unique joint names and one point')
+            values = np.asarray(msg.points[0].positions, dtype=np.float64)
+            if values.shape != (len(names),) or not np.isfinite(values).all():
+                raise ValueError('Invalid executed command values')
+            selected = values[[names.index(name) for name in expected]]
+            tag = str(getattr(getattr(msg, 'header', None), 'frame_id', '') or '')
+            with self._lock:
+                self._executed_commands[group] = (selected.copy(), time.time_ns(), tag)
+        except Exception as error:
+            logger.warning('Rejected executed command feedback: %s', error)
+
+    def get_executed_command(self, group='arm_right', *, max_age_s=.2, expected_tag=None):
+        with self._lock:
+            sample = self._executed_commands.get(group)
+            if sample is None:
+                raise RuntimeError('Executed command feedback is not available')
+            values, received_ns, tag = sample
+            age = (time.time_ns() - received_ns) / 1e9
+            if age < 0 or age > max_age_s:
+                raise RuntimeError('Executed command feedback is stale')
+            if expected_tag is not None and tag != expected_tag:
+                raise RuntimeError('Executed command acknowledgement is pending for the last insertion command')
+            return values.copy()
+
+    def publish_action(self, action: np.ndarray, action_keys: Optional[list[str]] = None, *, command_tag: str = '') -> None:
         """Publish one flat action vector to the robot command topics.
 
         Main process control loops use this method. Engine process instances keep
@@ -738,11 +784,10 @@ class RobotClient:
             if msg_type == "geometry_msgs/msg/Twist":
                 self._publish_twist(publisher, segment)
             else:
-                self._publish_joint_trajectory(
-                    publisher,
-                    joint_names,
-                    segment,
-                )
+                if command_tag:
+                    self._publish_joint_trajectory(publisher, joint_names, segment, command_tag=command_tag)
+                else:
+                    self._publish_joint_trajectory(publisher, joint_names, segment)
 
     def publish_initial_pose_sync(
         self,
@@ -1182,6 +1227,7 @@ class RobotClient:
         joint_names: list[str],
         values: np.ndarray,
         time_from_start_s: float = 0.0,
+        command_tag: str = '',
     ) -> None:
         Header = get_message_class("std_msgs/msg/Header")
         Time = get_message_class("builtin_interfaces/msg/Time")
@@ -1205,7 +1251,7 @@ class RobotClient:
             time_from_start=Duration(sec=duration_sec, nanosec=duration_nanosec),
         )
         publisher.publish(
-            header=Header(stamp=Time(sec=0, nanosec=0), frame_id=""),
+            header=Header(stamp=Time(sec=0, nanosec=0), frame_id=command_tag),
             joint_names=list(joint_names),
             points=[point],
         )

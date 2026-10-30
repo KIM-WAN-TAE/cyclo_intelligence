@@ -376,5 +376,48 @@ class InferenceCommandDefinitionTest(unittest.TestCase):
             _definition_fields(native_response),
         )
 
+class ExecutedCommandFeedbackTests(unittest.TestCase):
+    def client(self):
+        client = RobotClient.__new__(RobotClient)
+        client._closed = True
+        client._lock = threading.Lock()
+        client._executed_commands = {}
+        client._action_groups = {'arm_right': {'joint_names': ['r1','r2']}}
+        return client
+
+    def message(self, names=None, positions=None, tag='cyclo-rlt:test:3'):
+        return types.SimpleNamespace(joint_names=names or ['r2','r1'],
+            points=[types.SimpleNamespace(positions=[2.,1.] if positions is None else positions)],
+            header=types.SimpleNamespace(frame_id=tag))
+
+    def test_feedback_reorders_by_joint_name_and_returns_a_copy(self):
+        client = self.client()
+        client._update_executed_command('arm_right', self.message())
+        values = client.get_executed_command(expected_tag='cyclo-rlt:test:3')
+        np.testing.assert_array_equal(values, [1.,2.])
+        values[:] = 0
+        np.testing.assert_array_equal(client.get_executed_command(), [1.,2.])
+
+    def test_old_tag_is_not_acknowledgement_for_the_new_command(self):
+        client = self.client()
+        client._update_executed_command('arm_right', self.message())
+        with self.assertRaisesRegex(RuntimeError, 'acknowledgement is pending'):
+            client.get_executed_command(expected_tag='cyclo-rlt:test:4')
+
+    def test_missing_stale_and_malformed_feedback_fail_closed(self):
+        client = self.client()
+        with self.assertRaisesRegex(RuntimeError, 'not available'):
+            client.get_executed_command()
+        for msg in (self.message(names=['r1','r1']),self.message(positions=[float('nan'),1.]),
+                    self.message(names=['r2','missing'])):
+            client._update_executed_command('arm_right', msg)
+            self.assertFalse(client._executed_commands)
+        client._update_executed_command('arm_right', self.message())
+        values,_,tag = client._executed_commands['arm_right']
+        client._executed_commands['arm_right'] = (values,time.time_ns()-1_000_000_000,tag)
+        with self.assertRaisesRegex(RuntimeError, 'stale'):
+            client.get_executed_command()
+
+
 if __name__ == "__main__":
     unittest.main()

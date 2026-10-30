@@ -1,6 +1,7 @@
-"""Persist an Async RL snapshot using the existing Stage-2 bundle format."""
+"""Publish immutable Async RLT snapshots without blocking inference."""
 
-from copy import copy
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import tempfile
@@ -15,78 +16,92 @@ class RLTAsyncCheckpoint:
         self.adapter = adapter
         self._lock = threading.Lock()
         self._thread = None
-        self._status = {'saving': False, 'saved_bundle_path': None, 'save_error': None}
+        self._closed = False
+        self._error = None
+        self._saved = None
+
+    def request(self):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("RLT checkpoint publisher is closed")
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("RLT checkpoint save is already running")
+            if self.adapter._async_training is None or self.adapter._async_run is None:
+                raise RuntimeError("Async RL has no learner state to save")
+            self._error = None
+            self._thread = threading.Thread(
+                target=self._save,
+                name="rlt-bundle-save",
+                daemon=True,
+            )
+            self._thread.start()
+
+    request_save = request
 
     def status(self):
         with self._lock:
-            return dict(self._status)
-
-    def start(self):
-        adapter = self.adapter
-        if adapter._async_training is None:
-            raise RuntimeError('Initialize Async RL and complete an update before saving')
-        with self._lock:
-            if self._status['saving']:
-                raise RuntimeError('An Async RL bundle is already being saved')
-            self._status.update(saving=True, save_error=None)
-            self._thread = threading.Thread(target=self._save, name='rlt-bundle-save', daemon=True)
-            self._thread.start()
+            saving = bool(self._thread and self._thread.is_alive())
+            saved = dict(self._saved or {})
+            return {
+                "saving": saving,
+                "save_error": self._error,
+                "saved_bundle_path": saved.get("path", ""),
+                "saved_critic_updates": saved.get("critic_updates", 0),
+                "saved_actor_updates": saved.get("actor_updates", 0),
+            }
 
     def close(self):
-        if self._thread is not None:
-            self._thread.join()
+        with self._lock:
+            self._closed = True
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
 
     def _save(self):
         try:
             adapter = self.adapter
             snapshot = adapter._async_training.checkpoint_snapshot()
-            replay = snapshot['replay']
-            history = snapshot['history']
-            last = history[-1]
-            count = snapshot['learner']['completed_critic_updates']
-            if count <= last['starting_critic_updates']:
-                raise RuntimeError('No completed Async RL update to save')
-            # Sibling, never nested inside the loaded bundle: recursive actor
-            # resolution must still find exactly one actor in the original.
-            parent = adapter.bundle.root.parent
-            output = parent / f'async_rlt_c{count}_{uuid4().hex[:12]}'
-            with tempfile.TemporaryDirectory(prefix='.rlt-save-', dir=parent) as temporary:
-                staging = Path(temporary) / 'bundle'
-                replay.save(staging / 'replay_cache')
-                run = copy(adapter._async_run)
-                run.replay_root = staging / 'replay_cache'
-                run.training_round = build_stage2_training_round(
-                    run.replay_root, expected_spec_fingerprint=replay.spec_fingerprint,
-                    reference_seed=replay.metadata['reference_extraction']['seed'],
-                    feature_batch_size=replay.metadata['reference_extraction']['feature_batch_size'],
-                    sampling_seed=last['sampling_seed'],
-                    batch_size=last['batch_size'],
-                    steps=count - last['starting_critic_updates'],
-                    starting_critic_updates=last['starting_critic_updates'],
+            run = adapter._async_run
+            replay = snapshot["replay"]
+            count = int(snapshot["learner"]["completed_critic_updates"])
+            actor_count = int(snapshot["learner"]["completed_actor_updates"])
+            parent = Path(adapter.bundle.root).resolve().parent
+            output = parent / f"async_rlt_c{count}_{uuid4().hex[:12]}"
+            with tempfile.TemporaryDirectory(prefix=".rlt-save-", dir=parent) as temporary:
+                staging = Path(temporary) / "bundle"
+                replay_root = staging / "replay_cache"
+                replay.save(replay_root)
+                reference = replay.metadata["reference_extraction"]
+                training_round = build_stage2_training_round(
+                    replay_root,
+                    expected_spec_fingerprint=replay.spec_fingerprint,
+                    reference_seed=reference.get("seed"),
+                    feature_batch_size=reference["feature_batch_size"],
+                    sampling_seed=snapshot["history"][-1]["sampling_seed"],
+                    batch_size=adapter._async_replay.batch_size,
+                    steps=max(1, count - snapshot["history"][-1]["starting_critic_updates"]),
+                    starting_critic_updates=snapshot["history"][-1]["starting_critic_updates"],
                 )
+                run.bind_training_round(training_round, replay_root=replay_root)
+                history = list(snapshot["history"])
+                history[-1]["ending_critic_updates"] = count
                 run.async_state = {
-                    'format': 'cyclo.rlt.async_training/v1',
-                    'sampling_generator': snapshot['sampling_generator'],
-                    'history': history,
+                    "format": "cyclo.rlt.async_training/v1",
+                    "sampling_generator": snapshot["sampling_generator"],
+                    "history": history,
                 }
-                run.save(staging, learner_state=snapshot['learner'],
-                         verification_slot=lambda: adapter.inference_slot(background=True))
-                # Root-run Docker writers must leave host-owned checkpoints
-                # readable by the workspace owner (atomic saves are mode 0600).
-                if os.geteuid() == 0:
-                    owner = parent.stat()
-                    for path in (staging, *staging.rglob('*')):
-                        os.chown(path, owner.st_uid, owner.st_gid)
-                if output.exists():
-                    raise FileExistsError(output)
-                staging.rename(output)  # publish only after full resume verification
+                run.save(
+                    staging,
+                    learner_state=snapshot["learner"],
+                    verification_slot=lambda: adapter.inference_slot(background=True),
+                )
+                os.replace(staging, output)
             with self._lock:
-                self._status['saved_bundle_path'] = str(output)
-                self._status['saved_critic_updates'] = count
-                self._status['saved_actor_updates'] = snapshot['learner']['completed_actor_updates']
+                self._saved = {
+                    "path": str(output),
+                    "critic_updates": count,
+                    "actor_updates": actor_count,
+                }
         except Exception as error:
             with self._lock:
-                self._status['save_error'] = f'{type(error).__name__}: {error}'
-        finally:
-            with self._lock:
-                self._status['saving'] = False
+                self._error = f"{type(error).__name__}: {error}"

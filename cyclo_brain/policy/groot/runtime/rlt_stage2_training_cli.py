@@ -66,8 +66,7 @@ from .rlt_training_contract import (
     validate_actor_warmup_data_scope,
     validate_training_request,
 )
-from .rlt_saved_replay import load_saved_replay, has_fresh_tt_replay
-
+from .rlt_saved_replay import load_saved_replay
 from .rlt_shadow_evaluation import (
     evaluate_replay_shadow,
     write_shadow_evaluation,
@@ -114,13 +113,19 @@ def _training_sample_pool(
     *,
     training_phase: str,
     actor_warmup_data_scope: str,
+    actor_warmup_target_source: str = "human",
 ) -> tuple[tuple[int, ...], dict[str, Any] | None]:
     """Resolve phase-specific rows without mutating the immutable replay."""
     validate_actor_warmup_data_scope(training_phase, actor_warmup_data_scope)
+    if actor_warmup_target_source not in {"human", "successful_execution"}:
+        raise ValueError("Unknown Actor warmup target source")
+    if actor_warmup_target_source == "successful_execution" and (
+            training_phase != "actor_warmup" or actor_warmup_data_scope != "success_only"):
+        raise ValueError("Recorded-execution targets require success-only Actor warmup")
     replay_count = len(replay)
     if training_phase != "actor_warmup":
-        if replay.metadata.get("replay_role") == "tt_rtc_actor/v1":
-            raise ValueError("TT-RTC Actor-only replay cannot train Critic/RL; delayed transitions are required")
+        if getattr(replay, "actor_only", False):
+            raise ValueError("TT-RTC Actor-only replay cannot train Critic/RL; prepare return targets first")
         return tuple(range(replay_count)), None
 
     if actor_warmup_data_scope == "all":
@@ -143,17 +148,28 @@ def _training_sample_pool(
         if not indices:
             raise ValueError("Success-only Actor warmup found no successful transitions")
 
-    if replay.metadata.get("replay_role") in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"}:
-        indices = tuple(i for i in indices if bool(replay.tensors["imitation_mask"][i].any()))
+    if (actor_warmup_target_source == "human" and
+            replay.metadata.get("replay_role") in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"}):
+        indices = tuple(
+            index
+            for index in indices
+            if bool(replay.tensors["imitation_mask"][index].any())
+        )
         if not indices:
             raise ValueError("Actor warmup found no human action targets in TT-RTC replay")
+
     encoded_indices = json.dumps(indices, separators=(",", ":")).encode("utf-8")
     record = {
-        **({"target_source": "human"} if replay.metadata.get("replay_role") in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"} else {}),
         "scope": actor_warmup_data_scope,
         "replay_transition_count": replay_count,
         "eligible_transition_count": len(indices),
         "eligible_indices_sha256": hashlib.sha256(encoded_indices).hexdigest(),
+        **(
+            {"target_source": actor_warmup_target_source}
+            if actor_warmup_target_source == "successful_execution" or replay.metadata.get("replay_role")
+            in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"}
+            else {}
+        ),
     }
     return indices, record
 
@@ -370,6 +386,7 @@ def run(args: argparse.Namespace) -> int:
             device="cpu",
             expected_replay_root=bundle / "replay_cache",
         )
+        initial_run.learner.begin_phase(args.training_phase)
         checkpoint = resolved_directory(
             initial_run.source.groot_checkpoint,
             "bundled GR00T checkpoint",
@@ -417,9 +434,6 @@ def run(args: argparse.Namespace) -> int:
         ):
             raise ValueError("RLT resume action Hz disagrees with replay")
     representation_fingerprint = encoder_cpu.representation_contract_fingerprint
-    resume_mlp_normalization = (
-        initial_run.learner.config.mlp_normalization if initial_run is not None else None
-    )
     del encoder_cpu
     if initial_run is not None:
         del initial_run
@@ -448,62 +462,46 @@ def run(args: argparse.Namespace) -> int:
             "message": "Loading saved RLT replay inputs (no VLA inference)",
         }
     )
-    replay_source = args.replay_bundle
-    if not replay_source and args.initialization_mode == "resume" and not has_fresh_tt_replay(dataset_roots, args.training_phase):
-        replay_source = args.rlt_bundle
+    replay_source = args.replay_bundle or (
+        args.rlt_bundle if args.initialization_mode == "resume" else None
+    )
     replay = load_saved_replay(
-        dataset_roots, spec=spec, output_root=output / "replay_cache",
-        replay_bundle=replay_source, training_phase=args.training_phase,
+        dataset_roots,
+        spec=spec,
+        output_root=output / "replay_cache",
+        replay_bundle=replay_source,
+        training_phase=args.training_phase,
         allow_stale_replay=args.allow_stale_replay,
     )
-    mlp_normalization = None
-    if args.training_phase == "actor_warmup" and (
-        args.initialization_mode == "new" or resume_mlp_normalization is not None
-    ):
-        from .rlt_mlp_replay import prepare_mlp_replay
-        replay, mlp_normalization = prepare_mlp_replay(
-            replay, checkpoint, output_root=output / "replay_cache",
-            expected_normalization=resume_mlp_normalization,
-        )
-        json_line({"event": "mlp_normalization", "normalization": mlp_normalization,
-                   "synthetic_hold_count": replay.metadata.get("synthetic_hold_count", 0)})
-    elif resume_mlp_normalization is not None:
-        from .rlt_mlp_replay import prepare_mlp_transition_replay
-
-        replay, mlp_normalization = prepare_mlp_transition_replay(
-            replay,
-            output_root=output / "replay_cache",
-            expected_normalization=resume_mlp_normalization,
-        )
-        json_line(
-            {
-                "event": "mlp_normalization",
-                "normalization": mlp_normalization,
-                "transition_count": len(replay),
-                "message": "Converted real Critic/RL transitions to the resumed Actor MLP coordinates",
-            }
-        )
     sample_pool, actor_warmup_data = _training_sample_pool(
         replay,
         training_phase=args.training_phase,
         actor_warmup_data_scope=args.actor_warmup_data_scope,
+        actor_warmup_target_source=args.actor_warmup_target_source,
     )
-    (output / "training_request.json").write_text(json.dumps({
-        "phase_contract_version": 2, "training_phase": args.training_phase,
-        "actor_warmup_data_scope": args.actor_warmup_data_scope,
-        "actor_warmup_data": actor_warmup_data,
-        "actor_warmup_target": "executed_actions",
-        "replay_role": replay.metadata.get("replay_role", "transition"),
-        "replay_config": replay.metadata.get("config"),
-        "mlp_normalization": mlp_normalization,
-        "terminal_hold_policy": replay.metadata.get("terminal_hold_policy"),
-        "actor_rl_success_target": "executed_actions",
-        "actor_rl_failure_target": "none",
-        "actor_rl_objective": "q_plus_success_behavior_cloning/v1",
-        "initialization_mode": args.initialization_mode, "replay_source": "saved",
-        "replay_bundle": replay_source,
-        "steps": args.steps, "reward_contract": replay.metadata["reward_contract"],
-    }, indent=2) + "\n")
+    (output / "training_request.json").write_text(
+        json.dumps(
+            {
+                "phase_contract_version": 2,
+                "training_phase": args.training_phase,
+                "actor_warmup_data_scope": args.actor_warmup_data_scope,
+                "actor_warmup_data": actor_warmup_data,
+                "actor_warmup_target": "executed_actions",
+                "actor_warmup_target_source": args.actor_warmup_target_source,
+                "actor_rl_success_target": "executed_actions",
+                "actor_rl_failure_target": "none",
+                "initialization_mode": args.initialization_mode,
+                "replay_source": "saved",
+                "replay_bundle": replay_source,
+                "steps": args.steps,
+                "reward_contract": replay.metadata["reward_contract"],
+                "target_estimator": replay.metadata.get("target_estimator"),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     if args.initialization_mode == "new":
         stage2 = RLTStage2Run.new(
@@ -512,7 +510,7 @@ def run(args: argparse.Namespace) -> int:
             groot_checkpoint=str(checkpoint),
             groot_checkpoint_fingerprint=checkpoint_fingerprint,
             representation_contract_fingerprint=representation_fingerprint,
-            config=RLTStage2Config(actor_learning_rate=1e-4, mlp_normalization=mlp_normalization),
+            config=RLTStage2Config(mlp_normalization=replay.metadata.get("mlp_normalization")),
             random_seed=args.seed,
             device=args.device,
             dtype=torch.float32,
@@ -529,7 +527,11 @@ def run(args: argparse.Namespace) -> int:
     if actor_warmup_data is not None:
         stage2.learner.configure_actor_warmup_data(actor_warmup_data)
     first_cumulative_step = stage2.learner.completed_critic_updates
-    sampling_seed = args.seed + first_cumulative_step + stage2.learner.completed_actor_warmup_updates
+    sampling_seed = (
+        args.seed
+        + first_cumulative_step
+        + stage2.learner.completed_actor_warmup_updates
+    )
     if sampling_seed >= 2**63 - 4:
         raise ValueError("RLT Stage 2 sampling seed exceeds the supported range")
     replay_root = output / "replay_cache"
@@ -537,7 +539,9 @@ def run(args: argparse.Namespace) -> int:
         replay_root,
         expected_spec_fingerprint=replay.spec_fingerprint,
         reference_seed=replay.metadata["reference_extraction"]["seed"],
-        feature_batch_size=replay.metadata["reference_extraction"]["feature_batch_size"],
+        feature_batch_size=replay.metadata["reference_extraction"][
+            "feature_batch_size"
+        ],
         sampling_seed=sampling_seed,
         batch_size=args.batch_size,
         steps=args.steps,
@@ -579,7 +583,9 @@ def run(args: argparse.Namespace) -> int:
                 dtype=stage2.learner.dtype,
             )
             update = stage2.learner.update_phase(batch)
-            last_critic_loss = None if args.training_phase == "actor_warmup" else update.critic_loss
+            last_critic_loss = (
+                None if args.training_phase == "actor_warmup" else update.critic_loss
+            )
             if update.actor_loss is not None:
                 last_actor_loss = update.actor_loss
             if local_step % args.save_freq == 0 and local_step != args.steps:
@@ -625,7 +631,7 @@ def run(args: argparse.Namespace) -> int:
             "completed_critic_updates": stage2.learner.completed_critic_updates,
             "completed_actor_updates": stage2.learner.completed_actor_updates,
             "training_phase": args.training_phase,
-            "phase_state": stage2.learner.state_dict()["phase_state"],
+            "phase_state": stage2.learner.state_dict()["phase"],
             "percentage": 100.0,
             "actor_loss": last_actor_loss,
             "critic_loss": last_critic_loss,
@@ -650,22 +656,31 @@ def run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--initialization-mode",
-        choices=("new", "resume"),
-        required=True,
-    )
     parser.add_argument("--training-phase", choices=TRAINING_PHASES, required=True)
     parser.add_argument(
         "--actor-warmup-data-scope",
         choices=ACTOR_WARMUP_DATA_SCOPES,
         default="all",
     )
-    parser.add_argument("--replay-bundle", help="Existing bundle supplying immutable replay inputs")
+    parser.add_argument(
+        "--replay-bundle",
+        help="Existing bundle supplying immutable replay inputs",
+    )
+    parser.add_argument(
+        "--actor-warmup-target-source",
+        choices=("human", "successful_execution"),
+        default="human",
+        help="Imitate human actions by default, or explicitly selected successful recorded executions",
+    )
     parser.add_argument(
         "--allow-stale-replay",
         action="store_true",
         help="Allow an explicitly selected replay whose source dataset snapshot changed",
+    )
+    parser.add_argument(
+        "--initialization-mode",
+        choices=("new", "resume"),
+        required=True,
     )
     parser.add_argument("--dataset-root", action="append", required=True)
     parser.add_argument("--groot-checkpoint")

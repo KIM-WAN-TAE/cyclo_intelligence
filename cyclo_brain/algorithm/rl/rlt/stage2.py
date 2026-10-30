@@ -19,6 +19,8 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from cyclo_brain.contracts.rlt import TT_RTC_RETURN_REWARD_CONTRACT
+
 from cyclo_brain.algorithm.common import (
     canonical_json_sha256,
     validate_lowercase_sha256,
@@ -73,11 +75,13 @@ def _actor_warmup_data_record(value: Any) -> dict[str, Any]:
         "eligible_indices_sha256",
     }
     if (not isinstance(value, Mapping) or set(value) not in (required, required | {"target_source"})
-            or ("target_source" in value and value["target_source"] != "human")):
+            or ("target_source" in value and value["target_source"] not in {"human", "successful_execution"})):
         raise ValueError("RLT Actor warmup data provenance is invalid")
     scope = value.get("scope")
     if scope not in {"all", "success_only"}:
         raise ValueError("RLT Actor warmup data scope is invalid")
+    if value.get("target_source") == "successful_execution" and scope != "success_only":
+        raise ValueError("Recorded-execution warmup requires success_only data")
     replay_count = _positive_integer(
         value.get("replay_transition_count"),
         "Actor warmup replay transition count",
@@ -91,7 +95,7 @@ def _actor_warmup_data_record(value: Any) -> dict[str, Any]:
     ):
         raise ValueError("RLT Actor warmup transition counts disagree")
     return {
-        **({"target_source": "human"} if value.get("target_source") == "human" else {}),
+        **({"target_source": value["target_source"]} if "target_source" in value else {}),
         "scope": scope,
         "replay_transition_count": replay_count,
         "eligible_transition_count": eligible_count,
@@ -279,9 +283,9 @@ def _validate_float_tensor(
 class RLTStage2Batch:
     """Precomputed chunk transition from frozen GR00T/RL-token features.
 
-    ``reward`` is the discounted return within the executed chunk and
-    ``bootstrap_discount`` is zero for terminal rows or gamma**duration for a
-    valid next state. Reward construction remains outside this compact core.
+    ``reward`` is a discounted chunk reward or an observed episode return.
+    ``bootstrap_discount`` is zero for direct return targets (including
+    nonterminal observations), otherwise gamma**duration for a valid next state.
     """
 
     spec_fingerprint: str
@@ -294,8 +298,6 @@ class RLTStage2Batch:
     next_z_rl: Tensor | None = None
     next_proprio: Tensor | None = None
     next_reference_actions: Tensor | None = None
-    committed_prefix: Tensor | None = None
-    next_committed_prefix: Tensor | None = None
     # Episode-level provenance is deliberately kept outside the persisted
     # replay tensor contract.  Explicit RL training requires this mask so a
     # successful human intervention remains the Actor's behavior target.
@@ -304,6 +306,8 @@ class RLTStage2Batch:
     imitation_mask: Tensor | None = None
     replay_role: str = "transition"
     mlp_normalization_id: str | None = None
+    reward_contract: str | None = None
+    committed_prefix: Tensor | None = None
 
     def validate(self, spec: RLTStage2Spec, *, actor_only: bool = False) -> None:
         if not actor_only and self.replay_role not in {"transition", "tt_rtc_transition/v1"}:
@@ -345,31 +349,19 @@ class RLTStage2Batch:
             (self.bootstrap_discount > 1.0).any()
         )):
             raise ValueError("RLT Stage 2 bootstrap_discount must be in [0, 1]")
+        if not actor_only and self.reward_contract == TT_RTC_RETURN_REWARD_CONTRACT:
+            if bool((self.bootstrap_discount != 0).any()):
+                raise ValueError("Observed TT-RTC returns must not bootstrap: success would be counted twice")
+            if bool(((self.reward < 0) | (self.reward > 1)).any()):
+                raise ValueError("Observed TT-RTC success returns must be in [0, 1]")
         if self.imitation_mask is not None:
             mask = self.imitation_mask
             if (tuple(mask.shape) != (batch_size, spec.chunk_length) or mask.dtype != torch.bool
                     or mask.device != device or mask.requires_grad):
                 raise ValueError("Actor imitation_mask must be detached bool (B, C)")
-        for value, name in (
-            (self.committed_prefix, "committed_prefix"),
-            (self.next_committed_prefix, "next_committed_prefix"),
-        ):
-            if value is not None:
-                _validate_float_tensor(
-                    value,
-                    name,
-                    (batch_size, 6, spec.action_dim),
-                    dtype=dtype,
-                    device=device,
-                )
-        if (
-            not actor_only
-            and self.replay_role == "tt_rtc_transition/v1"
-            and (self.committed_prefix is None or self.next_committed_prefix is None)
-        ):
-            raise ValueError(
-                "TT-RTC Critic/RL requires current and next committed prefixes"
-            )
+        if self.committed_prefix is not None:
+            _validate_float_tensor(self.committed_prefix, "committed_prefix",
+                                   (batch_size, 6, spec.action_dim), dtype=dtype, device=device)
         if self.replay_role != "transition" and self.imitation_mask is None:
             raise ValueError("TT-RTC Actor replay requires an explicit human imitation mask")
         if self.episode_success is not None and (
@@ -642,80 +634,22 @@ class RLTStage2Learner:
         proprio: Tensor,
         reference: Tensor,
         generator: torch.Generator,
-        committed_prefix: Tensor | None = None,
     ) -> Tensor:
         mean = self.actor(z_rl, proprio, reference)
-        sampled = mean + self.actor.fixed_standard_deviation.to(mean) * self._noise(
+        return mean + self.actor.fixed_standard_deviation.to(mean) * self._noise(
             tuple(mean.shape), generator
         )
-        return self._apply_mlp_action_policy(sampled, committed_prefix)
-
-    def _validate_batch_normalization(
-        self,
-        batch: RLTStage2Batch,
-        *,
-        require_policy_context: bool,
-    ) -> None:
-        expected = (self.config.mlp_normalization or {}).get("fingerprint")
-        if batch.mlp_normalization_id != expected:
-            raise ValueError("RLT batch MLP normalization does not match the bundle")
-        if expected is not None and require_policy_context and (
-            batch.committed_prefix is None or batch.next_committed_prefix is None
-        ):
-            raise ValueError(
-                "MLP Critic/RL requires current and next committed prefixes"
-            )
-
-    def _active_action_indices(self) -> list[int] | None:
-        if self.config.mlp_normalization is None:
-            return None
-        from .normalization import active_joint_indices
-
-        return active_joint_indices(self.config.mlp_normalization)
-
-    def _apply_mlp_action_policy(
-        self,
-        actions: Tensor,
-        committed_prefix: Tensor | None,
-    ) -> Tensor:
-        normalization = self.config.mlp_normalization
-        if normalization is None:
-            return actions
-        if committed_prefix is None:
-            raise ValueError("MLP action policy requires a committed prefix")
-        hold_indices = tuple(normalization["hold_indices"])
-        result = actions.clone()
-        result[..., hold_indices] = committed_prefix[:, -1, hold_indices].unsqueeze(1)
-        lower = torch.as_tensor(
-            normalization["action"]["lower"], device=actions.device, dtype=actions.dtype
-        )
-        upper = torch.as_tensor(
-            normalization["action"]["upper"], device=actions.device, dtype=actions.dtype
-        )
-        for encoded_index, physical_value in normalization["fixed_actions"].items():
-            index = int(encoded_index)
-            result[..., index] = (
-                2.0 * (float(physical_value) - lower[index])
-                / (upper[index] - lower[index])
-                - 1.0
-            )
-        return result
-
-    def _constraint_error(self, prediction: Tensor, target: Tensor) -> Tensor:
-        indices = self._active_action_indices()
-        if indices is None:
-            return (prediction - target).square()
-        return (prediction[..., indices] - target[..., indices]).square()
 
     @torch.no_grad()
     def bellman_target(self, batch: RLTStage2Batch) -> Tensor:
         batch.validate(self.spec)
+        if batch.reward_contract == TT_RTC_RETURN_REWARD_CONTRACT:
+            return batch.reward.clone()
         next_actions = self._sample_actor(
             batch.next_z_rl,
             batch.next_proprio,
             batch.next_reference_actions,
             self.target_generator,
-            batch.next_committed_prefix,
         )
         q1, q2 = self.critic_target(
             batch.next_z_rl, batch.next_proprio, next_actions
@@ -816,8 +750,16 @@ class RLTStage2Learner:
         if batch.z_rl.device != self.device or batch.z_rl.dtype != self.dtype:
             raise ValueError("RLT Stage 2 batch and learner must share dtype/device")
         self.actor_optimizer.zero_grad(set_to_none=True)
-        self._validate_batch_normalization(batch, require_policy_context=False)
+        expected_norm = (self.config.mlp_normalization or {}).get("fingerprint")
+        if batch.mlp_normalization_id != expected_norm:
+            raise ValueError("Actor batch MLP normalization does not match the bundle")
         prediction = self.actor(batch.z_rl, batch.proprio, batch.reference_actions)
+        supervision_mask = batch.imitation_mask
+        if (self.actor_warmup_data or {}).get("target_source") == "successful_execution":
+            if batch.episode_success is None or not bool(batch.episode_success.all()):
+                raise ValueError("Recorded-execution Actor warmup accepts successful episodes only")
+            # This is a supervision choice, not a change to recorded human/VLA provenance.
+            supervision_mask = torch.ones(prediction.shape[:2], dtype=torch.bool, device=prediction.device)
         # The frozen VLA reference is an Actor input, not the behavior-cloning
         # label.  In intervention replay the recorded executed chunk contains
         # the human correction, so warm-up must imitate that stored behavior.
@@ -827,15 +769,15 @@ class RLTStage2Learner:
             from .normalization import active_joint_indices
             indices = active_joint_indices(self.config.mlp_normalization)
             error = (prediction[..., indices] - batch.executed_actions[..., indices]).square()
-            mask = (batch.imitation_mask if batch.imitation_mask is not None else
+            mask = (supervision_mask if supervision_mask is not None else
                     torch.ones(error.shape[:2], dtype=torch.bool, device=error.device))
             if not bool(mask.any()):
                 raise ValueError("Actor warmup batch contains no supervised targets")
             loss = error.masked_fill(~mask[..., None], 0).sum() / (mask.sum() * len(indices))
-        elif batch.imitation_mask is None:
+        elif supervision_mask is None:
             loss = nn.functional.mse_loss(prediction, batch.executed_actions)
         else:
-            mask = batch.imitation_mask[:, :, None]
+            mask = supervision_mask[:, :, None]
             if not bool(mask.any()):
                 raise ValueError("Actor warmup batch contains no human action targets")
             error = (prediction - batch.executed_actions).square()
@@ -861,12 +803,18 @@ class RLTStage2Learner:
         A single caller must serialize these methods. Keep the batch tensors
         unchanged until finish_update(); no autograd graph spans this boundary.
         """
+        if self.config.mlp_normalization is not None:
+            if batch.reward_contract != TT_RTC_RETURN_REWARD_CONTRACT:
+                raise ValueError("MLP-normalized Critic/RL requires observed all-interval TT-RTC returns")
+            if batch.mlp_normalization_id != self.config.mlp_normalization['fingerprint']:
+                raise ValueError("Critic batch MLP normalization does not match the bundle")
+            if self.training_phase == "rl" and batch.committed_prefix is None:
+                raise ValueError("Normalized RL requires the recorded six-action prefix")
         if self.training_phase == "actor_warmup":
             raise ValueError("Critic updates are disabled during Actor warmup")
         if self.update_pending:
             raise RuntimeError("Finish the pending RLT update before starting another")
         batch.validate(self.spec)
-        self._validate_batch_normalization(batch, require_policy_context=True)
         if batch.z_rl.device != self.device or batch.z_rl.dtype != self.dtype:
             raise ValueError("RLT Stage 2 batch and learner must share dtype/device")
         target = self.bellman_target(batch)
@@ -929,34 +877,43 @@ class RLTStage2Learner:
                     batch.proprio,
                     actor_reference,
                 )
-                sampled = self._apply_mlp_action_policy(
+                sampled = (
                     action_mean
                     + self.actor.fixed_standard_deviation.to(action_mean)
-                    * self._noise(tuple(action_mean.shape), self.actor_generator),
-                    batch.committed_prefix,
+                    * self._noise(tuple(action_mean.shape), self.actor_generator)
                 )
-                policy_q = self.critic.q1(batch.z_rl, batch.proprio, sampled)
+                if self.config.mlp_normalization is not None:
+                    sampled = self._normalized_fixed_actions(sampled, batch.committed_prefix)
+                # A single critic's optimistic extrapolation must not alone
+                # reward Actor actions outside the recorded behavior support.
+                q1, q2 = self.critic(batch.z_rl, batch.proprio, sampled)
+                if not bool(torch.isfinite(q1).all() & torch.isfinite(q2).all()):
+                    raise FloatingPointError(
+                        'RLT Stage 2 actor loss has non-finite critic inputs before optimizer step'
+                    )
+                policy_q = torch.minimum(q1, q2)
+                if self.config.mlp_normalization is not None:
+                    policy_q = policy_q.clamp(0, 1)
                 negative_q = -policy_q.mean()
                 if batch.episode_success is None:
                     # Backward-compatible legacy RL checkpoints have no signed
                     # episode provenance and retain their original objective.
-                    constraint_error = self._constraint_error(
-                        sampled, batch.reference_actions
-                    )
+                    constraint_error = (sampled - batch.reference_actions).square()
                 else:
                     success = batch.episode_success[:, None, None]
                     # On successful intervention data, VLA reference is an
                     # input only.  The deterministic Actor mean must imitate
                     # the recorded human execution, exactly as in warmup.
-                    human_error = self._constraint_error(
-                        action_mean, batch.executed_actions
-                    )
+                    human_error = (action_mean - batch.executed_actions).square()
                     # Failed episodes remain in Q learning, but their VLA
                     # references must not pull the Actor toward failed behavior.
                     # Keep the existing full-batch reduction and success scale.
                     constraint_error = torch.where(
                         success, human_error, torch.zeros_like(human_error)
                     )
+                if self.config.mlp_normalization is not None:
+                    from .normalization import active_joint_indices
+                    constraint_error = constraint_error[..., active_joint_indices(self.config.mlp_normalization)]
                 reference_constraint = constraint_error.sum(dim=(1, 2)).mean()
                 actor_loss = (
                     negative_q
@@ -996,6 +953,21 @@ class RLTStage2Learner:
         self._pending_update = None
         return result
 
+    def _normalized_fixed_actions(self, actions: Tensor, prefix: Tensor | None) -> Tensor:
+        """Match the saved normalized runtime's held-arm/fixed-gripper policy."""
+        if prefix is None:
+            raise ValueError("Normalized RL requires the recorded six-action prefix")
+        config = self.config.mlp_normalization
+        result = actions.clone()
+        held = config['hold_indices']
+        result[..., held] = prefix[:, -1, held][:, None, :]
+        lower = actions.new_tensor(config['action']['lower'])
+        upper = actions.new_tensor(config['action']['upper'])
+        for key, value in config['fixed_actions'].items():
+            i = int(key)
+            result[..., i] = 2 * (value - lower[i]) / (upper[i] - lower[i]) - 1
+        return result
+
     def _contract(self) -> dict[str, Any]:
         return {
             "spec": asdict(self.spec),
@@ -1011,7 +983,6 @@ class RLTStage2Learner:
         if self.update_pending:
             raise RuntimeError("Finish the pending RLT update before saving")
         phase_state = {
-            "version": 1,
             "training_phase": self.training_phase,
             "completed_phases": list(self.completed_phases),
             "actor_warmup_updates": self.completed_actor_warmup_updates,
@@ -1030,7 +1001,7 @@ class RLTStage2Learner:
                 "critic_optimizer": self.critic_optimizer.state_dict(),
                 "completed_critic_updates": self.completed_critic_updates,
                 "completed_actor_updates": self.completed_actor_updates,
-                "phase_state": phase_state,
+                "phase": phase_state,
                 "target_generator": self.target_generator.get_state(),
                 "actor_generator": self.actor_generator.get_state(),
                 "dropout_generator": self.dropout_generator.get_state(),
@@ -1050,34 +1021,43 @@ class RLTStage2Learner:
             "critic_optimizer",
             "completed_critic_updates",
             "completed_actor_updates",
+            "phase",
             "target_generator",
             "actor_generator",
             "dropout_generator",
         }
         if (
             not isinstance(state, Mapping)
-            or set(state) not in (required, required | {"phase_state"})
+            or set(state) != required
             or state.get("format") != _LEARNER_STATE_FORMAT
             or state.get("contract") != self._contract()
         ):
             raise ValueError("RLT Stage 2 learner checkpoint contract disagrees")
         critic_updates = state.get("completed_critic_updates")
         actor_updates = state.get("completed_actor_updates")
-        phase = state.get("phase_state", {
-            "version": 1, "training_phase": "legacy_rl", "completed_phases": [],
-            "actor_warmup_updates": 0, "critic_warmup_updates": 0,
-        })
-        phase_fields = {"version", "training_phase", "completed_phases",
-                        "actor_warmup_updates", "critic_warmup_updates"}
-        if (not isinstance(phase, Mapping)
+        phase = state.get("phase")
+        phase_fields = {
+            "training_phase",
+            "completed_phases",
+            "actor_warmup_updates",
+            "critic_warmup_updates",
+        }
+        if (
+            not isinstance(phase, Mapping)
             or set(phase) not in (phase_fields, phase_fields | {"actor_warmup_data"})
-            or type(phase.get("version")) is not int or phase["version"] != 1
-            or phase.get("training_phase") not in {"legacy_rl", "actor_warmup", "critic_warmup", "rl"}
+            or phase.get("training_phase")
+            not in {"legacy_rl", "actor_warmup", "critic_warmup", "rl"}
             or not isinstance(phase.get("completed_phases"), list)
-            or any(p not in {"actor_warmup", "critic_warmup", "rl"} for p in phase["completed_phases"])
-            or any(type(phase.get(k)) is not int or phase[k] < 0
-                   for k in ("actor_warmup_updates", "critic_warmup_updates"))):
-            raise ValueError("RLT phase checkpoint is invalid")
+            or any(
+                value not in {"actor_warmup", "critic_warmup", "rl"}
+                for value in phase["completed_phases"]
+            )
+            or any(
+                type(phase.get(name)) is not int or phase[name] < 0
+                for name in ("actor_warmup_updates", "critic_warmup_updates")
+            )
+        ):
+            raise ValueError("RLT Stage 2 checkpoint phase state disagrees")
         actor_warmup_data = (
             _actor_warmup_data_record(phase["actor_warmup_data"])
             if "actor_warmup_data" in phase
@@ -1085,17 +1065,26 @@ class RLTStage2Learner:
         )
         actor_warmup = phase["actor_warmup_updates"]
         critic_warmup = phase["critic_warmup_updates"]
-        if (len(set(phase["completed_phases"])) != len(phase["completed_phases"])
-            or ("actor_warmup" in phase["completed_phases"] and actor_warmup == 0)
-            or ("critic_warmup" in phase["completed_phases"] and critic_warmup == 0)):
-            raise ValueError("RLT phase completion counters disagree")
         if (
-            isinstance(critic_updates, bool)
+            len(set(phase["completed_phases"]))
+            != len(phase["completed_phases"])
+            or (
+                "actor_warmup" in phase["completed_phases"]
+                and actor_warmup == 0
+            )
+            or (
+                "critic_warmup" in phase["completed_phases"]
+                and critic_warmup == 0
+            )
+            or isinstance(critic_updates, bool)
             or not isinstance(critic_updates, int)
             or critic_updates < 0
             or critic_warmup > critic_updates
             or type(actor_updates) is not int
-            or actor_updates != actor_warmup + (critic_updates - critic_warmup) // self.config.critic_updates_per_actor
+            or actor_updates
+            != actor_warmup
+            + (critic_updates - critic_warmup)
+            // self.config.critic_updates_per_actor
         ):
             raise ValueError("RLT Stage 2 checkpoint update counters disagree")
         try:
@@ -1144,5 +1133,6 @@ __all__ = [
     "RLTStage2Spec",
     "RLTStage2TwinCritic",
     "RLTStage2Update",
+    "stage2_config_payload",
     "stage2_spec_fingerprint",
 ]

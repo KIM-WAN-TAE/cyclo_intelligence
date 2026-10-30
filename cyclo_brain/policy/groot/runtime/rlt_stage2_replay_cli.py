@@ -34,6 +34,7 @@ from cyclo_brain.algorithm.rl.rlt import (
     load_frozen_rl_token_encoder,
 )
 from cyclo_brain.model.common import RLT_ACTION_HORIZON
+from cyclo_brain.contracts.rlt import TT_RTC_RETURN_CACHE_SUBDIR
 
 from .rlt_cli_common import json_line, positive_int, resolved_directory
 from .rlt_provenance import (
@@ -53,7 +54,7 @@ from .rlt_stage2_dataset import (
 _REPLAY_RELATIVE_PATHS = {
     "legacy": Path("rlt/replay_cache"),
     "tt_rtc_actor": Path("rlt/tt_rtc_actor_v1/replay_cache"),
-    "tt_rtc_rl": Path("rlt/tt_rtc_transition_v1/replay_cache"),
+    "tt_rtc_rl": Path("rlt") / TT_RTC_RETURN_CACHE_SUBDIR / "replay_cache",
 }
 
 
@@ -207,7 +208,16 @@ def run(args: argparse.Namespace) -> int:
     extractor = None
     prepared: list[tuple[Path | None, Path, Any]] = []
     try:
-        if any(not target.exists() for target in targets):
+        needs_extraction = any(
+            not target.exists() and (
+                args.replay_mode == "legacy" or not (
+                    (dataset / "rlt/tt_rtc_actor_v1/replay_cache").is_dir()
+                    or (args.replay_mode == "tt_rtc_rl" and
+                        (dataset / "rlt/tt_rtc_transition_v1/replay_cache").is_dir())
+                )
+            ) for dataset, target in zip(datasets, targets, strict=True)
+        )
+        if needs_extraction:
             policy = Gr00tPolicy(
                 embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
                 model_path=str(checkpoint),
@@ -238,8 +248,6 @@ def run(args: argparse.Namespace) -> int:
                         )
                     prepared.append((None, target, replay))
                     continue
-                if extractor is None:
-                    raise RuntimeError("GR00T replay extractor was not initialized")
                 source = open_rlt_stage2_source(
                     dataset,
                     expected_fps=config.expected_fps,
@@ -264,6 +272,8 @@ def run(args: argparse.Namespace) -> int:
                     started=started,
                 )
                 if args.replay_mode == "legacy":
+                    if extractor is None:
+                        raise RuntimeError("GR00T replay extractor was not initialized")
                     replay = materialize_rlt_stage2_replay(
                         [source],
                         extractor=extractor,
@@ -281,12 +291,20 @@ def run(args: argparse.Namespace) -> int:
                     )
 
                     actor_target = dataset / "rlt/tt_rtc_actor_v1/replay_cache"
-                    if actor_target.is_dir():
+                    legacy_target = dataset / "rlt/tt_rtc_transition_v1/replay_cache"
+                    saved_target = actor_target if actor_target.is_dir() else (
+                        legacy_target if args.replay_mode == "tt_rtc_rl" else actor_target
+                    )
+                    if saved_target.is_dir():
                         actor_replay = RLTStage2FeatureReplay.load(
-                            actor_target,
+                            saved_target,
                             expected_spec=spec,
                         )
+                        from .rlt_data_validation import verify_snapshots
+                        verify_snapshots(actor_replay)
                     else:
+                        if extractor is None:
+                            raise RuntimeError("GR00T replay extractor was not initialized")
                         actor_target.parent.mkdir(parents=True, exist_ok=True)
                         with tempfile.TemporaryDirectory(
                             prefix=f".actor-{args.job_id[:12]}-",

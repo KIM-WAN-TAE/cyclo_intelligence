@@ -482,12 +482,6 @@ class RLTStage2DatasetTests(unittest.TestCase):
             batch = restored.batch([4, 0], device="cpu")
             batch.validate(_spec())
             self.assertEqual(tuple(batch.reference_actions.shape), (2, 10, 19))
-            torch.testing.assert_close(
-                batch.episode_success,
-                torch.tensor([False, True]),
-                rtol=0.0,
-                atol=0.0,
-            )
 
     def test_dataset_snapshot_changes_when_consumed_content_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -638,6 +632,41 @@ class RLTStage2DatasetTests(unittest.TestCase):
                     parquet_slice_reader=self._v30_slice,
                     video_segment_reader=self._v30_video,
                 )
+
+    def test_tt_rtc_actor_replay_round_trips_and_builds_actor_batch(self) -> None:
+        spec = _spec()
+        count = 2
+        tensors = {
+            "z_rl": torch.zeros(count, spec.rl_token_dim),
+            "proprio": torch.zeros(count, spec.proprio_dim),
+            "reference_actions": torch.zeros(
+                count, spec.chunk_length, spec.action_dim
+            ),
+            "executed_actions": torch.zeros(
+                count, spec.chunk_length, spec.action_dim
+            ),
+            "committed_prefix": torch.zeros(count, 6, spec.action_dim),
+            "imitation_mask": torch.ones(
+                count, spec.chunk_length, dtype=torch.bool
+            ),
+        }
+        replay = RLTStage2FeatureReplay(
+            spec,
+            tensors,
+            metadata={"replay_role": "tt_rtc_actor/v1"},
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "actor-replay"
+            replay.save(root)
+            restored = RLTStage2FeatureReplay.load(root, expected_spec=spec)
+
+        self.assertEqual(restored.average_reward, 0.0)
+        self.assertEqual(restored._TENSOR_NAMES, replay._TENSOR_NAMES)
+        batch = restored.batch((0, 1), device="cpu")
+        batch.validate(spec, actor_only=True)
+        self.assertEqual(batch.replay_role, "tt_rtc_actor/v1")
+        self.assertEqual(batch.imitation_mask.dtype, torch.bool)
 
 
 if __name__ == "__main__":

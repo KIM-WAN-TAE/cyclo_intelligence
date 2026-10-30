@@ -27,6 +27,18 @@ from supervisor_api import rlt_stage2_service as _stage2
 
 
 _REPLAY_MANIFEST_FORMAT = "cyclo.groot.rlt.stage2_feature_replay_manifest/v1"
+_REPLAY_RELATIVE_PATHS = {
+    "legacy": Path("rlt/replay_cache"),
+    "tt_rtc_actor": Path("rlt/tt_rtc_actor_v1/replay_cache"),
+    "tt_rtc_rl": Path("rlt/tt_rtc_return_v1/replay_cache"),
+}
+
+
+def _replay_relative(replay_mode: str) -> Path:
+    try:
+        return _REPLAY_RELATIVE_PATHS[replay_mode]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported RLT replay mode: {replay_mode}") from exc
 
 
 class RLTStage2ReplayPrepareRequest(BaseModel):
@@ -40,12 +52,19 @@ class RLTStage2ReplayPrepareRequest(BaseModel):
     replay_mode: Literal["legacy", "tt_rtc_actor", "tt_rtc_rl"] = "legacy"
 
     @model_validator(mode="after")
-    def validate_sources(self):
-        if self.rlt_bundle_path:
-            if self.groot_checkpoint or self.rl_token_encoder_path:
-                raise ValueError("Select a Resume bundle or GR00T/encoder pair, not both")
-        elif not self.groot_checkpoint or not self.rl_token_encoder_path:
-            raise ValueError("GR00T checkpoint and RL Token encoder are required")
+    def validate_frozen_source(self):
+        bundle = self.rlt_bundle_path.strip()
+        checkpoint = self.groot_checkpoint.strip()
+        encoder = self.rl_token_encoder_path.strip()
+        if bundle:
+            if checkpoint or encoder:
+                raise ValueError(
+                    "Use either rlt_bundle_path or the GR00T/encoder source pair"
+                )
+        elif not checkpoint or not encoder:
+            raise ValueError(
+                "Replay preparation requires rlt_bundle_path or both frozen sources"
+            )
         return self
 
 
@@ -59,14 +78,14 @@ class RLTStage2ReplayStatus(BaseModel):
     phase: str = "idle"
     percentage: float = 0.0
     job_id: str = ""
+    replay_mode: str = "legacy"
     dataset_paths: list[str] = Field(default_factory=list)
     resolved_dataset_paths: list[str] = Field(default_factory=list)
     groot_checkpoint: str = ""
     rl_token_encoder_path: str = ""
+    rlt_bundle_path: str = ""
     replay_paths: list[str] = Field(default_factory=list)
     feature_batch_size: int = 0
-    replay_mode: str = "legacy"
-    rlt_bundle_path: str = ""
     completed_datasets: int = 0
     total_datasets: int = 0
     completed_features: int = 0
@@ -108,26 +127,10 @@ class _ReplayJob:
     log_tail: list[str] = field(default_factory=list)
 
 
-def _replay_relative(mode):
-    return {"legacy": "rlt/replay_cache", "tt_rtc_actor": "rlt/tt_rtc_actor_hold_v1/replay_cache",
-            "tt_rtc_rl": "rlt/tt_rtc_transition_v1/replay_cache"}[mode]
-
-
-def _resolve_frozen_sources(request):
-    if request.rlt_bundle_path:
-        bundle = _stage2._resolve_resume_bundle(request.rlt_bundle_path)
-        manifest = _stage2._read_json(bundle / "manifest.json", label="RLT bundle")
-        checkpoint = _stage2._resolve_groot_checkpoint(manifest["source"]["groot_checkpoint"])
-        return checkpoint, bundle / "artifacts/rl_token_encoder.pt", str(bundle)
-    checkpoint = _stage2._resolve_groot_checkpoint(request.groot_checkpoint)
-    return checkpoint, _stage2._resolve_stage1_encoder(request.rl_token_encoder_path, checkpoint), ""
-
-
 def _runtime_readiness() -> tuple[bool, str]:
     required = (
         _stage2.RLT_STAGE2_RUNTIME_ROOT / "rlt_stage2_replay_cli.py",
         _stage2.RLT_STAGE2_RUNTIME_ROOT / "rlt_stage2_dataset.py",
-        _stage2.RLT_STAGE2_RUNTIME_ROOT / "rlt_tt_rtc_transition_replay.py",
     )
     missing = [path.name for path in required if path.is_symlink() or not path.is_file()]
     if missing:
@@ -248,9 +251,9 @@ class RLTStage2ReplaySupervisor:
             "--rl-token-encoder", job.rl_token_encoder_path,
             "--job-id", job.job_id,
             "--feature-batch-size", str(job.feature_batch_size),
+            "--replay-mode", job.replay_mode,
             "--device", "cuda",
         ))
-        command.extend(("--replay-mode", job.replay_mode))
         return command
 
     def _status(self, job: _ReplayJob | None) -> RLTStage2ReplayStatus:
@@ -267,14 +270,14 @@ class RLTStage2ReplaySupervisor:
             phase=job.phase,
             percentage=job.percentage,
             job_id=job.job_id,
+            replay_mode=job.replay_mode,
             dataset_paths=list(job.dataset_paths),
             resolved_dataset_paths=list(job.resolved_dataset_paths),
             groot_checkpoint=job.groot_checkpoint,
             rl_token_encoder_path=job.rl_token_encoder_path,
+            rlt_bundle_path=job.rlt_bundle_path,
             replay_paths=list(job.replay_paths),
             feature_batch_size=job.feature_batch_size,
-            replay_mode=job.replay_mode,
-            rlt_bundle_path=job.rlt_bundle_path,
             completed_datasets=job.completed_datasets,
             total_datasets=len(job.resolved_dataset_paths),
             completed_features=job.completed_features,
@@ -338,8 +341,10 @@ class RLTStage2ReplaySupervisor:
 
     @staticmethod
     def _verification_error(job: _ReplayJob) -> str:
-        relative = _replay_relative(job.replay_mode)
-        expected = [Path(path) / relative for path in job.resolved_dataset_paths]
+        expected = [
+            Path(path) / _replay_relative(job.replay_mode)
+            for path in job.resolved_dataset_paths
+        ]
         if [os.path.normpath(path) for path in job.replay_paths] != [
             os.path.normpath(str(path)) for path in expected
         ]:
@@ -356,10 +361,7 @@ class RLTStage2ReplaySupervisor:
             ):
                 return f"prepared replay artifacts are missing or unsafe: {replay_root}"
             try:
-                manifest = _stage2._read_replay_json(
-                    manifest_path,
-                    label="prepared replay",
-                )
+                manifest = _stage2._read_json(manifest_path, label="prepared replay")
             except HTTPException as error:
                 return str(error.detail)
             metadata = manifest.get("metadata")
@@ -432,9 +434,7 @@ class RLTStage2ReplaySupervisor:
                 job.percentage = 100.0
                 job.completed_datasets = len(job.resolved_dataset_paths)
                 job.eta_seconds = 0.0
-                job.message = ("TT-RTC Critic/RL replay preparation completed" if job.replay_mode == "tt_rtc_rl"
-                               else "TT-RTC Actor replay preparation completed" if job.replay_mode == "tt_rtc_actor"
-                               else "Stage 2 replay preparation completed")
+                job.message = "Stage 2 replay preparation completed"
             else:
                 job.status = "failed"
                 job.phase = "error"
@@ -461,10 +461,28 @@ class RLTStage2ReplaySupervisor:
             self._starting = True
         try:
             datasets = _stage2._resolve_datasets(request.dataset_paths)
-            checkpoint, encoder, bundle_path = _resolve_frozen_sources(request)
+            bundle_path = ""
+            if request.rlt_bundle_path.strip():
+                bundle = _stage2._resolve_resume_bundle(request.rlt_bundle_path)
+                manifest = _stage2._read_json(
+                    bundle / "manifest.json",
+                    label="RLT Stage 2 manifest",
+                )
+                checkpoint = _stage2._resolve_groot_checkpoint(
+                    manifest["source"]["groot_checkpoint"]
+                )
+                encoder = bundle / "artifacts" / "rl_token_encoder.pt"
+                bundle_path = str(bundle)
+            else:
+                checkpoint = _stage2._resolve_groot_checkpoint(
+                    request.groot_checkpoint
+                )
+                encoder = _stage2._resolve_stage1_encoder(
+                    request.rl_token_encoder_path,
+                    checkpoint,
+                )
             for dataset in datasets:
-                relative = _replay_relative(request.replay_mode)
-                replay = dataset / relative
+                replay = dataset / _replay_relative(request.replay_mode)
                 if replay.is_symlink() or (replay.exists() and not replay.is_dir()):
                     raise HTTPException(
                         409,
@@ -483,10 +501,10 @@ class RLTStage2ReplaySupervisor:
             resolved_dataset_paths=[str(path) for path in datasets],
             groot_checkpoint=str(checkpoint),
             rl_token_encoder_path=str(encoder),
-            feature_batch_size=1 if request.replay_mode != "legacy" else request.feature_batch_size,
+            feature_batch_size=request.feature_batch_size,
+            log_path=str(_stage2.RLT_STAGE2_LOG_ROOT / f"replay_{job_id}.log"),
             replay_mode=request.replay_mode,
             rlt_bundle_path=bundle_path,
-            log_path=str(_stage2.RLT_STAGE2_LOG_ROOT / f"replay_{job_id}.log"),
         )
         try:
             job.process = subprocess.Popen(

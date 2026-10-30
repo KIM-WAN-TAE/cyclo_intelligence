@@ -1,6 +1,15 @@
 import { getPolicyBackendReadiness } from './usePolicyBackendStatus';
 
 describe('getPolicyBackendReadiness', () => {
+  it.each(['starting', 'unhealthy'])('waits for Docker health when processes are up (%s)', (health) => {
+    const readiness = getPolicyBackendReadiness({
+      image_pulled: true, image_status: 'current', container_state: 'running',
+      health_status: health,
+      services: [{ name: 'main-runtime', state: 'up' }, { name: 'engine-process', state: 'up' }],
+    });
+    expect(readiness.ready).toBe(false);
+    expect(readiness.state).toBe('warming');
+  });
   it('blocks inference start when the backend container image is stale', () => {
     const readiness = getPolicyBackendReadiness({
       image_pulled: true,

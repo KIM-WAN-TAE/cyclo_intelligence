@@ -15,9 +15,8 @@ from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.policy.gr00t_policy import Gr00tPolicy
 
 from runtime.inference_engine import (
-    GR00TInference,
-    TT_RTC_TRT_ENGINE_NAME,
-    build_trt_engine,
+    GR00TInference, build_trt_engine,
+    TT_RTC_TRT_ENGINE_NAME, LEGACY_TT_RTC_TRT_ENGINE_NAME,
 )
 
 
@@ -91,10 +90,13 @@ def main() -> int:
     )
     args = _parse_args()
     args.model_path = os.path.normpath(args.model_path)
-    engine_path = os.path.normpath(args.engine_path or (
-        os.path.join(args.model_path, TT_RTC_TRT_ENGINE_NAME)
-        if args.action_request_mode == "tt_rtc" else _default_engine_path(args.model_path)
-    ))
+    default_engine = _default_engine_path(args.model_path)
+    if args.action_request_mode == "tt_rtc":
+        default_engine = os.path.join(args.model_path, TT_RTC_TRT_ENGINE_NAME)
+        legacy_engine = os.path.join(args.model_path, LEGACY_TT_RTC_TRT_ENGINE_NAME)
+        if not os.path.exists(default_engine) and os.path.exists(legacy_engine):
+            default_engine = legacy_engine
+    engine_path = os.path.normpath(args.engine_path or default_engine)
     if args.action_request_mode == "tt_rtc" and engine_path == _default_engine_path(args.model_path):
         raise ValueError("TT-RTC must not overwrite the standard TensorRT engine")
     started_at = time.time()
@@ -117,6 +119,8 @@ def main() -> int:
     try:
         LOGGER.info("Loading GR00T policy from: %s", args.model_path)
         inference._sync_hf_token_for_gated_backbones()
+        from runtime.processor_compat import install_full_frame_processor_compat
+        install_full_frame_processor_compat(args.model_path)
         inference.policy = Gr00tPolicy(
             embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
             model_path=args.model_path,
@@ -140,7 +144,6 @@ def main() -> int:
             engine_path,
             workspace_mb=args.workspace_mb,
             tt_rtc_capability=capability,
-            release_model_after_export=True,
         )
         if not os.path.exists(engine_path) or os.path.getsize(engine_path) <= 0:
             raise RuntimeError(

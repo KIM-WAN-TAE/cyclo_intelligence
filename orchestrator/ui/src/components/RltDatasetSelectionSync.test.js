@@ -4,7 +4,8 @@ import '@testing-library/jest-dom';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import ConnectedRltDatasetSelectionSync, { RltDatasetSelectionSync } from './RltDatasetSelectionSync';
-import tasks, { setInferenceTaskInfo } from '../features/tasks/taskSlice';
+import tasks, { setInferenceTaskInfo, setInferenceStatus } from '../features/tasks/taskSlice';
+import { InferencePhase } from '../constants/taskPhases';
 import offlineRL, { setOfflineRLDatasetSelections } from '../features/offlineRL/offlineRLSlice';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 
@@ -65,6 +66,9 @@ test('connected checkbox selections sync without toggling Async RL, after explic
     expect(screen.getByRole('status')).toHaveTextContent('select an RLT Bundle Path');
     expect(callService).not.toHaveBeenCalled();
     await act(async () => store.dispatch(setInferenceTaskInfo({ rltBundlePath: '/bundle' })));
+    expect(screen.getByRole('status')).toHaveTextContent('load GR00T');
+    expect(callService).not.toHaveBeenCalled();
+    await act(async () => store.dispatch(setInferenceStatus({ inferencePhase: InferencePhase.INFERENCING })));
     expect(state.selected_paths).toEqual(['/a']);
     await act(async () => {
       store.dispatch(setOfflineRLDatasetSelections([{ path: '/a' }, { path: '/b' }]));
@@ -80,6 +84,31 @@ test('connected checkbox selections sync without toggling Async RL, after explic
     const count = callService.mock.calls.length;
     await act(async () => jest.advanceTimersByTime(2000));
     expect(callService).toHaveBeenCalledTimes(count);
+  } finally { view.unmount(); jest.useRealTimers(); }
+});
+
+test('connected polling waits through READY, LOADING and SYNCING, and stops after unload', async () => {
+  jest.useFakeTimers();
+  const callService = jest.fn().mockResolvedValue({ success: true,
+    message: JSON.stringify({ selected_paths: [], replay_source: { transitions: 0 } }) });
+  useRosServiceCaller.mockReturnValue({ callService });
+  const store = configureStore({ reducer: { tasks, offlineRL } });
+  store.dispatch(setInferenceTaskInfo({ serviceType: 'groot', policyType: 'n17',
+    rltEnabled: true, rltBundlePath: '/bundle' }));
+  const view = render(<Provider store={store}><ConnectedRltDatasetSelectionSync /></Provider>);
+  try {
+    for (const inferencePhase of [InferencePhase.READY, InferencePhase.LOADING, InferencePhase.SYNCING]) {
+      await act(async () => store.dispatch(setInferenceStatus({ inferencePhase })));
+      await act(async () => jest.advanceTimersByTime(3000));
+      expect(callService).not.toHaveBeenCalled();
+    }
+    await act(async () => store.dispatch(setInferenceStatus({ inferencePhase: InferencePhase.INFERENCING })));
+    expect(callService).toHaveBeenCalledTimes(1);
+    await act(async () => store.dispatch(setInferenceStatus({ inferencePhase: InferencePhase.READY })));
+    await act(async () => jest.advanceTimersByTime(3000));
+    expect(callService).toHaveBeenCalledTimes(1);
+    await act(async () => store.dispatch(setInferenceStatus({ inferencePhase: InferencePhase.PAUSED })));
+    expect(callService).toHaveBeenCalledTimes(2);
   } finally { view.unmount(); jest.useRealTimers(); }
 });
 

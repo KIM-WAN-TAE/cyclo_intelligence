@@ -15,7 +15,6 @@ import taskReducer, {
   InferenceRecordingUiPhase,
   setInferenceRecordingUiPhase,
   setInferenceStatus,
-  setInferenceTaskInfo,
   setRecordStatus,
 } from '../features/tasks/taskSlice';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
@@ -65,8 +64,12 @@ const renderControls = ({
   onEpisodeSaved = null,
   onEpisodeCancelled = null,
   recordingTags = [],
+  actionRequestMode = 'async',
+  actionPolicyMode = 'base',
+  serviceType = 'lerobot',
+  policyType = 'act',
   partialRecordMode = false,
-  showIndependentInterventionRecord = true,
+  mlpActivationSequence = 0,
 } = {}) => {
   useRosServiceCaller.mockReturnValue({ sendRecordCommand });
   const initialTasks = taskReducer(undefined, { type: '@@INIT' });
@@ -80,6 +83,10 @@ const renderControls = ({
           ...initialTasks.inferenceTaskInfo,
           inferenceMode,
           recordInferenceMode,
+          actionRequestMode,
+          actionPolicyMode,
+          serviceType,
+          policyType,
         },
         inferenceStatus: {
           ...initialTasks.inferenceStatus,
@@ -113,7 +120,7 @@ const renderControls = ({
         onEpisodeSaved={onEpisodeSaved}
         onEpisodeCancelled={onEpisodeCancelled}
         partialRecordMode={partialRecordMode}
-        showIndependentInterventionRecord={showIndependentInterventionRecord}
+        mlpActivationSequence={mlpActivationSequence}
       />
     </Provider>
   );
@@ -171,6 +178,82 @@ describe('InferenceRecordingControls', () => {
     });
 
     await waitFor(() => expect(getInterventionState).toHaveBeenCalled());
+  });
+
+  test('automatically starts Partial Record when TT-RTC MLP is already active', async () => {
+    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
+    renderControls({
+      variant: 'workspace',
+      recordInferenceMode: false,
+      serviceType: 'groot',
+      policyType: 'n17',
+      actionRequestMode: 'tt_rtc',
+      actionPolicyMode: 'rlt',
+      partialRecordMode: true,
+      sendRecordCommand,
+    });
+
+    expect(screen.getByRole('button', {
+      name: /automatically start partial record when mlp becomes active/i,
+    })).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => {
+      expect(sendRecordCommand).toHaveBeenCalledTimes(1);
+      expect(sendRecordCommand).toHaveBeenCalledWith(
+        'start_inference_record',
+        {
+          forceInferenceRecording: true,
+          recordingSource: 'inference',
+          taskSource: 'inference',
+        }
+      );
+    });
+    expect(screen.getByRole('button', {
+      name: /start partial recording/i,
+    })).toHaveTextContent('Recording');
+  });
+
+  test('starts Partial Record from a confirmed MLP activation before Redux route sync', async () => {
+    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
+    renderControls({
+      variant: 'workspace',
+      recordInferenceMode: false,
+      serviceType: 'groot',
+      policyType: 'n17',
+      actionRequestMode: 'tt_rtc',
+      actionPolicyMode: 'base',
+      partialRecordMode: true,
+      mlpActivationSequence: 1,
+      sendRecordCommand,
+    });
+
+    await waitFor(() => {
+      expect(sendRecordCommand).toHaveBeenCalledTimes(1);
+      expect(sendRecordCommand).toHaveBeenCalledWith(
+        'start_inference_record',
+        {
+          forceInferenceRecording: true,
+          recordingSource: 'inference',
+          taskSource: 'inference',
+        }
+      );
+    });
+  });
+
+  test('never starts MLP Partial Record in simulation mode', async () => {
+    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
+    renderControls({
+      variant: 'workspace',
+      inferenceMode: 'simulation',
+      serviceType: 'groot',
+      policyType: 'n17',
+      actionRequestMode: 'tt_rtc',
+      actionPolicyMode: 'rlt',
+      partialRecordMode: true,
+      sendRecordCommand,
+    });
+
+    await waitFor(() => expect(getInterventionState).toHaveBeenCalled());
+    expect(sendRecordCommand).not.toHaveBeenCalled();
   });
 
   test('separates the policy RL Epoch from the recording episode cursor', () => {
@@ -413,348 +496,6 @@ describe('InferenceRecordingControls', () => {
     ))).toEqual(['Start', 'Stop', 'Clear']);
   });
 
-  test('playground exposes Partial Record without a standalone Intervention Record', async () => {
-    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
-    const { store } = renderControls({
-      variant: 'workspace',
-      partialRecordMode: true,
-      showIndependentInterventionRecord: false,
-      sendRecordCommand,
-    });
-
-    expect(screen.queryByRole('button', {
-      name: /start intervention recording/i,
-    })).not.toBeInTheDocument();
-    expect(screen.getByRole('group', {
-      name: /inference control mode/i,
-    })).toBeInTheDocument();
-    const autoTriggers = screen.getByRole('group', {
-      name: /automatic partial record triggers/i,
-    });
-    const interventionAuto = within(autoTriggers).getByRole('button', {
-      name: /on intervention on/i,
-    });
-    const mlpAuto = within(autoTriggers).getByRole('button', {
-      name: /when mlp becomes active/i,
-    });
-    expect(interventionAuto).toHaveAttribute('aria-pressed', 'true');
-    expect(mlpAuto).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.click(interventionAuto);
-    fireEvent.click(mlpAuto);
-    expect(interventionAuto).toHaveAttribute('aria-pressed', 'false');
-    expect(mlpAuto).toHaveAttribute('aria-pressed', 'false');
-    fireEvent.click(interventionAuto);
-    fireEvent.click(mlpAuto);
-    expect(interventionAuto).toHaveAttribute('aria-pressed', 'true');
-    expect(mlpAuto).toHaveAttribute('aria-pressed', 'true');
-    const partial = screen.getByRole('button', {
-      name: /start partial recording/i,
-    });
-    expect(partial).toHaveTextContent('Partial Record');
-
-    fireEvent.click(partial);
-    await waitFor(() => expect(sendRecordCommand).toHaveBeenCalledWith(
-      'start_inference_record',
-      { recordingSource: 'inference', taskSource: 'inference' }
-    ));
-    expect(screen.getByRole('group', {
-      name: /partial record control mode/i,
-    })).toBeInTheDocument();
-    expect(screen.getByRole('button', {
-      name: /switch partial recording to intervention mode/i,
-    })).toBeInTheDocument();
-    expect(screen.getByRole('button', {
-      name: /save partial recording as success/i,
-    })).toBeEnabled();
-    expect(screen.getByRole('button', {
-      name: /save partial recording as fail/i,
-    })).toBeEnabled();
-    expect(screen.getByRole('button', {
-      name: /cancel and discard partial recording/i,
-    })).toBeEnabled();
-
-    // A delayed READY echo can arrive before the recorder publishes its first
-    // RECORDING status. The Total-style mode switch must remain visible.
-    act(() => {
-      store.dispatch(setRecordStatus({ recordPhase: RecordPhase.READY }));
-    });
-    expect(screen.getByRole('group', {
-      name: /partial record control mode/i,
-    })).toBeInTheDocument();
-  });
-
-  test('starts Partial Record when the confirmed MLP route becomes active', async () => {
-    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
-    const { store } = renderControls({
-      variant: 'workspace',
-      partialRecordMode: true,
-      showIndependentInterventionRecord: false,
-      sendRecordCommand,
-    });
-
-    act(() => {
-      store.dispatch(setInferenceTaskInfo({
-        serviceType: 'groot',
-        policyType: 'n17',
-        actionRequestMode: 'tt_rtc',
-        actionPolicyMode: 'rlt',
-      }));
-    });
-
-    await waitFor(() => expect(sendRecordCommand).toHaveBeenCalledWith(
-      'start_inference_record',
-      {
-        forceInferenceRecording: true,
-        recordingSource: 'inference',
-        taskSource: 'inference',
-      }
-    ));
-    expect(screen.getByRole('button', {
-      name: /start partial recording/i,
-    })).toHaveTextContent('Recording');
-  });
-
-  test('records intervention as Partial and exposes Success Fail Cancel outcomes', async () => {
-    let serverState = {
-      active: false,
-      current: null,
-      preflight: { ok: true, failures: [] },
-      fault_reset: { ok: false, failures: [] },
-      arbiter: { mode: 'POLICY', fault: '', publisher_conflict: '' },
-      standby: { active: false, current: null, ready: false },
-    };
-    getInterventionState.mockImplementation(async () => serverState);
-    sendInterventionAction.mockImplementation(async (action) => {
-      if (action === 'start') {
-        serverState = {
-          ...serverState,
-          active: true,
-          current: { phase: 'READY', leader_model: 'a3' },
-          inference_phase: 'PAUSED',
-          arbiter: { ...serverState.arbiter, mode: 'TELEOP' },
-        };
-      } else if (action === 'recording') {
-        serverState = {
-          ...serverState,
-          current: { ...serverState.current, phase: 'RECORDING' },
-        };
-      }
-      return { ok: true, ...serverState };
-    });
-    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
-    renderControls({
-      variant: 'workspace',
-      partialRecordMode: true,
-      showIndependentInterventionRecord: false,
-      sendRecordCommand,
-    });
-
-    await waitFor(() => expect(getInterventionState).toHaveBeenCalled());
-    fireEvent.click(screen.getByRole('button', {
-      name: /use a3 leader for intervention/i,
-    }));
-    const intervention = screen.getByRole('button', {
-      name: /switch inference to intervention mode/i,
-    });
-    await waitFor(() => expect(intervention).toBeEnabled());
-    fireEvent.click(intervention);
-
-    await waitFor(() => {
-      expect(sendRecordCommand).toHaveBeenCalledWith('stop_inference', {
-        taskSource: 'inference',
-      });
-      expect(sendInterventionAction).toHaveBeenCalledWith('start', {
-        model: 'a3',
-      });
-      expect(sendRecordCommand).toHaveBeenCalledWith(
-        'start_inference_record',
-        {
-          forceInferenceRecording: true,
-          recordingSource: 'inference',
-          taskSource: 'inference',
-        }
-      );
-      expect(sendInterventionAction).toHaveBeenCalledWith('recording', {
-        model: 'a3',
-      });
-    });
-    const success = screen.getByRole('button', {
-      name: /save partial intervention episode as success/i,
-    });
-    expect(success).toBeEnabled();
-    expect(screen.getByRole('button', {
-      name: /save partial intervention episode as fail/i,
-    })).toBeEnabled();
-    expect(screen.getByRole('button', {
-      name: /cancel and discard partial intervention episode/i,
-    })).toBeEnabled();
-
-    fireEvent.click(success);
-    await waitFor(() => {
-      expect(sendInterventionAction).toHaveBeenCalledWith('end', {
-        model: 'a3',
-      });
-      expect(sendRecordCommand).toHaveBeenCalledWith(
-        'stop_inference_record',
-        {
-          episodeOutcome: EpisodeOutcome.SUCCESS,
-          recordingSource: 'inference',
-          taskSource: 'inference',
-        }
-      );
-      expect(sendInterventionAction).toHaveBeenCalledWith('reset', {
-        model: 'a3',
-      });
-    });
-  });
-
-  test('keeps one Partial Record open while handing control to a leader', async () => {
-    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
-    const { store } = renderControls({
-      variant: 'workspace',
-      partialRecordMode: true,
-      showIndependentInterventionRecord: false,
-      sendRecordCommand,
-    });
-
-    await waitFor(() => expect(getInterventionState).toHaveBeenCalled());
-    fireEvent.click(screen.getByRole('button', {
-      name: /use a3 leader for intervention/i,
-    }));
-    fireEvent.click(screen.getByRole('button', {
-      name: /start partial recording/i,
-    }));
-    await waitFor(() => expect(sendRecordCommand).toHaveBeenCalledWith(
-      'start_inference_record',
-      { recordingSource: 'inference', taskSource: 'inference' }
-    ));
-
-    act(() => {
-      store.dispatch(setRecordStatus({
-        taskType: 'inference',
-        recordInferenceMode: true,
-        recordPhase: RecordPhase.RECORDING,
-        tags: ['recording_source:inference'],
-      }));
-    });
-
-    const intervention = await screen.findByRole('button', {
-      name: /switch partial recording to intervention mode/i,
-    });
-    await waitFor(() => expect(intervention).toBeEnabled());
-    fireEvent.click(intervention);
-
-    await waitFor(() => {
-      expect(sendRecordCommand).toHaveBeenCalledWith('stop_inference', {
-        taskSource: 'inference',
-      });
-      expect(sendInterventionAction).toHaveBeenCalledWith('start', {
-        model: 'a3',
-      });
-      expect(sendInterventionAction).toHaveBeenCalledWith('recording', {
-        model: 'a3',
-      });
-    });
-    expect(sendRecordCommand).not.toHaveBeenCalledWith(
-      'stop_inference_record',
-      expect.anything()
-    );
-  });
-
-  test('returns leader control to inference without closing the Partial Record', async () => {
-    let serverState = {
-      active: true,
-      current: {
-        phase: 'RECORDING',
-        leader_model: 'a3',
-        recording_continued: true,
-      },
-      inference_status_ready: true,
-      inference_phase: 'PAUSED',
-      preflight: { ok: true, failures: [] },
-      fault_reset: { ok: false, failures: [] },
-      arbiter: {
-        available: true,
-        mode: 'TELEOP',
-        fault: '',
-        publisher_conflict: '',
-        intervention_enabled: true,
-      },
-      standby: { active: false, current: null, ready: false },
-    };
-    getInterventionState.mockImplementation(async () => serverState);
-    sendInterventionAction.mockImplementation(async (action) => {
-      if (action === 'end') {
-        serverState = {
-          ...serverState,
-          current: { ...serverState.current, phase: 'READY_TO_RESUME' },
-          arbiter: {
-            ...serverState.arbiter,
-            mode: 'NONE',
-            intervention_enabled: false,
-          },
-        };
-      } else if (action === 'complete') {
-        serverState = {
-          ...serverState,
-          active: false,
-          current: null,
-          inference_phase: 'INFERENCING',
-          arbiter: { ...serverState.arbiter, mode: 'POLICY' },
-        };
-      }
-      return { ok: true, ...serverState };
-    });
-    const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
-    const { store } = renderControls({
-      variant: 'workspace',
-      partialRecordMode: true,
-      showIndependentInterventionRecord: false,
-      inferencePhase: InferencePhase.PAUSED,
-      sendRecordCommand,
-    });
-    act(() => {
-      store.dispatch(setRecordStatus({
-        taskType: 'inference',
-        recordInferenceMode: true,
-        recordPhase: RecordPhase.RECORDING,
-        tags: ['recording_source:inference'],
-      }));
-      store.dispatch(setInferenceRecordingUiPhase(
-        InferenceRecordingUiPhase.RECORDING
-      ));
-    });
-
-    const controlMode = await screen.findByRole('group', {
-      name: /partial record control mode/i,
-    });
-    const returnToInference = within(controlMode).getByRole('button', {
-      name: /switch partial recording to inference mode/i,
-    });
-    await waitFor(() => expect(returnToInference).toBeEnabled());
-    fireEvent.click(returnToInference);
-
-    await waitFor(() => {
-      expect(sendInterventionAction).toHaveBeenCalledWith('end', {
-        model: 'a3',
-      });
-      expect(sendRecordCommand).toHaveBeenCalledWith('resume_inference', {
-        taskSource: 'inference',
-      });
-      expect(sendInterventionAction).toHaveBeenCalledWith('complete', {
-        model: 'a3',
-      });
-    });
-    expect(sendRecordCommand).not.toHaveBeenCalledWith(
-      'stop_inference_record',
-      expect.anything()
-    );
-    expect(sendRecordCommand).not.toHaveBeenCalledWith(
-      'cancel_inference_record',
-      expect.anything()
-    );
-  });
-
   test('requires selecting Mini or A3 before Intervention Record starts', async () => {
     const sendRecordCommand = jest.fn().mockResolvedValue({ success: true });
     renderControls({ variant: 'workspace', sendRecordCommand });
@@ -775,7 +516,7 @@ describe('InferenceRecordingControls', () => {
       expect(sendRecordCommand).toHaveBeenNthCalledWith(1, 'stop_inference', {
         taskSource: 'inference',
       });
-      expect(sendInterventionAction).toHaveBeenCalledWith('start', {
+      expect(sendInterventionAction).toHaveBeenNthCalledWith(1, 'start', {
         model: 'mini',
       });
       expect(sendRecordCommand).toHaveBeenNthCalledWith(
@@ -787,7 +528,7 @@ describe('InferenceRecordingControls', () => {
           taskSource: 'inference',
         }
       );
-      expect(sendInterventionAction).toHaveBeenCalledWith('recording', {
+      expect(sendInterventionAction).toHaveBeenNthCalledWith(2, 'recording', {
         model: 'mini',
       });
     });

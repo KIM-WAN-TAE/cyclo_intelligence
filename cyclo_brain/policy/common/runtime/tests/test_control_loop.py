@@ -9,7 +9,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -37,7 +37,6 @@ class FakeProcessor:
         self.pushed_chunks = []
         self.scheduled_delays = []
         self.align_flags = []
-        self.boundary_blend_source_steps = []
 
     def pop_action(self):
         if self._actions:
@@ -49,18 +48,11 @@ class FakeProcessor:
         self._actions.clear()
         self.buffer_size = 0
 
-    def push_actions(
-        self,
-        chunk,
-        scheduled_start_delay_s=None,
-        align=True,
-        boundary_blend_source_steps=None,
-    ):
+    def push_actions(self, chunk, scheduled_start_delay_s=None, align=True):
         data = np.asarray(chunk, dtype=np.float64)
         self.pushed_chunks.append(data.copy())
         self.scheduled_delays.append(scheduled_start_delay_s)
         self.align_flags.append(bool(align))
-        self.boundary_blend_source_steps.append(boundary_blend_source_steps)
         self.buffer_size += len(data)
         return len(data)
 
@@ -151,6 +143,71 @@ class ControlLoopSafetyTests(unittest.TestCase):
         loop._processor = processor
         loop._action_keys = ["arm"]
         return loop
+
+    def test_insertion_start_preflight_failure_keeps_vla_running_and_queue_untouched(self):
+        action = np.zeros(16)
+        processor = FakeProcessor(actions=[action])
+        robot = FakeRobot()
+        loop = self._make_loop(processor, robot)
+        loop._publish_to_robot = True
+        loop._rlt_enabled = True
+        loop._action_request_mode = 'tt_rtc'
+        loop._native_insertion = SimpleNamespace(
+            active=False,
+            validate_entry_pose=Mock(side_effect=ValueError('right joint 6 outside range')),
+        )
+        generation = loop._generation
+        success, message = loop.set_action_policy('rlt', allow_robot_rlt=True)
+        self.assertFalse(success)
+        self.assertIn('VLA inference remains active', message)
+        self.assertIn('right joint 6', message)
+        self.assertTrue(loop._running)
+        self.assertEqual(loop._generation, generation)
+        self.assertIsNone(loop._pending_action_policy_mode)
+        self.assertEqual(processor.clear_count, 0)
+        self.assertEqual(len(processor._actions), 1)
+        self.assertIsNone(loop.tt_rtc_failure_reason)
+        self.assertEqual(robot.commands, [])
+
+    def test_insertion_pose_change_during_feature_request_rejects_switch_without_pausing(self):
+        from main_runtime.insertion_loop import tick
+
+        processor = FakeProcessor(actions=[np.zeros(16)])
+        robot = FakeRobot()
+        loop = self._make_loop(processor, robot)
+        loop._rlt_enabled = True
+        loop._pending_action_policy_mode = 'rlt'
+        loop._pending_rlt_robot_override = True
+        native = SimpleNamespace(
+            active=False, pending=object(), activation_at=0.,
+            activate=Mock(side_effect=ValueError('pose changed during inference')),
+            stop=Mock(),
+        )
+        loop._native_insertion = native
+        self.assertFalse(tick(loop))
+        native.stop.assert_called_once()
+        self.assertTrue(loop._running)
+        self.assertEqual(loop._active_action_policy_mode, 'base')
+        self.assertIsNone(loop._pending_action_policy_mode)
+        self.assertFalse(loop._active_rlt_robot_override)
+        self.assertEqual(processor.clear_count, 0)
+        self.assertEqual(len(processor._actions), 1)
+        self.assertIsNone(loop.tt_rtc_failure_reason)
+        self.assertIn('pose changed', loop._action_policy_switch_error)
+
+    def test_active_insertion_failure_still_stops_command_generation(self):
+        from main_runtime.insertion_loop import tick
+
+        processor = FakeProcessor(actions=[np.zeros(16)])
+        loop = self._make_loop(processor, FakeRobot())
+        loop._native_insertion = SimpleNamespace(
+            active=True, tick=Mock(side_effect=RuntimeError('stale executed feedback')),
+            stop=Mock(),
+        )
+        self.assertTrue(tick(loop))
+        self.assertFalse(loop._running)
+        self.assertEqual(processor.clear_count, 1)
+        self.assertIn('stale executed feedback', loop.tt_rtc_failure_reason)
 
     def test_dry_run_publishes_preview_without_robot_command(self) -> None:
         action = np.asarray([0.1, 0.2], dtype=np.float64)
@@ -386,48 +443,6 @@ class ControlLoopSafetyTests(unittest.TestCase):
         self.assertEqual(request["rtc_prefix_action_list"], [])
         self.assertTrue(loop._tt_rtc_bootstrap_pending)
 
-    def test_tt_rtc_sync_completion_bootstraps_from_dimensioned_empty_queue(self):
-        chunk = np.zeros((32, 16), dtype=np.float64)
-        response = SimpleNamespace(
-            success=True,
-            message="ok",
-            chunk_size=32,
-            action_dim=16,
-            action_list=chunk.reshape(-1).tolist(),
-        )
-        requester = FakeRequester(response)
-        processor = TTActionTimeline(source_hz=15.0, control_hz=100.0)
-        robot = FakeRobot()
-        loop = ControlLoop(requester=requester)
-        loop._robot = robot
-        loop._processor = processor
-        loop._action_keys = ["arm_left", "arm_right"]
-        loop._publish_to_robot = True
-        loop._initial_pose_sync_enabled = True
-        loop._action_request_mode = "tt_rtc"
-        loop._tt_rtc_horizon = 32
-        loop._tt_rtc_action_dim = 16
-        loop._tt_rtc_min_delay_steps = 0
-        loop._tt_rtc_max_delay_steps = 6
-        loop._stream_handoff_pending = True
-
-        loop.start()
-        self.assertEqual(processor.peek_actions().shape, (0, 0))
-
-        loop._initial_pose_sync_deadline = 0.0
-        loop.tick()
-        loop._request_thread.join(timeout=1.0)
-
-        self.assertFalse(loop._request_thread.is_alive())
-        self.assertTrue(loop._running)
-        self.assertIsNone(loop.tt_rtc_failure_reason)
-        self.assertEqual(len(requester.calls), 2)
-        request = requester.keyword_calls[-1]
-        self.assertEqual(request["rtc_delay_steps"], 0)
-        self.assertEqual(request["rtc_action_dim"], 16)
-        self.assertEqual(request["rtc_prefix_action_list"], [])
-        self.assertGreater(processor.buffer_size, 0)
-
     def test_action_policy_switch_is_rejected_during_initial_pose_sync(self):
         processor = FakeProcessor(buffer_size=0)
         robot = FakeRobot()
@@ -586,172 +601,23 @@ class ControlLoopSafetyTests(unittest.TestCase):
         processor.buffer_size = 0
         self.assertTrue(loop._should_request_actions(processor))
 
-    def test_tt_rtc_refill_threshold_tracks_latency_and_is_bounded(self) -> None:
-        processor = FakeProcessor(buffer_size=6)
-        loop = ControlLoop(
-            requester=object(),
-            tt_rtc_prefix_mode="latency_adaptive",
-        )
-        loop._running = True
-        loop._robot = FakeRobot()
-        loop._processor = processor
-        loop._action_keys = ["arm"]
+    def test_tt_rtc_reuses_latency_estimate_capped_at_six_source_steps(self) -> None:
+        processor = FakeProcessor(buffer_size=4)
+        loop = self._make_loop(processor, FakeRobot())
         loop._action_request_mode = "tt_rtc"
-        cases = (
-            (None, 0.0, 6),
-            (0.01, 0.0, 1),
-            (0.05, 0.0, 1),
-            (0.05, 0.2, 4),
-            (0.20, 0.2, 6),
-            (0.55, 0.0, 6),
-            (2.50, 0.2, 6),
-        )
-        for latency, margin, expected_threshold in cases:
-            with self.subTest(latency=latency, margin=margin):
-                loop._request_latency_ema_s = latency
-                loop._refill_margin_s = margin
-                self.assertEqual(
-                    loop._tt_rtc_refill_threshold(),
-                    expected_threshold,
-                )
-                processor.buffer_size = expected_threshold
-                self.assertTrue(loop._should_request_actions(processor))
-                processor.buffer_size = expected_threshold + 1
-                self.assertFalse(loop._should_request_actions(processor))
-
-    def test_tt_rtc_20x16_refill_threshold_stays_in_trained_delay_range(self):
-        with patch(
-            "main_runtime.control_loop.RobotClient",
-            return_value=FakeRobot(),
-        ):
-            loop = ControlLoop(
-                requester=object(),
-                tt_rtc_prefix_mode="latency_adaptive",
-            )
-            loop.configure(
-                "f2",
-                action_request_mode="tt_rtc",
-                tt_rtc_horizon=20,
-                tt_rtc_action_dim=16,
-                tt_rtc_min_delay_steps=6,
-                tt_rtc_max_delay_steps=8,
-            )
-
-        for latency, margin, expected in (
-            (None, 0.0, 8),
-            (0.01, 0.0, 6),
-            (0.20, 0.0, 6),
-            (0.40, 0.2, 8),
-            (2.00, 0.0, 8),
-        ):
-            with self.subTest(latency=latency, margin=margin):
-                loop._request_latency_ema_s = latency
-                loop._refill_margin_s = margin
-                self.assertEqual(loop._tt_rtc_refill_threshold(), expected)
-        loop.deconfigure()
-
-    def test_tt_rtc_fixed_first_six_is_default_and_ignores_latency(self) -> None:
-        loop = ControlLoop(requester=object())
-
-        for latency in (None, 0.01, 0.2, 2.5):
-            with self.subTest(latency=latency):
-                loop._request_latency_ema_s = latency
-                self.assertEqual(loop._tt_rtc_refill_threshold(), 6)
-
-    def test_tt_rtc_fixed_mode_captures_first_six_source_actions(self) -> None:
-        source = np.arange(8 * 19, dtype=np.float64).reshape(8, 19)
-        processor = TTActionTimeline(source_hz=15.0, control_hz=100.0)
-        processor.push_actions(source)
-        loop = ControlLoop(requester=object())
-
-        prefix = loop._capture_tt_rtc_prefix(processor)
-
-        self.assertEqual(prefix.shape, (6, 19))
-        np.testing.assert_array_equal(prefix, source[:6])
-        np.testing.assert_array_equal(processor.peek_actions(), source)
-
-    def test_tt_rtc_prefix_mode_can_restore_latency_adaptive_behavior(self) -> None:
-        source = np.arange(4 * 19, dtype=np.float64).reshape(4, 19)
-        processor = TTActionTimeline(source_hz=15.0, control_hz=100.0)
-        processor.push_actions(source)
-        with patch.dict(
-            "os.environ",
-            {"CYCLO_TT_RTC_PREFIX_MODE": "latency_adaptive"},
-        ):
-            loop = ControlLoop(requester=object())
-        loop._request_latency_ema_s = 0.01
-        loop._refill_margin_s = 0.0
-
-        self.assertEqual(loop._tt_rtc_refill_threshold(), 1)
-        np.testing.assert_array_equal(
-            loop._capture_tt_rtc_prefix(processor),
-            source[:1],
-        )
-
-    def test_tt_rtc_temporal_overlap_replaces_same_time_future_actions(self):
-        source = np.repeat(
-            np.arange(20, dtype=np.float64)[:, None],
-            16,
-            axis=1,
-        )
-        processor = TTActionTimeline(source_hz=15.0, control_hz=100.0)
-        processor.push_actions(source)
-        while processor.buffer_size > 12:
-            processor.pop_action()
-
-        loop = ControlLoop(
-            requester=object(),
-            tt_rtc_prefix_mode="fixed_first_8",
-            tt_rtc_temporal_overlap_steps=4,
-        )
-        loop._running = True
-        loop._processor = processor
-        loop._tt_rtc_horizon = 20
-        loop._tt_rtc_action_dim = 16
-        loop._tt_rtc_min_delay_steps = 6
-        loop._tt_rtc_max_delay_steps = 8
-
-        self.assertEqual(loop._tt_rtc_refill_threshold("base"), 12)
-        self.assertEqual(loop._tt_rtc_refill_threshold("rlt"), 8)
-        captured = loop._capture_tt_rtc_actions(
-            processor,
-            action_policy_mode="base",
-        )
-        prefix = loop._capture_tt_rtc_prefix(processor)
-        np.testing.assert_array_equal(prefix, captured[:8])
-
-        new_postfix = np.repeat(
-            np.arange(100, 112, dtype=np.float64)[:, None],
-            16,
-            axis=1,
-        )
-        response_chunk = np.concatenate((prefix, new_postfix), axis=0)
-        requester = FakeRequester(SimpleNamespace(
-            success=True,
-            message="ok",
-            chunk_size=20,
-            action_dim=16,
-            action_list=response_chunk.reshape(-1).tolist(),
-        ))
-        loop._requester = requester
-
-        loop._request_and_buffer(
-            "drill",
-            loop._generation,
-            "tt_rtc",
-            "base",
-            rtc_prefix_actions=prefix,
-            rtc_captured_actions=captured,
-        )
-
-        weights = loop._tt_rtc_overlap_blend_weights(4)
-        expected_overlap = (
-            (1.0 - weights[:, None]) * captured[8:12]
-            + weights[:, None] * new_postfix[:4]
-        )
-        expected = np.concatenate((prefix, expected_overlap, new_postfix[4:]))
-        np.testing.assert_allclose(processor.peek_actions(), expected)
-        self.assertEqual(requester.keyword_calls[-1]["rtc_delay_steps"], 8)
+        loop._refill_margin_s = 0.2
+        loop._request_latency_ema_s = 0.05
+        self.assertTrue(loop._should_request_actions(processor))
+        processor.buffer_size = 5
+        self.assertFalse(loop._should_request_actions(processor))
+        loop._request_latency_ema_s = 0.55
+        processor.buffer_size = 6
+        self.assertTrue(loop._should_request_actions(processor))
+        processor.buffer_size = 7
+        self.assertFalse(loop._should_request_actions(processor))
+        loop._latency_warmup_remaining = 0
+        loop._record_request_latency(2.5)
+        self.assertAlmostEqual(loop._request_latency_ema_s, 0.2 * 2.5 + 0.8 * 0.55)
 
     def test_tt_rtc_drained_timeline_sends_idle_while_request_is_pending(self) -> None:
         processor = TTActionTimeline()
@@ -897,6 +763,61 @@ class ControlLoopSafetyTests(unittest.TestCase):
             prefix.reshape(-1).tolist(),
         )
 
+    def test_tt_rtc_tick_bootstraps_empty_queue_after_load_sync_and_clear(self):
+        for horizon, dimension in ((16, 19), (32, 16)):
+            for sync in (False, True):
+                with self.subTest(shape=(horizon, dimension), initial_pose_sync=sync):
+                    source = np.full((horizon, dimension), 0.25)
+                    requester = FakeRequester(SimpleNamespace(
+                        success=True, message="ok", chunk_size=horizon,
+                        action_dim=dimension, action_list=source.reshape(-1).tolist(),
+                    ))
+                    robot = FakeRobot()
+                    loop = ControlLoop(requester=requester)
+                    with patch("main_runtime.control_loop.RobotClient", return_value=robot), patch(
+                        "main_runtime.control_loop.create_rlt_trace_publisher", return_value=None,
+                    ):
+                        loop.configure("f2", action_keys=["arm_left", "arm_right"],
+                                       publish_to_robot=sync, action_request_mode="tt_rtc",
+                                       rlt_enabled=True, tt_rtc_horizon=horizon,
+                                       tt_rtc_action_dim=dimension, initial_pose_sync=sync)
+                    for restart in (False, True):
+                        if restart:
+                            loop.pause()
+                        self.assertEqual(loop._processor.peek_actions().shape, (0, 0))
+                        loop.start()
+                        if sync:
+                            self.assertTrue(loop._initial_pose_sync_in_progress)
+                            loop._initial_pose_sync_deadline = time.monotonic() - 0.01
+                        loop.tick()
+                        self.assertIsNotNone(loop._request_thread)
+                        loop._request_thread.join(timeout=1.0)
+                        self.assertFalse(loop._request_thread.is_alive())
+                        self.assertIsNone(loop.tt_rtc_failure_reason)
+                        self.assertTrue(loop._running)
+                        self.assertFalse(loop._tt_rtc_bootstrap_pending)
+                        self.assertGreaterEqual(loop._processor.buffer_size, horizon)
+                        fields = requester.keyword_calls[-1]
+                        self.assertEqual(fields["rtc_delay_steps"], 0)
+                        self.assertEqual(fields["rtc_action_dim"], dimension)
+                        self.assertEqual(fields["rtc_prefix_action_list"], [])
+                        loop.tick()
+                        self.assertTrue(robot.previews)
+                        if sync:
+                            self.assertTrue(robot.commands)
+                    loop.deconfigure()
+
+    def test_empty_bootstrap_queue_does_not_accept_a_wrong_nonzero_width(self):
+        prefix = np.empty((0, 16))
+        with self.assertRaisesRegex(ValueError, "captured action_dim"):
+            ControlLoop._validate_tt_rtc_captured_queue(
+                prefix, np.empty((0, 19)), action_dim=16, action_horizon=32,
+            )
+        with self.assertRaisesRegex(ValueError, "captured action_dim"):
+            ControlLoop._validate_tt_rtc_captured_queue(
+                prefix, np.empty((1, 0)), action_dim=16, action_horizon=32,
+            )
+
     def test_tt_rtc_32x16_bootstrap_and_refill_keep_single_prefix(self):
         source = np.arange(32 * 16, dtype=np.float64).reshape(32, 16)
         response = SimpleNamespace(success=True, message="ok", chunk_size=32,
@@ -924,170 +845,6 @@ class ControlLoopSafetyTests(unittest.TestCase):
         self.assertEqual(requester.keyword_calls[-1]["rtc_delay_steps"], 6)
         self.assertEqual(requester.keyword_calls[-1]["rtc_prefix_action_list"], prefix.reshape(-1).tolist())
         np.testing.assert_array_equal(loop._processor.peek_actions(), np.concatenate((prefix, postfix)))
-
-    def test_tt_rtc_20x16_bootstrap_and_refill_use_six_action_prefix(self):
-        source = np.arange(20 * 16, dtype=np.float64).reshape(20, 16)
-        response = SimpleNamespace(
-            success=True,
-            message="ok",
-            chunk_size=20,
-            action_dim=16,
-            action_list=source.reshape(-1).tolist(),
-        )
-        requester = FakeRequester(response)
-        loop = ControlLoop(requester=requester)
-        with patch(
-            "main_runtime.control_loop.RobotClient",
-            return_value=FakeRobot(),
-        ):
-            loop.configure(
-                "f2",
-                action_keys=["arm_left", "arm_right"],
-                action_request_mode="tt_rtc",
-                tt_rtc_horizon=20,
-                tt_rtc_action_dim=16,
-                tt_rtc_min_delay_steps=6,
-                tt_rtc_max_delay_steps=8,
-            )
-        loop._running = True
-
-        loop._request_and_buffer("drill", loop._generation, "tt_rtc", "base")
-        self.assertEqual(requester.keyword_calls[-1]["rtc_delay_steps"], 0)
-        for _ in range(300):
-            if loop._processor.buffer_size <= 6:
-                break
-            loop._processor.pop_action()
-        prefix = loop._processor.peek_actions()
-        self.assertEqual(prefix.shape, (6, 16))
-
-        postfix = 1000 + np.arange(14 * 16, dtype=np.float64).reshape(14, 16)
-        response.action_list = np.concatenate((prefix, postfix)).reshape(-1).tolist()
-        loop._request_and_buffer(
-            "drill",
-            loop._generation,
-            "tt_rtc",
-            "base",
-            prefix,
-        )
-
-        self.assertEqual(requester.keyword_calls[-1]["rtc_delay_steps"], 6)
-        np.testing.assert_array_equal(
-            loop._processor.peek_actions(),
-            np.concatenate((prefix, postfix)),
-        )
-        loop.deconfigure()
-
-    def test_tt_rtc_32x16_rlt_appends_ten_without_dropping_prefix_twice(self):
-        for delay in (0, 3, 6):
-            with self.subTest(delay=delay), patch(
-                "main_runtime.control_loop.RobotClient", return_value=FakeRobot()
-            ), patch("main_runtime.control_loop.create_rlt_trace_publisher"):
-                chunk = np.arange(160, dtype=np.float64).reshape(10, 16)
-                reference = 5000.0 + chunk
-                response = SimpleNamespace(success=True, message="ok", chunk_size=10,
-                    action_dim=16, action_list=chunk.reshape(-1).tolist(),
-                    rtc_reference_chunk_size=10,
-                    rtc_reference_action_list=reference.reshape(-1).tolist())
-                requester = FakeRequester(response)
-                loop = ControlLoop(
-                    requester=requester,
-                    control_hz=200,
-                    tt_rtc_prefix_mode="latency_adaptive",
-                )
-                loop.configure("ffw_sg2_rev1", action_keys=["arm_left", "arm_right"],
-                    action_request_mode="tt_rtc", rlt_enabled=True,
-                    tt_rtc_horizon=32, tt_rtc_action_dim=16)
-                loop._running = True
-                prefix = np.full((delay, 16), -1.0)
-                if delay:
-                    loop._processor.push_actions(prefix)
-                loop._request_and_buffer("drill", loop._generation, "tt_rtc", "rlt", prefix)
-                self.assertEqual(requester.keyword_calls[-1]["rtc_delay_steps"], delay)
-                self.assertEqual(requester.keyword_calls[-1]["rtc_action_dim"], 16)
-                expected_chunk = loop._smooth_rlt_chunk_boundary(
-                    chunk,
-                    prefix[-1] if delay else None,
-                    source_steps=2,
-                )
-                np.testing.assert_array_equal(loop._processor.peek_actions(),
-                                              np.concatenate((prefix, expected_chunk)))
-                loop.deconfigure()
-
-    def test_tt_rtc_rlt_to_vla_request_uses_remaining_mlp_actions(self):
-        for control_hz in (100, 200):
-            with self.subTest(control_hz=control_hz), patch(
-                "main_runtime.control_loop.RobotClient", return_value=FakeRobot()
-            ), patch("main_runtime.control_loop.create_rlt_trace_publisher"):
-                mlp = 1000.0 + np.arange(160).reshape(10, 16)
-                reference = 5000.0 + np.arange(160).reshape(10, 16)
-                response = SimpleNamespace(success=True, message="ok", chunk_size=10,
-                    action_dim=16, action_list=mlp.reshape(-1).tolist(),
-                    rtc_reference_chunk_size=10,
-                    rtc_reference_action_list=reference.reshape(-1).tolist())
-
-                class RouteRequester(FakeRequester):
-                    def get_action(
-                        self,
-                        task_instruction,
-                        action_policy_mode="base",
-                        action_request_mode="async",
-                        **kwargs,
-                    ):
-                        if action_policy_mode == "base":
-                            delay = int(kwargs["rtc_delay_steps"])
-                            prefix = np.asarray(
-                                kwargs["rtc_prefix_action_list"]
-                            ).reshape(delay, 16)
-                            postfix = np.full((32 - delay, 16), -123.0)
-                            self.response = SimpleNamespace(
-                                success=True,
-                                message="ok",
-                                chunk_size=32,
-                                action_dim=16,
-                                action_list=np.concatenate(
-                                    (prefix, postfix)
-                                ).reshape(-1).tolist(),
-                            )
-                        return super().get_action(
-                            task_instruction,
-                            action_policy_mode=action_policy_mode,
-                            action_request_mode=action_request_mode,
-                            **kwargs,
-                        )
-
-                requester = RouteRequester(response)
-                loop = ControlLoop(requester=requester, control_hz=control_hz)
-                loop.configure("ffw_sg2_rev1", action_keys=["arm_left", "arm_right"],
-                    action_request_mode="tt_rtc", rlt_enabled=True,
-                    tt_rtc_horizon=32, tt_rtc_action_dim=16)
-                loop._running = True
-                try:
-                    loop._request_and_buffer("drill", loop._generation, "tt_rtc", "rlt")
-                    loop._request_latency_ema_s = 0.01
-                    for _ in range(control_hz):
-                        if loop._should_request_actions(loop._processor):
-                            break
-                        loop._processor.pop_action()
-                    # MLP-to-VLA is a one-shot restart. The committed MLP
-                    # chunk drains completely, then VLA starts with d=0.
-                    loop._active_action_policy_mode = "rlt"
-                    loop._pending_action_policy_mode = "base"
-                    while loop._processor.buffer_size:
-                        loop._processor.pop_action()
-                    loop.tick()
-                    self.assertIsNotNone(loop._request_thread)
-                    loop._request_thread.join(timeout=2.0)
-                    self.assertFalse(loop._request_thread.is_alive())
-                    self.assertEqual(requester.calls[-1][1], "base")
-                    sent = requester.keyword_calls[-1]
-                    delay = sent["rtc_delay_steps"]
-                    self.assertEqual(delay, 0)
-                    self.assertEqual(sent["rtc_prefix_action_list"], [])
-                    self.assertEqual(len(loop._robot.handoff_requests), 1)
-                    self.assertGreater(loop._processor.buffer_size, 0)
-                    self.assertEqual(loop._active_action_policy_mode, "base")
-                finally:
-                    loop.deconfigure()
 
     def test_tt_rtc_dual_rate_refill_appends_only_new_postfix(self) -> None:
         source = np.repeat(
@@ -1164,14 +921,9 @@ class ControlLoopSafetyTests(unittest.TestCase):
             prefix.copy(),
         )
 
-        expected_postfix = loop._smooth_rlt_chunk_boundary(
-            rlt_chunk,
-            prefix[-1],
-            source_steps=2,
-        )
         np.testing.assert_allclose(
             processor.peek_actions(),
-            np.concatenate((prefix, expected_postfix), axis=0),
+            np.concatenate((prefix, rlt_chunk), axis=0),
         )
 
     def test_tt_rtc_switches_vla_and_mlp_without_draining_prefix(self) -> None:
@@ -1188,8 +940,9 @@ class ControlLoopSafetyTests(unittest.TestCase):
                     8000.0
                     + np.arange(10 * 19, dtype=np.float64).reshape(10, 19)
                 )
+                request_prefix = prefix.copy()
                 response_chunk = (
-                    np.concatenate((prefix, postfix), axis=0)
+                    np.concatenate((request_prefix, postfix), axis=0)
                     if target_mode == "base"
                     else postfix
                 )
@@ -1217,6 +970,8 @@ class ControlLoopSafetyTests(unittest.TestCase):
                 loop._action_request_mode = "tt_rtc"
                 loop._rlt_enabled = True
                 loop._active_action_policy_mode = active_mode
+                if active_mode == "rlt":
+                    loop._tt_rtc_rlt_vla_reference = reference.copy()
                 result = []
 
                 switch_thread = threading.Thread(
@@ -1230,11 +985,7 @@ class ControlLoopSafetyTests(unittest.TestCase):
                         break
                     threading.Event().wait(0.001)
 
-                if target_mode == "base":
-                    while processor.buffer_size:
-                        processor.pop_action()
                 loop.tick()
-                self.assertIsNotNone(loop._request_thread)
                 loop._request_thread.join(timeout=1.0)
                 switch_thread.join(timeout=1.0)
 
@@ -1245,24 +996,61 @@ class ControlLoopSafetyTests(unittest.TestCase):
                 self.assertEqual(loop._active_action_policy_mode, target_mode)
                 self.assertIsNone(loop._pending_action_policy_mode)
                 self.assertEqual(requester.calls[-1], ("", target_mode))
-                if target_mode == "rlt":
-                    expected_postfix = loop._smooth_rlt_chunk_boundary(
-                        postfix,
-                        prefix[-1],
-                        source_steps=2,
-                    )
-                    np.testing.assert_allclose(
-                        processor.peek_actions(),
-                        np.concatenate((prefix, expected_postfix), axis=0),
-                    )
-                    self.assertEqual(len(robot.previews), 1)
-                else:
-                    sent = requester.keyword_calls[-1]
-                    self.assertEqual(sent["rtc_delay_steps"], 0)
-                    self.assertEqual(sent["rtc_prefix_action_list"], [])
-                    self.assertEqual(len(robot.handoff_requests), 1)
-                    self.assertGreater(processor.buffer_size, 0)
+                np.testing.assert_allclose(
+                    processor.peek_actions(),
+                    np.concatenate((prefix, postfix), axis=0),
+                )
+                self.assertEqual(len(robot.previews), 1)
                 self.assertEqual(robot.idles, [])
+
+    def test_tt_rtc_32x16_configures_rlt_and_switches_both_routes(self):
+        for active, target in (("base", "rlt"), ("rlt", "base")):
+            with self.subTest(active=active, target=target):
+                source = np.arange(7 * 16, dtype=np.float64).reshape(7, 16)
+                source[:, 15] = 0.5
+                prefix = source[1:].copy()
+                reference = 8000. + np.arange(10 * 16).reshape(10, 16)
+                request_prefix = prefix.copy()
+                length = 26 if target == "base" else 10
+                postfix = 4000. + np.arange(length * 16).reshape(length, 16)
+                chunk = np.concatenate((request_prefix, postfix)) if target == "base" else postfix
+                requester = FakeRequester(SimpleNamespace(
+                    success=True, message="ok", chunk_size=len(chunk), action_dim=16,
+                    action_list=chunk.reshape(-1).tolist(),
+                    rtc_reference_chunk_size=(10 if target == "rlt" else 0),
+                    rtc_reference_action_list=(reference.reshape(-1).tolist() if target == "rlt" else []),
+                ))
+                robot = FakeRobot()
+                loop = ControlLoop(requester=requester)
+                with patch("main_runtime.control_loop.RobotClient", return_value=robot), patch(
+                    "main_runtime.control_loop.create_rlt_trace_publisher", return_value=None,
+                ):
+                    loop.configure("f2", action_keys=["arm_left", "arm_right"],
+                                   action_request_mode="tt_rtc", rlt_enabled=True,
+                                   tt_rtc_horizon=32, tt_rtc_action_dim=16)
+                loop.start(publish_to_robot=False)
+                loop._processor.push_actions(source)
+                loop._active_action_policy_mode = active
+                if active == "rlt":
+                    loop._tt_rtc_rlt_vla_reference = reference.copy()
+                results = []
+                worker = threading.Thread(target=lambda: results.append(
+                    loop.set_action_policy(target, timeout_s=1.0)))
+                worker.start()
+                for _ in range(100):
+                    if loop._pending_action_policy_mode == target:
+                        break
+                    threading.Event().wait(0.001)
+                loop.tick()
+                loop._request_thread.join(timeout=1.0)
+                worker.join(timeout=1.0)
+                self.assertEqual(results, [(True, f"{target.upper()} action active")])
+                self.assertEqual(loop._active_action_policy_mode, target)
+                self.assertEqual(requester.keyword_calls[-1]["rtc_action_dim"], 16)
+                self.assertEqual(requester.keyword_calls[-1]["rtc_delay_steps"], 6)
+                np.testing.assert_array_equal(loop._processor.peek_actions(), np.concatenate((prefix, postfix)))
+                self.assertEqual(robot.commands, [])
+                loop.deconfigure()
 
     def test_tt_rtc_mlp_to_vla_holds_closed_right_gripper_at_point_95(
         self,
@@ -1348,6 +1136,7 @@ class ControlLoopSafetyTests(unittest.TestCase):
                     loop = self._make_loop(processor, FakeRobot())
                     loop._action_request_mode = "tt_rtc"
                     loop._rlt_enabled = True
+                    loop._tt_rtc_rlt_response_timeout_s = 2.0  # Timeline test includes 1.2s requests.
                     now = [100.0]
                     outputs = []
                     next_waypoint = 0
@@ -1368,10 +1157,7 @@ class ControlLoopSafetyTests(unittest.TestCase):
                             self.assertEqual(delay, 0)
                         else:
                             self.assertGreaterEqual(delay, 1)
-                            self.assertLessEqual(
-                                delay,
-                                loop._tt_rtc_refill_threshold(),
-                            )
+                            self.assertLessEqual(delay, 6)
                         fresh_count = 16 - delay if mode == "base" else 10
                         fresh = np.repeat(
                             np.arange(
@@ -1534,14 +1320,9 @@ class ControlLoopSafetyTests(unittest.TestCase):
         self.assertEqual(switch_result, [(True, "RLT action active")])
         self.assertEqual(loop._active_action_policy_mode, "rlt")
         self.assertEqual(processor.buffer_size, 16)
-        expected_postfix = loop._smooth_rlt_chunk_boundary(
-            target_postfix,
-            target_prefix[-1],
-            source_steps=2,
-        )
         np.testing.assert_allclose(
             processor.peek_actions(),
-            np.concatenate((target_prefix, expected_postfix), axis=0),
+            np.concatenate((target_prefix, target_postfix), axis=0),
         )
 
     def test_tt_rtc_rejected_mlp_postfix_latches_safe_pause(
@@ -1748,6 +1529,132 @@ class ControlLoopSafetyTests(unittest.TestCase):
         self.assertTrue(loop._running)
         self.assertEqual(processor.buffer_size, 16)
 
+    def _rlt_robot_deadline_loop(self, action_dim=16, horizon=32):
+        # No SDK or ROS objects: all robot output is captured by FakeRobot.
+        prefix = np.zeros((6, action_dim), dtype=np.float64)
+        response = SimpleNamespace(
+            success=True, message="ok", chunk_size=10, action_dim=action_dim,
+            action_list=np.ones((10, action_dim)).reshape(-1).tolist(),
+            rtc_reference_chunk_size=10,
+            rtc_reference_action_list=np.ones((10, action_dim)).reshape(-1).tolist(),
+        )
+        requester = FakeRequester(response)
+        loop = self._make_loop(TTActionTimeline(), FakeRobot())
+        loop._requester = requester
+        loop._publish_to_robot = True
+        loop._action_request_mode = "tt_rtc"
+        loop._active_action_policy_mode = "rlt"
+        loop._active_rlt_robot_override = True
+        loop._tt_rtc_bootstrap_pending = False
+        loop._tt_rtc_action_dim = action_dim
+        loop._tt_rtc_horizon = horizon
+        loop._processor.push_actions(prefix)
+        loop._tt_rtc_rlt_vla_reference = np.zeros((10, action_dim))
+        return loop, requester, prefix
+
+    def test_tt_rtc_rlt_accepts_yesterday_latencies_in_both_routes(self):
+        for dim, horizon in ((16, 32), (19, 16)):
+            for publish in (False, True):
+                for latency in (0.3, 0.401, 0.481, 0.623, 0.7, 0.721, 0.99, 1.2, 4.7, 4.99):
+                    with self.subTest(dim=dim, publish=publish, latency=latency):
+                        loop, requester, prefix = self._rlt_robot_deadline_loop(dim, horizon)
+                        loop._publish_to_robot = publish
+                        now = [100.0]
+                        original = requester.get_action
+                        def get_action(*args, **kwargs):
+                            # Consume the entire prefix just as the real source
+                            # timeline does during a long inference request.
+                            while loop._processor.pop_action() is not None:
+                                pass
+                            now[0] = 100.0 + latency
+                            return original(*args, **kwargs)
+                        with patch("main_runtime.control_loop.time.monotonic", side_effect=lambda: now[0]), \
+                                patch.object(requester, "get_action", side_effect=get_action):
+                            loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt", prefix, 100.0)
+                        self.assertAlmostEqual(requester.keyword_calls[-1]["timeout_s"], 5.0)
+                        self.assertEqual(loop._processor.buffer_size, 10)
+                        self.assertTrue(loop._running, loop.tt_rtc_failure_reason)
+                        self.assertIsNone(loop.tt_rtc_failure_reason)
+                        # No samples are skipped when resuming from a hold.
+                        np.testing.assert_array_equal(loop._processor.peek_actions(), np.ones((10, dim)))
+                        self.assertEqual(loop._robot.commands, [])
+
+    def test_tt_rtc_rlt_rejects_response_beyond_five_seconds(self):
+        loop, requester, prefix = self._rlt_robot_deadline_loop()
+        now = [100.0]
+        original = requester.get_action
+        def get_action(*args, **kwargs):
+            now[0] = 105.001
+            return original(*args, **kwargs)
+        with patch("main_runtime.control_loop.time.monotonic", side_effect=lambda: now[0]), \
+                patch.object(requester, "get_action", side_effect=get_action):
+            loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt", prefix, 100.0)
+        self.assertAlmostEqual(requester.keyword_calls[-1]["timeout_s"], 5.0)
+        self.assertFalse(loop._running)
+        self.assertEqual(loop._processor.buffer_size, 0)
+        self.assertIn("5.001s > 5.000s", loop.tt_rtc_failure_reason)
+        loop.tick()
+        self.assertEqual(len(requester.calls), 1)
+        self.assertEqual(loop._robot.commands, [])
+
+    def test_tt_rtc_rlt_expired_response_budget_stops_before_rpc(self):
+        loop, requester, prefix = self._rlt_robot_deadline_loop()
+        with patch("main_runtime.control_loop.time.monotonic", return_value=105.001):
+            loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt", prefix, 100.0)
+        self.assertFalse(loop._running)
+        self.assertEqual(requester.calls, [])
+        self.assertIn("expired before", loop.tt_rtc_failure_reason)
+
+    def test_tt_rtc_rlt_response_timeout_is_configurable_and_bounded(self):
+        loop, requester, prefix = self._rlt_robot_deadline_loop()
+        loop._tt_rtc_rlt_response_timeout_s = 1.25
+        with patch("main_runtime.control_loop.time.monotonic", return_value=100.05):
+            loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt", prefix, 100.0)
+        self.assertAlmostEqual(requester.keyword_calls[-1]["timeout_s"], 1.2)
+
+        loop, requester, prefix = self._rlt_robot_deadline_loop()
+        requester.get_action_timeout_s = 0.8
+        with patch("main_runtime.control_loop.time.monotonic", return_value=100.05):
+            loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt", prefix, 100.0)
+        self.assertAlmostEqual(requester.keyword_calls[-1]["timeout_s"], 0.75)
+
+    def test_tt_rtc_rlt_conditioning_uses_executed_commands_not_raw_reference(self):
+        loop, requester, prefix = self._rlt_robot_deadline_loop()
+        loop._tt_rtc_rlt_vla_reference = np.full((10, 16), 123.0)
+        selected = loop._select_tt_rtc_vla_prefix(prefix)
+        np.testing.assert_array_equal(selected, prefix)
+        selected[:] = 7.0
+        np.testing.assert_array_equal(prefix, np.zeros((6, 16)))
+
+    def test_tt_rtc_rejects_conditioning_that_differs_from_execution_queue(self):
+        loop, requester, prefix = self._rlt_robot_deadline_loop()
+        loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt",
+                                 np.ones_like(prefix), time.monotonic(), prefix, prefix)
+        self.assertFalse(loop._running)
+        self.assertEqual(requester.calls, [])
+        self.assertEqual(loop._processor.buffer_size, 0)
+        self.assertIn("must match the queued execution commands", loop.tt_rtc_failure_reason)
+        self.assertEqual(loop._robot.commands, [])
+
+    def test_tt_rtc_rlt_response_timeout_rejects_unbounded_values(self):
+        for invalid in (0, -1, float('inf'), float('nan')):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ControlLoop(object(), tt_rtc_rlt_response_timeout_s=invalid)
+
+    def test_tt_rtc_unexpected_errors_latch_instead_of_killing_worker(self):
+        for method in ("_tt_rtc_remaining_timeout_s", "_commit_tt_rtc_chunk_locked"):
+            with self.subTest(method=method):
+                loop, requester, prefix = self._rlt_robot_deadline_loop()
+                with patch.object(loop, method, side_effect=RuntimeError("validation failed")):
+                    loop._request_and_buffer("pick", loop._generation, "tt_rtc", "rlt", prefix)
+                self.assertFalse(loop._running)
+                self.assertEqual(loop._processor.buffer_size, 0)
+                self.assertIn("unexpected", loop.tt_rtc_failure_reason)
+                calls = len(requester.calls)
+                for _ in range(5): loop.tick()
+                self.assertEqual(len(requester.calls), calls)
+                self.assertEqual(loop._robot.commands, [])
+
     def test_tt_rtc_bootstrap_uses_normal_timeout_and_requires_explicit_restart(self) -> None:
         response = SimpleNamespace(
             success=True,
@@ -1935,31 +1842,6 @@ class ControlLoopSafetyTests(unittest.TestCase):
         self.assertFalse(loop._running)
         self.assertEqual(requester.calls, [])
         self.assertIn("prefix invalid", loop.tt_rtc_failure_reason)
-
-    def test_tt_rtc_fixed_mode_rejects_partial_six_action_prefix(self) -> None:
-        requester = FakeRequester(SimpleNamespace(success=True))
-        processor = ActionChunkProcessor(
-            inference_hz=15.0,
-            control_hz=100.0,
-            postprocess=False,
-        )
-        prefix = np.zeros((5, 19), dtype=np.float64)
-        processor.push_actions(prefix)
-        loop = ControlLoop(requester=requester)
-        loop._running = True
-        loop._processor = processor
-
-        loop._request_and_buffer(
-            "pick",
-            loop._generation,
-            "tt_rtc",
-            "base",
-            prefix,
-        )
-
-        self.assertFalse(loop._running)
-        self.assertEqual(requester.calls, [])
-        self.assertIn("exactly six", loop.tt_rtc_failure_reason)
 
     def test_tt_rtc_discards_when_queued_prefix_is_not_captured_suffix(
         self,
@@ -2297,39 +2179,10 @@ class ControlLoopSafetyTests(unittest.TestCase):
         )
         requester = FakeRequester(response)
         loop = ControlLoop(requester=requester)
-        loop._running = True
-        loop._rlt_enabled = True
 
         loop._request_and_buffer("pick", loop._generation, "sync", "rlt")
 
         self.assertEqual(requester.calls, [("pick", "rlt")])
-
-    def test_boundary_smoothing_is_enabled_only_for_rlt_policy(self) -> None:
-        for policy_mode, expected_steps in (("base", None), ("rlt", 2)):
-            with self.subTest(policy_mode=policy_mode):
-                response = SimpleNamespace(
-                    success=True,
-                    message="ok",
-                    chunk_size=2,
-                    action_dim=2,
-                    action_list=[0.1, 0.2, 0.3, 0.4],
-                )
-                processor = FakeProcessor(buffer_size=0)
-                loop = ControlLoop(requester=FakeRequester(response))
-                loop._running = True
-                loop._processor = processor
-
-                loop._request_and_buffer(
-                    "pick",
-                    loop._generation,
-                    "sync",
-                    policy_mode,
-                )
-
-                self.assertEqual(
-                    processor.boundary_blend_source_steps,
-                    [expected_steps],
-                )
 
 
 if __name__ == "__main__":

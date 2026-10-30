@@ -78,6 +78,8 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
 
     def test_parser_matches_supervisor_new_and_resume_contract(self) -> None:
         common = [
+            "--training-phase",
+            "actor_warmup",
             "--dataset-root",
             "/workspace/lerobot/a-v21",
             "--output-dir",
@@ -93,7 +95,6 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
         ]
         new = build_parser().parse_args(
             [
-                "--training-phase", "actor_warmup",
                 "--initialization-mode",
                 "new",
                 "--groot-checkpoint",
@@ -105,7 +106,6 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
         )
         resumed = build_parser().parse_args(
             [
-                "--training-phase", "actor_warmup",
                 "--initialization-mode",
                 "resume",
                 "--rlt-bundle",
@@ -120,21 +120,11 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
 
     def test_actor_warmup_success_only_pool_uses_row_provenance(self) -> None:
         class Replay:
-            spec = SimpleNamespace(chunk_length=10)
             metadata = {
                 "row_provenance": [
-                    {
-                        "episode_success": True,
-                        "action_sources": ["human"] * 10,
-                    },
-                    {
-                        "episode_success": False,
-                        "action_sources": ["human"] * 10,
-                    },
-                    {
-                        "episode_success": True,
-                        "action_sources": ["vla"] * 10,
-                    },
+                    {"episode_success": True},
+                    {"episode_success": False},
+                    {"episode_success": True},
                 ]
             }
 
@@ -149,8 +139,6 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
             actor_warmup_data_scope="success_only",
         )
 
-        # Successful human and VLA behavior remain equally eligible. Their
-        # stored executed_actions determine the warmup label, not the source.
         self.assertEqual(pool, (0, 2))
         self.assertEqual(record["scope"], "success_only")
         self.assertEqual(record["replay_transition_count"], 3)
@@ -208,8 +196,9 @@ class RLTStage2TrainingCLITests(unittest.TestCase):
 
     def test_main_reports_machine_readable_error_event(self) -> None:
         argv = [
-            "--training-phase", "actor_warmup",
-                "--initialization-mode",
+            "--training-phase",
+            "actor_warmup",
+            "--initialization-mode",
             "new",
             "--dataset-root",
             "/workspace/lerobot/a-v21",

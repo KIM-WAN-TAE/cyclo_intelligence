@@ -145,6 +145,39 @@ def test_relabel_rosbag_episode_updates_existing_outcome(tmp_path):
     assert info.unlabeled_episode_indices == []
 
 
+def test_relabel_rosbag_episode_updates_existing_outcome(tmp_path):
+    task_dir = tmp_path / "task"
+    _write_episode(task_dir, 0)
+    _write_episode(task_dir, 4, episode_success=False)
+    editor = DataEditor()
+
+    success_result = editor.relabel_rosbag_episodes(
+        task_dir,
+        [0],
+        episode_success=True,
+    )
+    failure_result = editor.relabel_rosbag_episodes(
+        task_dir,
+        [4],
+        episode_success=False,
+    )
+
+    assert success_result.updated_count == 1
+    assert success_result.episode_indices == [0]
+    assert success_result.episode_success is True
+    assert failure_result.updated_count == 1
+    assert json.loads(
+        (task_dir / "0" / "episode_info.json").read_text()
+    )["episode_success"] is True
+    assert json.loads(
+        (task_dir / "4" / "episode_info.json").read_text()
+    )["episode_success"] is False
+    info = editor.get_rosbag_task_info(task_dir)
+    assert info.success_episode_indices == [0]
+    assert info.failure_episode_indices == [4]
+    assert info.unlabeled_episode_indices == []
+
+
 def test_prune_oldest_by_outcome_preserves_survivor_indices(tmp_path):
     task_dir = tmp_path / "task"
     for index, success in enumerate((True, False, True, False, True)):

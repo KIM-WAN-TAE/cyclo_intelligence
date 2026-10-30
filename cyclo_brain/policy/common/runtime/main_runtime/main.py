@@ -99,6 +99,9 @@ class MainRuntime:
                 "REFILL_LATENCY_SAMPLE_MAX_S", "2.0"
             ),
             action_request_mode=os.environ.get("ACTION_REQUEST_MODE", "async"),
+            tt_rtc_rlt_response_timeout_s=float(
+                os.environ.get("TT_RTC_RLT_RESPONSE_TIMEOUT_S", "5.0")
+            ),
         )
         self._engine_client = engine_client
         self._command_srv = None

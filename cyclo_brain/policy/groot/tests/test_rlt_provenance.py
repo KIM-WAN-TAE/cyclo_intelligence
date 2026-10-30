@@ -117,26 +117,40 @@ def _write_checkpoint(
 
 
 class RLTProvenanceTests(unittest.TestCase):
-    def test_dual_arm_32x16_profile_has_distinct_codec(self) -> None:
+    def test_16d_codec_matches_the_trained_arm_only_projection(self):
+        contract = rlt_action_codec_contract(16)
+        self.assertEqual(contract["mapping"]["group_order"], ["arm_left", "arm_right"])
+        self.assertEqual(contract["mapping"]["selected_source_indices"], list(range(16)))
+        self.assertEqual(contract["mapping"]["dropped_source_indices"], list(range(16, 22)))
+        self.assertEqual(rlt_action_codec_id(16),
+                         "sha256:5e031862a5e2779722b4d03e17cf11eba1ea289a81108ff91d73d6dbd6f357ab")
+
+    def test_32x16_processor_and_statistics_are_supported_without_odometry(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "model"
-            _write_checkpoint(root)
-            legacy = build_groot_rlt_provenance(root)
-            processor = _processor()
+            checkpoint = Path(temporary) / "checkpoint"
+            _write_checkpoint(checkpoint)
+            processor_path = checkpoint / "processor_config.json"
+            processor = json.loads(processor_path.read_text())
             modalities = processor["processor_kwargs"]["modality_configs"]["new_embodiment"]
             for domain in ("state", "action"):
                 modalities[domain]["modality_keys"] = ["arm_left", "arm_right"]
             modalities["action"]["delta_indices"] = list(range(32))
             modalities["action"]["action_configs"] = modalities["action"]["action_configs"][:2]
-            (root / "processor_config.json").write_text(json.dumps(processor))
-            current = build_groot_rlt_provenance(root)
-            self.assertEqual((current.reference_horizon, current.action_dim), (32, 16))
-            self.assertEqual(current.weight_fingerprint, legacy.weight_fingerprint)
-            self.assertNotEqual(current.action_codec_id, legacy.action_codec_id)
-            self.assertEqual(current.action_codec_id, rlt_action_codec_id(16))
-            mapping = rlt_action_codec_contract(16)["mapping"]
-            self.assertEqual(mapping["selected_source_indices"], list(range(16)))
-            self.assertEqual(mapping["dropped_source_indices"], list(range(16, 22)))
+            processor_path.write_text(json.dumps(processor))
+            statistics_path = checkpoint / "statistics.json"
+            statistics = json.loads(statistics_path.read_text())
+            for domain in ("state", "action"):
+                del statistics["new_embodiment"][domain]["odometry"]
+            statistics_path.write_text(json.dumps(statistics))
+            before = {p: p.read_bytes() for p in checkpoint.iterdir()}
+            provenance = build_groot_rlt_provenance(checkpoint)
+            self.assertEqual((provenance.reference_horizon, provenance.action_dim), (32, 16))
+            self.assertEqual(provenance.action_codec_id, rlt_action_codec_id(16))
+            self.assertEqual(before, {p: p.read_bytes() for p in checkpoint.iterdir()})
+            modalities["action"]["modality_keys"].reverse()
+            processor_path.write_text(json.dumps(processor))
+            with self.assertRaisesRegex(RLTProvenanceError, "modality order"):
+                build_groot_rlt_provenance(checkpoint)
 
     def test_identity_is_path_and_json_format_independent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

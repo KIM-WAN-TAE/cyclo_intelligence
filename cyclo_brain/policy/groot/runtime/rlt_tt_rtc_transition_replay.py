@@ -1,44 +1,52 @@
-"""Build TT-RTC TD samples from saved inputs, without a model forward.
+"""Observed discounted episode-return targets for every TT-RTC decision.
 
-A decision observes the robot while six commands remain queued. Its new ten
-commands execute next. The next decision follows four of those new commands.
-Near the recording's terminal boundary, use the observed discounted return
-rather than inventing an incomplete next ten-action behavior chunk.
+Observation t conditions on six queued commands and predicts actions t+6:t+16.
+Each complete recorded window learns S * gamma**(N-t-1), with no next-Q
+bootstrap. Zero bootstrap means direct return supervision, not episode done.
+Actor features and legacy TD replay can be converted without VLA inference.
 """
 from collections import defaultdict
 import math
 import torch
 
+from cyclo_brain.contracts.rlt import (
+    TT_RTC_RETURN_CACHE_SUBDIR,
+    TT_RTC_RETURN_REWARD_CONTRACT,
+)
 from .rlt_stage2_dataset import RLTStage2FeatureReplay
 from .rlt_tt_rtc_actor_replay import ROLE as ACTOR_ROLE, PREFIX
 
 ROLE = "tt_rtc_transition/v1"
-CACHE_SUBDIR = "tt_rtc_transition_v1"
-REWARD_CONTRACT = "tt_rtc_decision_td_with_observed_terminal_return/v1"
+CACHE_SUBDIR = TT_RTC_RETURN_CACHE_SUBDIR
+REWARD_CONTRACT = TT_RTC_RETURN_REWARD_CONTRACT
 
 
-def build_tt_rtc_transition_replay(actor_replay, *, output_root, discount=0.99):
-    if actor_replay.metadata.get("replay_role") != ACTOR_ROLE:
-        raise ValueError("TT-RTC transitions require saved prefix-conditioned Actor inputs")
-    if isinstance(discount, bool) or not math.isfinite(discount) or not 0 < discount <= 1:
+def discounted_terminal_return_targets(replay, *, discount=None):
+    """Validate recorded windows and compute one return per observation."""
+    if replay.metadata.get("replay_role") not in {ACTOR_ROLE, ROLE}:
+        raise ValueError("TT-RTC returns require saved prefix-conditioned inputs")
+    if discount is None:
+        discount = replay.metadata.get("config", {}).get("discount", 0.99)
+    if (isinstance(discount, bool) or not isinstance(discount, (int, float))
+            or not math.isfinite(discount) or not 0 < discount <= 1):
         raise ValueError("TT-RTC discount must be in (0, 1]")
-    if actor_replay.metadata.get("terminal_hold_policy"):
-        raise ValueError("Terminal-hold Actor replay contains synthetic targets; prepare a separate real-transition RL replay")
-    if actor_replay.metadata.get("mlp_normalization"):
-        raise ValueError("MLP-normalized Actor replay cannot be converted to legacy TD transitions")
-    spec = actor_replay.spec
-    if spec.chunk_length != 10 or actor_replay.metadata.get("prefix_length") != PREFIX:
-        raise ValueError("TT-RTC transitions require ten actions and six queued commands")
-    rows = actor_replay.metadata.get("row_provenance", [])
-    if len(rows) != len(actor_replay):
+    if replay.metadata.get("terminal_hold_policy"):
+        raise ValueError("Terminal-hold Actor replay contains synthetic targets; real windows are required")
+    if replay.spec.chunk_length != 10 or replay.metadata.get("prefix_length") != PREFIX:
+        raise ValueError("TT-RTC returns require ten actions and six queued commands")
+    rows = replay.metadata.get("row_provenance", [])
+    if not rows or len(rows) != len(replay):
         raise ValueError("TT-RTC observation/action provenance is incomplete")
     episodes = defaultdict(dict)
     for i, row in enumerate(rows):
         t = row.get("observation_frame_index")
         if (type(t) is not int or t < 0 or row.get("action_start_frame_index") != t + PREFIX
-                or row.get("action_stop_frame_index") != t + PREFIX + spec.chunk_length
+                or row.get("action_stop_frame_index") != t + PREFIX + 10
                 or type(row.get("episode_success")) is not bool):
             raise ValueError("TT-RTC observation/action offsets or outcomes disagree")
+        if (row.get("synthetic_hold") or any(row.get("prefix_padding_mask", []))
+                or any(row.get("target_padding_mask", []))):
+            raise ValueError("TT-RTC returns require real recorded windows, without synthetic padding")
         key = (row["dataset_root"], row["episode_index"])
         if t in episodes[key]:
             raise ValueError("Duplicate TT-RTC observation frame")
@@ -47,67 +55,90 @@ def build_tt_rtc_transition_replay(actor_replay, *, output_root, discount=0.99):
     for key, indices in episodes.items():
         if sorted(indices) != list(range(max(indices) + 1)):
             raise ValueError("TT-RTC stride-one replay has missing observation frames")
-        length = max(indices) + PREFIX + spec.chunk_length
+        length = max(indices) + PREFIX + 10
         if len({rows[i]["episode_success"] for i in indices.values()}) != 1:
             raise ValueError("TT-RTC episode outcomes disagree")
+        for i in indices.values():
+            recorded_length = rows[i].get("episode_length", length)
+            if type(recorded_length) is not int or recorded_length != length:
+                raise ValueError("TT-RTC episode length disagrees with complete recorded windows")
         lengths[key] = length
+    values = [float(row["episode_success"]) * discount ** (
+        lengths[(row["dataset_root"], row["episode_index"])] - row["observation_frame_index"] - 1
+    ) for row in rows]
+    return values, lengths, float(discount)
 
-    tensors = {k: v.clone() for k, v in actor_replay.tensors.items()}
-    n = len(actor_replay)
+
+def as_discounted_terminal_return_replay(replay, *, discount=None):
+    """Return an independent MC replay, preserving its state/action codec."""
+    values, lengths, discount = discounted_terminal_return_targets(replay, discount=discount)
+    tensors = {k: v.clone() for k, v in replay.tensors.items()}
+    anchor = tensors["z_rl"]
     tensors.update(
-        reward=torch.zeros(n, 1), bootstrap_discount=torch.zeros(n, 1),
+        reward=anchor.new_tensor(values).reshape(-1, 1),
+        bootstrap_discount=anchor.new_zeros(len(values), 1),
         next_z_rl=torch.zeros_like(tensors["z_rl"]),
         next_proprio=torch.zeros_like(tensors["proprio"]),
         next_reference_actions=torch.zeros_like(tensors["reference_actions"]),
         next_committed_prefix=torch.zeros_like(tensors["committed_prefix"]),
     )
+    starts = {(row["dataset_root"], row["episode_index"], row["observation_frame_index"])
+              for row in replay.metadata["row_provenance"]}
     provenance = []
-    terminal_returns = 0
-    for i, row in enumerate(rows):
+    for row in replay.metadata["row_provenance"]:
         key = (row["dataset_root"], row["episode_index"])
         t = row["observation_frame_index"]
-        # Prefix 6 + first 4 new commands = ten control steps between requests.
-        next_t = t + spec.chunk_length
-        next_i = episodes[key].get(next_t)
-        if next_i is not None:
-            for current, following in (("z_rl", "next_z_rl"), ("proprio", "next_proprio"),
-                                       ("reference_actions", "next_reference_actions"),
-                                       ("committed_prefix", "next_committed_prefix")):
-                tensors[following][i].copy_(tensors[current][next_i])
-            elapsed = spec.chunk_length
-            tensors["bootstrap_discount"][i, 0] = discount ** elapsed
-            target_end = next_t
-        else:
-            # All ten current actions were recorded. Only the NEXT behavior
-            # chunk is short. Use the real episode's remaining return, including
-            # its terminal reward. Do not pad actions or pretend the next request
-            # itself was terminal. This is an observed behavior-return backup.
-            elapsed = lengths[key] - t
-            target_end = lengths[key]
-            tensors["reward"][i, 0] = discount ** (elapsed - 1) if row["episode_success"] else 0.0
-            terminal_returns += 1
-        provenance.append({**row,
-            "episode_length": lengths[key],
-            "next_request_after_action_steps": spec.chunk_length - PREFIX,
-            "next_request_frame_index": next_t,
-            "next_observation_frame_index": next_t if next_i is not None else None,
-            "target_end_frame_index": target_end,
-            "elapsed_steps": elapsed,
-            "target_kind": "decision_td" if next_i is not None else "observed_terminal_return",
-            "terminal_return": next_i is None,
+        next_t = t + 10
+        provenance.append({**row, "episode_length": lengths[key],
+            "next_request_after_action_steps": 4, "next_request_frame_index": next_t,
+            "next_observation_frame_index": next_t if (*key, next_t) in starts else None,
+            "target_end_frame_index": lengths[key], "elapsed_steps": lengths[key] - t,
+            "target_kind": "observed_terminal_return", "terminal_return": True,
         })
-    metadata = {**actor_replay.metadata,
-        "replay_role": ROLE,
+    metadata = {**replay.metadata, "replay_role": ROLE,
         "supported_training_phases": ["actor_warmup", "critic_warmup", "rl"],
-        "config": {**actor_replay.metadata.get("config", {}), "discount": float(discount),
-                   "decision_interval_steps": spec.chunk_length},
+        "config": {**replay.metadata.get("config", {}), "discount": discount,
+                   "decision_interval_steps": 10, "return_target": "observed_episode_return"},
         "timing_contract": "reconstructed_fixed_prefix_6_output_10/v1",
-        "reward_contract": REWARD_CONTRACT,
-        "terminal_return_count": terminal_returns,
+        "reward_contract": REWARD_CONTRACT, "target_estimator": "monte_carlo",
+        "bootstrap_policy": "disabled_for_observed_returns",
+        "terminal_return_count": len(values), "transition_count": len(values),
         "row_provenance": provenance,
     }
-    # Validation reports refer to the old row/tensor artifact; revalidate the new one.
     metadata.pop("data_validation", None)
-    replay = RLTStage2FeatureReplay(spec, tensors, metadata=metadata)
+    return RLTStage2FeatureReplay(replay.spec, tensors, metadata=metadata)
+
+
+def build_tt_rtc_transition_replay(actor_replay, *, output_root, discount=0.99):
+    """Build the default TT-RTC Critic/RL replay with all-interval returns."""
+    replay = as_discounted_terminal_return_replay(actor_replay, discount=discount)
     replay.save(output_root)
-    return RLTStage2FeatureReplay.load(output_root, expected_spec=spec)
+    return RLTStage2FeatureReplay.load(output_root, expected_spec=replay.spec)
+
+
+def main():
+    """Migrate a saved replay into a new directory, without model inference."""
+    import argparse
+    import json
+    from pathlib import Path
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input-replay', required=True)
+    parser.add_argument('--output-dir', required=True)
+    parser.add_argument('--discount', type=float, default=None)
+    args = parser.parse_args()
+    source = Path(args.input_replay).expanduser().absolute()
+    output = Path(args.output_dir).expanduser().absolute()
+    if output.is_symlink() or output.resolve() == source.resolve() or (
+            output.exists() and (not output.is_dir() or any(output.iterdir()))):
+        raise ValueError('Return replay output must be a new or empty directory separate from the source')
+    replay = RLTStage2FeatureReplay.load(source)
+    converted = as_discounted_terminal_return_replay(replay, discount=args.discount)
+    converted.save(output)
+    print(json.dumps({'replay_path': str(output), 'transition_count': len(converted),
+        'reward_contract': REWARD_CONTRACT, 'target_estimator': 'monte_carlo',
+        'positive_return_count': int((converted.tensors['reward'] > 0).sum()),
+        'average_return': converted.average_reward}, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

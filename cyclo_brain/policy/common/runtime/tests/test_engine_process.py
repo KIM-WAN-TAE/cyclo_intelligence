@@ -61,37 +61,29 @@ class FakeEngine:
 
 
 class EngineWorkerTests(unittest.TestCase):
-    def test_policy_update_commands_preserve_sequence_and_reject_other_engines(self):
+    def test_insertion_context_uses_typed_wire_fields_without_joint_actions(self):
         engine = FakeEngine()
-        request = EngineCommandRequest(command=11, seq_id=52, rlt_bundle_path='/bundle')
+        engine.load_policy = lambda request: {'success': True, 'chunk_size': 32,
+            'action_dim': 16, 'rlt_execution_mode': 'insertion_step'}
+        engine.get_action_chunk = lambda request: {'success': True,
+            'action_domain': 'insertion_features', 'action_dim': 16,
+            'rlt_z_rl': np.zeros((1,2048)), 'rlt_reference_actions': np.ones((1,10,16)),
+            'rlt_context_time_ns': 12345}
         worker = EngineWorker(engine)
-        rejected = worker.handle(request)
-        self.assertFalse(rejected.success)
-        self.assertEqual(rejected.seq_id, 52)
-        engine.policy_update_command = lambda req: {
-            'success': req.rlt_bundle_path == '/bundle', 'message': 'queued',
-        }
-        accepted = worker.handle(request)
-        self.assertTrue(accepted.success)
-        self.assertEqual(accepted.message, 'queued')
-        self.assertEqual(accepted.seq_id, 52)
+        loaded = worker.handle(EngineCommandRequest(command=CMD_LOAD_POLICY))
+        self.assertEqual(loaded.rlt_execution_mode, 'insertion_step')
+        response = worker.handle(EngineCommandRequest(command=CMD_GET_ACTION))
+        self.assertEqual(response.action_domain, 'insertion_features')
+        self.assertEqual((response.chunk_size, response.action_list), (0, []))
+        self.assertEqual((len(response.rlt_z_rl),len(response.rlt_reference_actions)), (2048,160))
+        self.assertEqual(response.rlt_context_time_ns, 12345)
 
-    def test_load_response_carries_model_shape_and_tt_rtc_delay_profile(self):
+    def test_load_response_carries_model_shape_without_new_message_fields(self):
         engine = FakeEngine()
-        engine.load_policy = lambda _request: {
-            "success": True,
-            "chunk_size": 20,
-            "action_dim": 16,
-            "rtc_min_delay_steps": 6,
-            "rtc_max_delay_steps": 8,
-        }
+        engine.load_policy = lambda _request: {"success": True, "chunk_size": 32, "action_dim": 16}
         response = EngineWorker(engine).handle(EngineCommandRequest(command=CMD_LOAD_POLICY))
         self.assertTrue(response.success)
-        self.assertEqual((response.chunk_size, response.action_dim), (20, 16))
-        self.assertEqual(
-            (response.rtc_min_delay_steps, response.rtc_max_delay_steps),
-            (6, 8),
-        )
+        self.assertEqual((response.chunk_size, response.action_dim), (32, 16))
 
     def test_tt_rtc_protocol_round_trip_preserves_prefix(self) -> None:
         request = EngineCommandRequest(

@@ -64,3 +64,10 @@ int32 rtc_max_delay_steps
 int32 rtc_reference_chunk_size
 float64[] action_list
 float64[] rtc_reference_action_list
+
+# Insertion RLT transfers frozen features, never residuals disguised as joints.
+string action_domain
+string rlt_execution_mode
+float64[] rlt_z_rl
+float64[] rlt_reference_actions
+uint64 rlt_context_time_ns

@@ -66,6 +66,13 @@ class InferenceRequester:
             ),
             rlt_enabled=bool(getattr(request, "rlt_enabled", False)),
             rlt_bundle_path=str(getattr(request, "rlt_bundle_path", "") or ""),
+            rlt_dataset_paths=[
+                str(value)
+                for value in list(
+                    getattr(request, "rlt_dataset_paths", []) or []
+                )
+            ],
+            rlt_max_updates=int(getattr(request, "rlt_max_updates", 0)),
             action_policy_mode="base",
             action_request_mode=str(
                 getattr(request, "action_request_mode", "") or "async"
@@ -115,6 +122,18 @@ class InferenceRequester:
             with self._lock:
                 self._get_action_in_flight = False
 
+    def policy_update_command(self, request: Any) -> EngineCommandResponse:
+        command = int(request.command)
+        if command not in POLICY_UPDATE_COMMANDS:
+            raise ValueError(f"Unknown RLT policy update command: {command}")
+        return self._call(EngineCommandRequest(
+            command=command,
+            seq_id=self._next_seq_id(),
+            rlt_bundle_path=str(getattr(request, "rlt_bundle_path", "") or ""),
+            rlt_dataset_paths=list(getattr(request, "rlt_dataset_paths", []) or []),
+            rlt_max_updates=int(getattr(request, "rlt_max_updates", 0) or 0),
+        ), self._get_action_timeout_s)
+
     def unload_policy(self, timeout_s: float | None = None) -> EngineCommandResponse:
         seq_id = self._next_seq_id()
         request = EngineCommandRequest(command=CMD_UNLOAD_POLICY, seq_id=seq_id)
@@ -122,15 +141,6 @@ class InferenceRequester:
             request,
             self._load_policy_timeout_s if timeout_s is None else timeout_s,
         )
-
-    def policy_update(self, command: int, bundle_path: str, dataset_paths=None, *, max_updates=0) -> EngineCommandResponse:
-        if command not in POLICY_UPDATE_COMMANDS:
-            raise ValueError("Unknown policy update command")
-        return self._call(EngineCommandRequest(
-            command=command, seq_id=self._next_seq_id(), rlt_bundle_path=bundle_path,
-            rlt_dataset_paths=list(dataset_paths or []),
-            rlt_max_updates=max_updates,
-        ), self._get_action_timeout_s)
 
     def _next_seq_id(self) -> int:
         with self._lock:

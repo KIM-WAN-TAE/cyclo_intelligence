@@ -171,13 +171,13 @@ export default function RLTArchitectureDiagram({
           <div
             className="flex items-center justify-center text-[#aaa295]"
             role="img"
-            aria-label="Action MLP to 10 by D action chunk"
+            aria-label="Action MLP to 10 by 19 action chunk"
           >
             <MdArrowDownward size={15} aria-hidden="true" />
           </div>
 
           <div className="flex min-h-[44px] items-center justify-center rounded-lg border border-[#9faf9f] bg-white px-3 text-[12px] font-semibold text-[#47604c]">
-            10 × D action chunk
+            10 × 19 action chunk
           </div>
         </div>
       </div>

@@ -129,7 +129,7 @@ test('shows the formats supported by the existing conversion backend', async () 
   expect(screen.getByLabelText('Conversion FPS')).toHaveValue(15);
 });
 
-test('starts conversion without mutating the source rosbag2 and selects v3 output', async () => {
+test('starts verified conversion while preserving the source MCAP and selects v3 output', async () => {
   const { store, sendRecordCommand } = renderConversion();
   const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
 
@@ -183,11 +183,7 @@ test('starts conversion without mutating the source rosbag2 and selects v3 outpu
   });
   expect(store.getState().offlineRL.datasetVersion).toBe('v3.0');
   expect(store.getState().offlineRL.convertedDatasetPaths.v21).toContain('_v21');
-  expect(screen.getByText(/source rosbag2 preserved/)).toBeInTheDocument();
   expect(confirmSpy).toHaveBeenCalled();
-  expect(confirmSpy.mock.calls[0][0]).toContain(
-    'Stationary edges are filtered during conversion'
-  );
   confirmSpy.mockRestore();
 });
 

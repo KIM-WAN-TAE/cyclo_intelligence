@@ -149,7 +149,7 @@ def materialize_tt_rtc_actor_replay(sources, *, extractor, spec, output_root,
             rows['executed_actions'].append(torch.from_numpy(target.copy()))
             rows['committed_prefix'].append(torch.from_numpy(prefix.copy()))
             target_labels = [frame_labels[i] for i in target_indices]
-            rows['imitation_mask'].append(torch.tensor([v=='human' for v in target_labels],dtype=torch.float32))
+            rows['imitation_mask'].append(torch.tensor([v == 'human' for v in target_labels], dtype=torch.bool))
             provenance.append(dict(dataset_root=str(source.root), episode_index=episode.episode_index,
                 start_frame_index=t, observation_frame_index=t, prefix_start_frame_index=t,
                 action_start_frame_index=begin, action_stop_frame_index=end,

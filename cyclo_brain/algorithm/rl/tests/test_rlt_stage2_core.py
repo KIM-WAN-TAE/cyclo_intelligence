@@ -350,6 +350,40 @@ class RLTStage2CoreTest(unittest.TestCase):
             self.assertEqual(learner.update(batch), restored.update(batch))
             _assert_tree_equal(self, learner.state_dict(), restored.state_dict())
 
+    def test_shadow_load_preserves_and_validates_training_joint_codec(self):
+        import numpy as np
+        from cyclo_brain.algorithm.rl.rlt.normalization import fit_normalization
+        from cyclo_brain.model.common import RLT_ACTION_GROUP_NAMES
+
+        names = [name for key, joints in RLT_ACTION_GROUP_NAMES.items()
+                 if key != "odometry" for name in joints]
+        norm = fit_normalization(
+            np.zeros((2, 16)), np.ones((2, 16)), joint_names=names,
+            vla_lower=[-2.0] * 16, vla_upper=[2.0] * 16,
+            source_fingerprint="a" * 64,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _run(root, action_dim=16)
+            bundle = run.save(root / "bundle")
+            artifact = bundle / "artifacts/rlt_actor.pt"
+            payload = torch.load(artifact, map_location="cpu", weights_only=True)
+            payload["config"]["mlp_normalization"] = norm
+            torch.save(payload, artifact)
+            policy = load_groot_rlt_shadow_policy(
+                bundle / "artifacts/rl_token_encoder.pt", artifact,
+                expected_action_dim=16,
+            )
+            self.assertEqual(policy.actor.mlp_normalization, norm)
+            self.assertIsNot(policy.actor.mlp_normalization, norm)
+            payload["config"]["mlp_normalization"]["action"]["lower"][0] -= 1.0
+            torch.save(payload, artifact)
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                load_groot_rlt_shadow_policy(
+                    bundle / "artifacts/rl_token_encoder.pt", artifact,
+                    expected_action_dim=16,
+                )
+
     def test_32x16_update_save_resume_and_prefix_slice(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -369,6 +403,7 @@ class RLTStage2CoreTest(unittest.TestCase):
                 bundle / "artifacts/rl_token_encoder.pt",
                 bundle / "artifacts/rlt_actor.pt", expected_action_dim=16,
             )
+            self.assertIsNone(policy.actor.mlp_normalization)
             output = policy(
                 torch.randn(2, 4, 8), torch.ones(2, 4, dtype=torch.bool),
                 torch.ones(2, 4, dtype=torch.bool), torch.randn(2, 16),
@@ -448,6 +483,7 @@ class RLTStage2CoreTest(unittest.TestCase):
                 bundle / "artifacts/rl_token_encoder.pt",
                 bundle / "artifacts/rlt_actor.pt",
             )
+            self.assertIsNone(policy.actor.mlp_normalization)
             output = policy(
                 torch.randn(2, 4, 8),
                 torch.ones(2, 4, dtype=torch.bool),

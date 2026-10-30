@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from typing import List, Optional
+
 from engine_process.protocol import POLICY_UPDATE_COMMANDS
 
 
@@ -28,17 +29,6 @@ class ServiceHandler:
     def handle(self, request):
         cmd = int(request.command)
         try:
-            if cmd in POLICY_UPDATE_COMMANDS:
-                if not self._session.loaded:
-                    return self._make_response(False, "LOAD first")
-                response = self._requester.policy_update(
-                    cmd, str(getattr(request, "rlt_bundle_path", "") or ""),
-                    **({'dataset_paths': list(getattr(request, 'rlt_dataset_paths', []) or [])}
-                       if cmd == 14 else {}),
-                    **({'max_updates': int(getattr(request, 'rlt_max_updates', 0) or 0)}
-                       if cmd == 12 else {}),
-                )
-                return self._make_response(response.success, response.message)
             if cmd == CMD_LOAD:
                 return self._load(request)
             if cmd == CMD_START:
@@ -55,6 +45,11 @@ class ServiceHandler:
                 return self._update_instruction(request)
             if cmd == CMD_SET_ACTION_POLICY:
                 return self._set_action_policy(request)
+            if cmd in POLICY_UPDATE_COMMANDS:
+                if not self._session.loaded:
+                    return self._make_response(False, "LOAD first")
+                response = self._requester.policy_update_command(request)
+                return self._make_response(response.success, response.message)
             return self._make_response(False, f"Unknown command: {cmd}")
         except Exception as e:
             return self._make_response(False, str(e))
@@ -89,33 +84,34 @@ class ServiceHandler:
             return self._make_response(False, response.message)
 
         action_keys = list(response.action_keys)
+        try:
+            self._configure_loaded_policy(request, response, action_keys, control_hz,
+                                          initial_pose_sync_duration_s)
+        except Exception:
+            self._control_loop.deconfigure()
+            self._requester.unload_policy()
+            raise
         self._session.mark_loaded(
             robot_type=request.robot_type,
             task_instruction=request.task_instruction or "",
             action_keys=action_keys,
             publish_to_robot=bool(getattr(request, "publish_to_robot", False)),
         )
-        rtc_max_delay_steps = int(
-            getattr(response, "rtc_max_delay_steps", 0) or 0
-        )
-        rtc_min_delay_steps = int(
-            getattr(response, "rtc_min_delay_steps", 0) or 0
-        )
+        return self._make_response(True, response.message or "loaded", action_keys)
+
+    def _configure_loaded_policy(self, request, response, action_keys, control_hz,
+                                 initial_pose_sync_duration_s):
         self._control_loop.configure(
             robot_type=request.robot_type,
-            task_instruction=self._session.task_instruction,
+            task_instruction=request.task_instruction or "",
             action_keys=action_keys,
             publish_to_robot=bool(getattr(request, "publish_to_robot", False)),
             action_request_mode=getattr(request, "action_request_mode", "async"),
             rlt_enabled=bool(getattr(request, "rlt_enabled", False)),
+            rlt_execution_mode=str(getattr(response, "rlt_execution_mode", "") or ""),
+            rlt_bundle_path=str(getattr(request, "rlt_bundle_path", "") or ""),
             tt_rtc_horizon=int(getattr(response, "chunk_size", 0) or 16),
             tt_rtc_action_dim=int(getattr(response, "action_dim", 0) or 19),
-            tt_rtc_min_delay_steps=(
-                rtc_min_delay_steps if rtc_max_delay_steps > 0 else None
-            ),
-            tt_rtc_max_delay_steps=(
-                rtc_max_delay_steps if rtc_max_delay_steps > 0 else None
-            ),
             control_hz=control_hz,
             initial_pose_sync=bool(getattr(request, "initial_pose_sync", False)),
             initial_pose_sync_duration_s=initial_pose_sync_duration_s,
@@ -130,7 +126,6 @@ class ServiceHandler:
                 )
             ),
         )
-        return self._make_response(True, response.message or "loaded", action_keys)
 
     def _start(self, request):
         publish_to_robot = self._require_loaded_publish_mode(request)
@@ -218,6 +213,9 @@ class ServiceHandler:
             ),
             timeout_s=5.0,
         )
+        native = getattr(self._control_loop, '_native_insertion', None)
+        if success and mode == 'rlt' and native is not None and not native.physical:
+            message += '; simulation reset to recorded insertion state; robot output disabled'
         return self._make_response(success, message)
 
     def _make_response(

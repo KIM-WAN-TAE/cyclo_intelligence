@@ -82,6 +82,14 @@ class RosbagRelabelResult:
 
 
 @dataclass
+class RosbagRelabelResult:
+    task_dir: Path
+    updated_count: int
+    episode_indices: List[int]
+    episode_success: bool
+
+
+@dataclass
 class RosbagTaskInfo:
     task_dir: Path
     episode_count: int
@@ -549,6 +557,54 @@ class DataEditor:
             raise ValueError('Oldest pruning must leave at least one episode')
         result = self.delete_rosbag_episodes(task_dir, selected, compact=False)
         return result, selected
+
+    def relabel_rosbag_episodes(
+        self,
+        task_dir: Path,
+        indices: List[int],
+        *,
+        episode_success: bool,
+    ) -> RosbagRelabelResult:
+        """Set the recorded outcome for existing episode directories."""
+        if not task_dir.is_dir():
+            raise FileNotFoundError(f'Task folder not found: {task_dir}')
+        if not indices:
+            raise ValueError('No episode indices provided')
+        if not isinstance(episode_success, bool):
+            raise ValueError('episode_success must be a boolean')
+
+        unique_indices = sorted(set(int(index) for index in indices))
+        existing_dirs = {}
+        for episode in _list_episode_dirs(task_dir):
+            try:
+                existing_dirs[int(episode.name)] = episode
+            except ValueError:
+                continue
+
+        missing = [index for index in unique_indices if index not in existing_dirs]
+        if missing:
+            raise FileNotFoundError(
+                f'Episode indices not found in {task_dir}: {missing}'
+            )
+
+        for index in unique_indices:
+            info_path = existing_dirs[index] / 'episode_info.json'
+            info = FileIO.read_json(info_path, default={}) or {}
+            info['episode_index'] = index
+            info['episode_success'] = episode_success
+            if not FileIO.write_json(info_path, info):
+                raise OSError(f'Failed to update episode outcome: {info_path}')
+            self._log(
+                f'Relabeled episode {index} as '
+                f'{"Success" if episode_success else "Fail"}: {info_path}'
+            )
+
+        return RosbagRelabelResult(
+            task_dir=task_dir,
+            updated_count=len(unique_indices),
+            episode_indices=unique_indices,
+            episode_success=episode_success,
+        )
 
     def relabel_rosbag_episodes(
         self,

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "reference_id": "task_000388_ep1_seg4_head_v1",
+  "model_name": "OMX single-part model",
+  "task": "Task_000388_OMX_Insert_F2_Intern_MCAP",
+  "episode": 1,
+  "segment": "1_4",
+  "camera": "head",
+  "topic": "/camera_head/camera_head/color/image_raw",
+  "video_relative_path": "rosbag2/Task_000388_OMX_Insert_F2_Intern_MCAP/1/videos/1_4/cam_head.mp4",
+  "video_sha256": "8673a04fc77656d890c81bc3afa359fd3837abc4a0e8b7c7d6afb3737c0c5b9e",
+  "frame_time_s": 18.0,
+  "width": 640,
+  "height": 480,
+  "anchor_roi": [455, 210, 640, 420],
+  "vertical_cm_per_px": 0.2
+}

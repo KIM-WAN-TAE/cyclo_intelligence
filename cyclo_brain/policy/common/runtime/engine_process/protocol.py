@@ -27,7 +27,8 @@ import numpy as np
 CMD_LOAD_POLICY = 0
 CMD_GET_ACTION = 1
 CMD_UNLOAD_POLICY = 2
-# Shared numeric commands on InferenceCommand and EngineCommand.
+
+# Keep policy-update command numbers aligned with InferenceCommand and the UI.
 CMD_POLICY_UPDATE_STATUS = 8
 CMD_POLICY_AUTO_APPLY_ON = 9
 CMD_POLICY_AUTO_APPLY_OFF = 10
@@ -36,7 +37,11 @@ CMD_ASYNC_RL_ON = 12
 CMD_ASYNC_RL_OFF = 13
 CMD_ASYNC_RL_DATASETS = 14
 CMD_ASYNC_RL_SAVE = 15
-POLICY_UPDATE_COMMANDS = frozenset(range(8, 16))
+POLICY_UPDATE_COMMANDS = frozenset({
+    CMD_POLICY_UPDATE_STATUS, CMD_POLICY_AUTO_APPLY_ON, CMD_POLICY_AUTO_APPLY_OFF,
+    CMD_POLICY_APPLY, CMD_ASYNC_RL_ON, CMD_ASYNC_RL_OFF, CMD_ASYNC_RL_DATASETS,
+    CMD_ASYNC_RL_SAVE,
+})
 
 
 ENGINE_COMMAND_REQUEST_DEF = """\
@@ -72,6 +77,11 @@ int32 rtc_max_delay_steps
 int32 rtc_reference_chunk_size
 float64[] action_list
 float64[] rtc_reference_action_list
+string action_domain
+string rlt_execution_mode
+float64[] rlt_z_rl
+float64[] rlt_reference_actions
+uint64 rlt_context_time_ns
 """
 
 
@@ -110,6 +120,11 @@ class EngineCommandResponse:
     rtc_reference_chunk_size: int = 0
     action_list: List[float] = field(default_factory=list)
     rtc_reference_action_list: List[float] = field(default_factory=list)
+    action_domain: str = "physical"
+    rlt_execution_mode: str = ""
+    rlt_z_rl: List[float] = field(default_factory=list)
+    rlt_reference_actions: List[float] = field(default_factory=list)
+    rlt_context_time_ns: int = 0
 
 
 def request_from_message(message: Any) -> EngineCommandRequest:
@@ -129,8 +144,11 @@ def request_from_message(message: Any) -> EngineCommandRequest:
         ),
         rlt_enabled=bool(getattr(message, "rlt_enabled", False)),
         rlt_bundle_path=str(getattr(message, "rlt_bundle_path", "") or ""),
-        rlt_dataset_paths=list(getattr(message, "rlt_dataset_paths", []) or []),
-        rlt_max_updates=int(getattr(message, 'rlt_max_updates', 0) or 0),
+        rlt_dataset_paths=[
+            str(value)
+            for value in list(getattr(message, "rlt_dataset_paths", []) or [])
+        ],
+        rlt_max_updates=int(getattr(message, "rlt_max_updates", 0)),
         action_policy_mode=str(
             getattr(message, "action_policy_mode", "") or "base"
         ),
@@ -150,7 +168,9 @@ def response_from_message(message: Any) -> EngineCommandResponse:
     """Normalize a ROS/Zenoh response object into a dataclass."""
     action_keys = getattr(message, "action_keys", None)
     action_list = getattr(message, "action_list", None)
-    reference_action_list = getattr(message, "rtc_reference_action_list", None)
+    rtc_reference_action_list = getattr(
+        message, "rtc_reference_action_list", None
+    )
     return EngineCommandResponse(
         success=bool(getattr(message, "success", False)),
         seq_id=int(getattr(message, "seq_id", 0)),
@@ -165,10 +185,15 @@ def response_from_message(message: Any) -> EngineCommandResponse:
         ),
         action_list=[float(v) for v in list(action_list)] if action_list is not None else [],
         rtc_reference_action_list=(
-            [float(v) for v in list(reference_action_list)]
-            if reference_action_list is not None
+            [float(v) for v in list(rtc_reference_action_list)]
+            if rtc_reference_action_list is not None
             else []
         ),
+        action_domain=str(getattr(message, "action_domain", "physical") or "physical"),
+        rlt_execution_mode=str(getattr(message, "rlt_execution_mode", "") or ""),
+        rlt_z_rl=[float(v) for v in getattr(message, "rlt_z_rl", [])],
+        rlt_reference_actions=[float(v) for v in getattr(message, "rlt_reference_actions", [])],
+        rlt_context_time_ns=int(getattr(message, "rlt_context_time_ns", 0)),
     )
 
 
@@ -189,6 +214,11 @@ def response_to_message_kwargs(response: EngineCommandResponse) -> dict:
             response.rtc_reference_action_list,
             dtype=np.float64,
         ),
+        "action_domain": response.action_domain,
+        "rlt_execution_mode": response.rlt_execution_mode,
+        "rlt_z_rl": np.asarray(response.rlt_z_rl, dtype=np.float64),
+        "rlt_reference_actions": np.asarray(response.rlt_reference_actions, dtype=np.float64),
+        "rlt_context_time_ns": response.rlt_context_time_ns,
     }
 
 

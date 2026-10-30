@@ -18,6 +18,31 @@ export const normalizeActionRequestMode = (value) => {
   return ['sync', 'tt_rtc'].includes(normalized) ? normalized : 'async';
 };
 
+export const RTC_GENERATION_SFR = 'groot_n17_sfr_v1';
+export const RTC_GENERATION_PIGDM = 'groot_n17_pigdm_v1';
+
+export const actionStrategyOrDefault = (value, deprecatedRequestMode) => {
+  const requested = String(value ?? '').trim() || String(
+    deprecatedRequestMode ?? 'async'
+  ).trim();
+  const normalized = requested.toLowerCase();
+  return normalized === 'async' ? 'legacy_async_l2' : normalized;
+};
+
+export const isRtcStrategy = (value) => (
+  String(value ?? '').trim().toLowerCase() === 'rtc_absolute'
+);
+
+export const rtcGenerationMethodOrDefault = (value) => {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return normalized || RTC_GENERATION_SFR;
+};
+
+const nonNegativeInteger = (value, fallback = 0) => Math.max(
+  0,
+  Math.floor(numberOrDefault(value, fallback))
+);
+
 const actionPolicyModeOrDefault = (value) => (
   String(value ?? '').trim().toLowerCase() === 'rlt' ? 'rlt' : 'base'
 );
@@ -56,6 +81,16 @@ export const normalizeInferenceTaskInfo = (taskInfo = {}) => {
     policyType,
     inferenceMode: String(taskInfo.inferenceMode ?? 'simulation').trim() || 'simulation',
     actionRequestMode: normalizeActionRequestMode(taskInfo.actionRequestMode),
+    actionStrategy: actionStrategyOrDefault(
+      taskInfo.actionStrategy,
+      taskInfo.actionRequestMode
+    ),
+    actionSteps: nonNegativeInteger(taskInfo.actionSteps),
+    rtcMinExecutionHorizon: nonNegativeInteger(taskInfo.rtcMinExecutionHorizon),
+    rtcGenerationMethod: rtcGenerationMethodOrDefault(
+      taskInfo.rtcGenerationMethod
+    ),
+    rtcGuidanceWeight: numberOrDefault(taskInfo.rtcGuidanceWeight, 5),
     accelerationMode: supportsTensorRt
       ? String(taskInfo.accelerationMode ?? 'pytorch').trim()
       : 'pytorch',
@@ -108,6 +143,18 @@ export const rosTaskInfoToUiTaskInfo = (taskInfo = {}) => {
     ...(policyType ? { policyType } : {}),
     inferenceMode: taskInfo.inference_mode || 'simulation',
     actionRequestMode: normalizeActionRequestMode(taskInfo.action_request_mode),
+    actionStrategy: actionStrategyOrDefault(
+      taskInfo.action_strategy,
+      taskInfo.action_request_mode
+    ),
+    actionSteps: nonNegativeInteger(taskInfo.action_steps),
+    rtcMinExecutionHorizon: nonNegativeInteger(
+      taskInfo.rtc_min_execution_horizon
+    ),
+    rtcGenerationMethod: rtcGenerationMethodOrDefault(
+      taskInfo.rtc_generation_method
+    ),
+    rtcGuidanceWeight: numberOrDefault(taskInfo.rtc_guidance_weight, 5),
     accelerationMode: taskInfo.acceleration_mode || 'pytorch',
     accelerationEnginePath: taskInfo.acceleration_engine_path || '',
     rltEnabled: Boolean(taskInfo.rlt_enabled),

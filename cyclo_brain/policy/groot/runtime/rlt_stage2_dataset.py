@@ -33,6 +33,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from cyclo_brain.contracts.rlt import TT_RTC_RETURN_REWARD_CONTRACT
+
 from cyclo_brain.algorithm.common import (
     atomic_json_save,
     atomic_torch_save,
@@ -1010,6 +1012,22 @@ class RLTStage2FeatureReplay:
         "next_proprio",
         "next_reference_actions",
     )
+    _TT_RTC_ACTOR_TENSOR_NAMES = (
+        "z_rl",
+        "proprio",
+        "reference_actions",
+        "executed_actions",
+        "committed_prefix",
+        "imitation_mask",
+    )
+    _TT_RTC_TRANSITION_TENSOR_NAMES = _TT_RTC_ACTOR_TENSOR_NAMES + (
+        "reward",
+        "bootstrap_discount",
+        "next_z_rl",
+        "next_proprio",
+        "next_reference_actions",
+        "next_committed_prefix",
+    )
 
     def __init__(
         self,
@@ -1018,17 +1036,12 @@ class RLTStage2FeatureReplay:
         *,
         metadata: Mapping[str, Any],
     ) -> None:
-        self.replay_role = metadata.get("replay_role", "transition")
-        if self.replay_role not in {"transition", "tt_rtc_actor/v1", "tt_rtc_transition/v1"}:
-            raise ValueError("Unknown RLT replay role")
-        self.actor_only = self.replay_role == "tt_rtc_actor/v1"
-        self.tt_rtc = self.replay_role != "transition"
-        if self.replay_role == "tt_rtc_transition/v1":
-            self._TENSOR_NAMES = self._TENSOR_NAMES + ("committed_prefix", "imitation_mask", "next_committed_prefix")
-        if self.actor_only:
-            self._TENSOR_NAMES = ("z_rl", "proprio", "reference_actions", "executed_actions",
-                                  "committed_prefix", "imitation_mask")
-        if set(tensors) != set(self._TENSOR_NAMES):
+        replay_role = str(metadata.get("replay_role") or "transition")
+        tensor_names = {
+            "tt_rtc_actor/v1": self._TT_RTC_ACTOR_TENSOR_NAMES,
+            "tt_rtc_transition/v1": self._TT_RTC_TRANSITION_TENSOR_NAMES,
+        }.get(replay_role, self._TENSOR_NAMES)
+        if set(tensors) != set(tensor_names):
             raise ValueError("RLT Stage 2 replay tensor fields are invalid")
         count = int(tensors["z_rl"].shape[0]) if tensors["z_rl"].ndim else 0
         if count < 1:
@@ -1043,34 +1056,65 @@ class RLTStage2FeatureReplay:
             "next_z_rl": (count, spec.rl_token_dim),
             "next_proprio": (count, spec.proprio_dim),
             "next_reference_actions": (count, spec.chunk_length, spec.action_dim),
+            "committed_prefix": (count, 6, spec.action_dim),
+            "imitation_mask": (count, spec.chunk_length),
+            "next_committed_prefix": (count, 6, spec.action_dim),
         }
-        if self.tt_rtc:
-            if metadata.get("prefix_length") != 6:
-                raise ValueError("TT-RTC Actor replay requires prefix_length=6")
-            shapes.update(committed_prefix=(count, 6, spec.action_dim),
-                          imitation_mask=(count, spec.chunk_length),
-                          next_committed_prefix=(count, 6, spec.action_dim))
         self.spec = spec
         self.spec_fingerprint = stage2_spec_fingerprint(spec)
-        self.tensors = {
-            name: _validate_replay_tensor(tensors[name], name=name, shape=shapes[name])
-            for name in self._TENSOR_NAMES
-        }
-        if self.tt_rtc and not bool(((self.tensors["imitation_mask"] == 0) | (self.tensors["imitation_mask"] == 1)).all()):
-            raise ValueError("Human imitation mask must contain only 0/1")
-        if not self.actor_only and (bool((self.tensors["bootstrap_discount"] < 0).any()) or bool(
-            (self.tensors["bootstrap_discount"] > 1).any()
-        )):
+        self._TENSOR_NAMES = tensor_names
+        self.tensors = {}
+        for name in tensor_names:
+            value = tensors[name]
+            if name == "imitation_mask":
+                if (
+                    not isinstance(value, Tensor)
+                    or tuple(value.shape) != shapes[name]
+                    or value.dtype != torch.bool
+                    or value.requires_grad
+                ):
+                    raise ValueError(
+                        "RLT Stage 2 replay imitation_mask must be detached bool "
+                        f"{shapes[name]}"
+                    )
+                self.tensors[name] = value.detach().to(device="cpu").contiguous()
+            else:
+                self.tensors[name] = _validate_replay_tensor(
+                    value,
+                    name=name,
+                    shape=shapes[name],
+                )
+        if "bootstrap_discount" in self.tensors and (
+            bool((self.tensors["bootstrap_discount"] < 0).any()) or bool(
+                (self.tensors["bootstrap_discount"] > 1).any()
+            )
+        ):
             raise ValueError("RLT Stage 2 replay bootstrap discounts are invalid")
         self.metadata = dict(metadata)
+        if self.metadata.get("reward_contract") == TT_RTC_RETURN_REWARD_CONTRACT:
+            from .rlt_tt_rtc_transition_replay import discounted_terminal_return_targets
+            values, _, _ = discounted_terminal_return_targets(self)
+            if bool((self.tensors["bootstrap_discount"] != 0).any()):
+                raise ValueError("Observed TT-RTC returns must not bootstrap")
+            expected = self.tensors["reward"].new_tensor(values).reshape(-1, 1)
+            if not torch.allclose(self.tensors["reward"], expected, rtol=1e-6, atol=0):
+                raise ValueError("TT-RTC return targets disagree with recorded episode outcomes and timing")
 
     def __len__(self) -> int:
         return int(self.tensors["z_rl"].shape[0])
 
     @property
+    def actor_only(self) -> bool:
+        return self.metadata.get("replay_role") == "tt_rtc_actor/v1"
+
+    @property
+    def tt_rtc(self) -> bool:
+        return self.metadata.get("replay_role") in {"tt_rtc_actor/v1", "tt_rtc_transition/v1"}
+
+    @property
     def average_reward(self) -> float:
-        # Actor-only artifacts contain no TD rewards; zero is a display placeholder.
-        return 0.0 if self.actor_only else float(self.tensors["reward"].mean().item())
+        reward = self.tensors.get("reward")
+        return float(reward.mean().item()) if reward is not None else 0.0
 
     def batch(
         self,
@@ -1085,40 +1129,29 @@ class RLTStage2FeatureReplay:
         if bool((index < 0).any()) or bool((index >= len(self)).any()):
             raise IndexError("RLT Stage 2 replay batch index is out of range")
         target = torch.device(device)
-        values = {
-            name: tensor.index_select(0, index).to(device=target, dtype=dtype)
-            for name, tensor in self.tensors.items()
+        batch_fields = {
+            "z_rl", "proprio", "reference_actions", "executed_actions",
+            "reward", "bootstrap_discount", "next_z_rl", "next_proprio",
+            "next_reference_actions", "imitation_mask",
+            "committed_prefix",
         }
-        if self.tt_rtc:
-            values["imitation_mask"] = values["imitation_mask"].bool()
-            values["replay_role"] = self.replay_role
+        values = {}
+        for name, tensor in self.tensors.items():
+            if name not in batch_fields:
+                continue
+            selected = tensor.index_select(0, index).to(device=target)
+            values[name] = selected if name == "imitation_mask" else selected.to(dtype=dtype)
+        rows = self.metadata.get("row_provenance", [])
         episode_success = None
-        provenance = self.metadata.get("row_provenance")
-        if provenance is not None:
-            if not isinstance(provenance, list) or len(provenance) != len(self):
-                raise ValueError(
-                    "RLT Stage 2 row_provenance must cover every replay transition"
-                )
-            flags = []
-            for replay_index in index.tolist():
-                row = provenance[replay_index]
-                if (
-                    not isinstance(row, Mapping)
-                    or type(row.get("episode_success")) is not bool
-                ):
-                    raise ValueError(
-                        "RLT Stage 2 row_provenance requires boolean episode_success"
-                    )
-                flags.append(row["episode_success"])
-            episode_success = torch.tensor(
-                flags,
-                dtype=torch.bool,
-                device=target,
-            )
+        if len(rows) == len(self) and all(type(rows[i].get("episode_success")) is bool for i in indices):
+            episode_success = torch.tensor([rows[i]["episode_success"] for i in indices],
+                                           dtype=torch.bool, device=target)
         return RLTStage2Batch(
             spec_fingerprint=self.spec_fingerprint,
-            episode_success=episode_success,
+            replay_role=str(self.metadata.get("replay_role") or "transition"),
             mlp_normalization_id=self.metadata.get("mlp_normalization_id"),
+            reward_contract=self.metadata.get("reward_contract"),
+            episode_success=episode_success,
             **values,
         )
 

@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
@@ -90,37 +91,19 @@ def make_response(
 
 
 class ServiceHandlerPublishModeTests(unittest.TestCase):
-    def test_dataset_selection_is_forwarded_without_starting_inference(self):
+    def test_local_executor_failure_rolls_back_load_and_can_be_retried(self):
         handler, session, loop = self._handler()
-        calls = []
-        handler._requester.policy_update = lambda command, bundle, **kwargs: (
-            calls.append((command, bundle, kwargs)) or SimpleNamespace(success=True, message='selected'))
-        session.mark_loaded(robot_type='ffw', task_instruction='pick', action_keys=['arm'])
-        for paths in (['/data/a', '/data/b'], []):
-            self.assertTrue(handler.handle(SimpleNamespace(command=14, rlt_bundle_path='/bundle',
-                                                          rlt_dataset_paths=paths)).success)
-            self.assertEqual(calls[-1], (14, '/bundle', {'dataset_paths': paths}))
-        self.assertEqual(loop.starts, [])
-        self.assertEqual(loop.action_policy_modes, [])
-        self.assertTrue(handler.handle(SimpleNamespace(command=12, rlt_bundle_path='/bundle',
-                                                      rlt_max_updates=750)).success)
-        self.assertEqual(calls[-1], (12, '/bundle', {'max_updates': 750}))
-        self.assertEqual(loop.starts, [])
-
-    def test_policy_update_requires_loaded_session_and_preserves_action_mode(self):
-        handler, session, loop = self._handler()
-        calls = []
-        handler._requester.policy_update = lambda command, bundle: (
-            calls.append((command, bundle)) or SimpleNamespace(success=True, message='queued')
-        )
-        request = SimpleNamespace(command=11, rlt_bundle_path='/bundle')
-        self.assertFalse(handler.handle(request).success)
-        self.assertEqual(calls, [])
-        session.mark_loaded(robot_type='ffw', task_instruction='pick', action_keys=['arm'])
-        self.assertTrue(handler.handle(request).success)
-        self.assertEqual(calls, [(11, '/bundle')])
-        self.assertEqual(loop.action_policy_modes, [])
-        self.assertEqual(loop.starts, [])
+        with patch.object(loop, 'configure', side_effect=ValueError('Missing insertion support')):
+            with patch.object(handler._requester, 'unload_policy') as unload:
+                response = handler.handle(SimpleNamespace(command=CMD_LOAD,
+                    model_path='/model',robot_type='f2',task_instruction='insert'))
+        self.assertFalse(response.success)
+        self.assertIn('Missing insertion support', response.message)
+        self.assertFalse(session.loaded)
+        unload.assert_called_once()
+        retry = handler.handle(SimpleNamespace(command=CMD_LOAD,
+            model_path='/model',robot_type='f2',task_instruction='insert'))
+        self.assertTrue(retry.success)
 
     def _handler(self):
         session = SessionState()
@@ -161,34 +144,33 @@ class ServiceHandlerPublishModeTests(unittest.TestCase):
         self.assertEqual(loop.configures[-1]["tt_rtc_action_dim"], 16)
         self.assertEqual(loop.configures[-1]["control_hz"], 200.0)
 
-    def test_load_passes_20x16_delay_profile_to_control_loop(self):
-        handler, _session, loop = self._handler()
-        handler._requester.load_policy = lambda _request: SimpleNamespace(
-            success=True,
-            message="loaded",
-            action_keys=["arm_left", "arm_right"],
-            chunk_size=20,
-            action_dim=16,
-            rtc_min_delay_steps=6,
-            rtc_max_delay_steps=8,
+    def test_rlt_32x16_load_and_start_use_real_control_loop(self):
+        with patch.dict(sys.modules, {"robot_client": SimpleNamespace(RobotClient=object)}):
+            from main_runtime.control_loop import ControlLoop
+        session = SessionState()
+        requester = FakeRequester()
+        requester.load_policy = lambda _request: SimpleNamespace(
+            success=True, message="RLT bundle preloaded", action_keys=["arm_left", "arm_right"],
+            chunk_size=32, action_dim=16,
         )
-
-        result = handler.handle(SimpleNamespace(
-            command=CMD_LOAD,
-            model_path="/model",
-            robot_type="f2",
-            task_instruction="drill",
-            action_request_mode="tt_rtc",
-            control_hz=200.0,
-        ))
-
-        self.assertTrue(result.success)
-        config = loop.configures[-1]
-        self.assertEqual((config["tt_rtc_horizon"], config["tt_rtc_action_dim"]), (20, 16))
-        self.assertEqual(
-            (config["tt_rtc_min_delay_steps"], config["tt_rtc_max_delay_steps"]),
-            (6, 8),
-        )
+        loop = ControlLoop(requester=requester)
+        handler = ServiceHandler(session, requester, loop, make_response)
+        with patch("main_runtime.control_loop.RobotClient"), patch(
+            "main_runtime.control_loop.create_rlt_trace_publisher", return_value=None,
+        ):
+            response = handler.handle(SimpleNamespace(
+                command=CMD_LOAD, model_path="/model", robot_type="f2",
+                task_instruction="drill", action_request_mode="tt_rtc",
+                control_hz=100.0, rlt_enabled=True,
+            ))
+            self.assertTrue(response.success, response.message)
+            self.assertTrue(session.loaded)
+            self.assertTrue(loop._rlt_enabled)
+            self.assertEqual((loop._tt_rtc_horizon, loop._tt_rtc_action_dim), (32, 16))
+            started = handler.handle(SimpleNamespace(command=CMD_START))
+            self.assertTrue(started.success, started.message)
+            self.assertTrue(session.running)
+            loop.deconfigure()
 
     def test_load_configures_robot_publish_when_requested(self) -> None:
         handler, _session, loop = self._handler()

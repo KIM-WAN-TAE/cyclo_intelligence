@@ -4,6 +4,7 @@ import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 import { selectInferenceTaskInfo } from '../features/tasks/taskSlice';
 import { selectOfflineRLDatasetSelections } from '../features/offlineRL/offlineRLSlice';
 import { supportsRltInference } from '../constants/policyCapabilities';
+import { InferencePhase } from '../constants/taskPhases';
 
 export function RltDatasetSelectionSync({ callService, bundlePath, paths, enabled }) {
   const currentPaths = useRef(paths);
@@ -49,12 +50,15 @@ function SelectionTransport(props) {
 
 export default function ConnectedRltDatasetSelectionSync() {
   const info = useSelector(selectInferenceTaskInfo);
+  const phase = useSelector((state) => state.tasks.inferenceStatus.inferencePhase);
   const selections = useSelector(selectOfflineRLDatasetSelections, shallowEqual);
   const supported = supportsRltInference(info.serviceType, info.policyType);
   const bundlePath = String(info.rltBundlePath || '').trim();
   const prerequisite = !supported ? 'select GR00T N1.7 in Inference Settings'
     : !info.rltEnabled ? 'enable RLT in Inference Settings'
-    : !bundlePath ? 'select an RLT Bundle Path in Inference Settings' : '';
+    : !bundlePath ? 'select an RLT Bundle Path in Inference Settings'
+    : ![InferencePhase.INFERENCING, InferencePhase.PAUSED].includes(phase)
+      ? 'load GR00T with the selected RLT bundle' : '';
   if (prerequisite) return supported || selections.length
     ? <div className="text-xs text-[#81786b]" role="status">Async RL data: waiting — {prerequisite}</div>
     : null;

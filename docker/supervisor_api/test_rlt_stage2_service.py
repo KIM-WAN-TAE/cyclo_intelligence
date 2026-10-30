@@ -357,10 +357,6 @@ def _write_stage2_bundle(
         "training_round": training_round,
         "artifacts": artifacts,
         "qualification": service._STAGE2_QUALIFICATION,
-        "phase_state": {
-            "training_phase": "rl",
-            "completed_phases": ["actor_warmup", "critic_warmup", "rl"],
-        },
     }
     manifest = {
         **unsigned,
@@ -454,7 +450,6 @@ def _job(tmp_path: Path, **overrides):
         "total_steps": 100,
         "batch_size": 64,
         "save_freq": 25,
-        "training_phase": "rl",
     }
     values.update(overrides)
     return service._RLTStage2Job(**values)
@@ -467,8 +462,6 @@ def test_routes_are_dedicated_to_stage2(roots):
         "/rlt-stage2/start-iterative",
         "/rlt-stage2/status",
         "/rlt-stage2/stop",
-        "/rlt-stage2/validate-data",
-        "/rlt-stage2/validate-data/{validation_id}",
     }
     assert supervisor.status().status == "idle"
     assert supervisor.status().ready is True
@@ -506,51 +499,30 @@ def test_restart_recovers_newest_verified_completed_stage2(roots):
     assert "Recovered" in status.message
 
 
-@pytest.mark.parametrize(
-    ("training_phase", "weight_label"),
-    [
-        ("actor_warmup", "actor_warmup"),
-        ("critic_warmup", "critic_warmup"),
-        ("rl", "rl_training"),
-    ],
-)
-def test_output_path_identifies_dataset_weight_type_and_kst(
-    roots,
-    monkeypatch,
-    training_phase,
-    weight_label,
-):
-    dataset_root, *_, stage2_root, _ = roots
+def test_output_path_includes_utc_timestamp(roots, monkeypatch):
+    *_, stage2_root, _ = roots
     monkeypatch.setattr(
         service,
-        "_kst_run_timestamp",
+        "_utc_run_timestamp",
         lambda: "20260923070102",
     )
-    dataset = dataset_root / "data_epoch_0001" / "task_lerobot_v30"
 
-    output = service._output_path(
-        "a" * 32,
-        100,
-        [dataset],
-        training_phase,
+    output = service._output_path("a" * 32, 100)
+
+    assert output == stage2_root / "steps_0000100_aaaaaaaaaaaa_20260923070102"
+
+
+def test_output_path_includes_utc_timestamp(roots, monkeypatch):
+    *_, stage2_root, _ = roots
+    monkeypatch.setattr(
+        service,
+        "_utc_run_timestamp",
+        lambda: "20260923070102",
     )
 
-    assert output == stage2_root / (
-        "data-data_epoch_0001--task_lerobot_v30__"
-        f"rlt_stage2_{weight_label}_weights__"
-        "steps_0000100_aaaaaaaaaaaa_KST_20260923070102"
-    )
+    output = service._output_path("a" * 32, 100)
 
-
-def test_output_path_rejects_unknown_weight_type(roots):
-    dataset_root, *_ = roots
-    with pytest.raises(HTTPException, match="training phase is invalid"):
-        service._output_path(
-            "a" * 32,
-            100,
-            [dataset_root / "selected"],
-            "unknown",
-        )
+    assert output == stage2_root / "steps_0000100_aaaaaaaaaaaa_20260923070102"
 
 
 def test_restart_recovers_dual_arm_32x16_stage2_bundle(roots):
@@ -636,7 +608,6 @@ def test_missing_runtime_keeps_status_available_but_blocks_start(roots):
     with pytest.raises(HTTPException, match="not ready") as error:
         supervisor.start(
             service.RLTStage2StartRequest(
-                training_phase="actor_warmup",
                 dataset_paths=["/not-inspected"],
                 groot_checkpoint="/not-inspected",
                 rl_token_encoder_path="/not-inspected",
@@ -1124,14 +1095,9 @@ def test_start_new_and_resume_validate_then_launch(roots, monkeypatch):
     dataset = _write_v21(dataset_root / "selected")
     groot = _write_groot(model_root / "showroom_groot")
     encoder = _write_stage1_encoder(stage1_root / "run", groot)
-    actor_replay = dataset / "rlt/tt_rtc_actor_hold_v1/replay_cache"
-    actor_replay.mkdir(parents=True)
-    (actor_replay / "manifest.json").write_text("{}", encoding="utf-8")
     bundle = _write_stage2_bundle(
         stage2_root / "round-1",
         groot_checkpoint=str(groot.resolve()),
-        schema_version=1,
-        dataset_roots=[str(dataset.resolve())],
     )
     captured = []
 
@@ -1151,7 +1117,6 @@ def test_start_new_and_resume_validate_then_launch(roots, monkeypatch):
     supervisor = _supervisor()
     new_status = supervisor.start(
         service.RLTStage2StartRequest(
-            training_phase="actor_warmup",
             initialization_mode="new",
             dataset_paths=[str(dataset)],
             groot_checkpoint=str(groot),
@@ -1164,7 +1129,6 @@ def test_start_new_and_resume_validate_then_launch(roots, monkeypatch):
     supervisor._job.status = "completed"
     resume_status = supervisor.start(
         service.RLTStage2StartRequest(
-            training_phase="rl",
             initialization_mode="resume",
             dataset_paths=[str(dataset)],
             expected_groot_checkpoint=str(groot),
@@ -1202,7 +1166,6 @@ def test_resume_rejects_bundle_from_different_selected_groot(roots, monkeypatch)
     with pytest.raises(HTTPException, match="does not match") as error:
         supervisor.start(
             service.RLTStage2StartRequest(
-                training_phase="rl",
                 initialization_mode="resume",
                 dataset_paths=[str(dataset)],
                 expected_groot_checkpoint=str(selected_groot),
@@ -1222,7 +1185,6 @@ def test_modes_reject_ambiguous_sources(roots):
     with pytest.raises(HTTPException, match="must not include"):
         supervisor.start(
             service.RLTStage2StartRequest(
-                training_phase="actor_warmup",
                 initialization_mode="new",
                 dataset_paths=[str(dataset)],
                 groot_checkpoint="/missing",
@@ -1233,7 +1195,6 @@ def test_modes_reject_ambiguous_sources(roots):
     with pytest.raises(HTTPException, match="accepts only"):
         supervisor.start(
             service.RLTStage2StartRequest(
-                training_phase="rl",
                 initialization_mode="resume",
                 dataset_paths=[str(dataset)],
                 groot_checkpoint="/ambiguous",
@@ -1247,7 +1208,6 @@ def test_conflict_is_checked_before_paths():
     with pytest.raises(HTTPException, match="GPU training is busy"):
         supervisor.start(
             service.RLTStage2StartRequest(
-                training_phase="actor_warmup",
                 dataset_paths=["/missing"],
                 groot_checkpoint="/missing",
                 rl_token_encoder_path="/missing",

@@ -45,6 +45,14 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _file_sha256(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -117,6 +125,10 @@ def _load_command_stream(sidecar: Path) -> tuple[list[dict[str, Any]], dict[str,
             int(value.get("publisher_dropped", 0))
             for value in summaries
             if type(value.get("publisher_dropped", 0)) is int
+        ),
+        "publisher_summary_received": bool(summaries) and all(
+            value.get("publisher_summary_received") is True
+            for value in summaries
         ),
         "publisher_summary_received": bool(summaries) and all(
             value.get("publisher_summary_received") is True

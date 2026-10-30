@@ -109,7 +109,7 @@ class TTActorReplayTests(unittest.TestCase):
             run=_run(Path(tmp),action_dim=16);spec=run.learner.spec
             data=dict(z_rl=torch.ones(1,8),proprio=torch.ones(1,16),reference_actions=torch.zeros(1,10,16),
                 executed_actions=torch.full((1,10,16),100.0),committed_prefix=torch.zeros(1,6,16),
-                imitation_mask=torch.zeros(1,10))
+                imitation_mask=torch.zeros(1,10,dtype=torch.bool))
             data['executed_actions'][:,0]=1;data['imitation_mask'][:,0]=1
             replay=RLTStage2FeatureReplay(spec,data,metadata={'replay_role':rtc.ROLE,'prefix_length':6})
             for p in run.learner.actor.parameters():p.data.zero_()

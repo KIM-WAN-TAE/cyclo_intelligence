@@ -1,0 +1,8 @@
+# Lossless indexed MCAP storage profile for F2 recording.
+# Keep this filename/version immutable; create v2 for semantic changes.
+noChunking: false
+noChunkCRC: false
+chunkSize: 4194304
+compression: "Zstd"
+compressionLevel: "Default"
+forceCompression: false

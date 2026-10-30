@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "reference_id": "task_700013_ep1_seg0_head_v1",
+  "model_name": "OMX five-part model",
+  "task": "Task_700013_OMX_Insert_F2_Intern_MCAP",
+  "episode": 1,
+  "segment": "1_0",
+  "camera": "head",
+  "topic": "/camera_head/camera_head/color/image_raw",
+  "video_relative_path": "rosbag2/Task_700013_OMX_Insert_F2_Intern_MCAP/1/videos/1_0/cam_head.mp4",
+  "video_sha256": "0ef86e35268bdfadc425271e584531a4c61f0d1d3b236735a289816dec22cec7",
+  "frame_time_s": 1.0,
+  "width": 640,
+  "height": 480,
+  "anchor_roi": [455, 210, 640, 420],
+  "vertical_cm_per_px": 0.2
+}

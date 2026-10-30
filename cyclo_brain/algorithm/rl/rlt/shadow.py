@@ -317,6 +317,16 @@ def load_groot_rlt_shadow_policy(
     config = payload.get("config")
     if not isinstance(config, Mapping):
         raise ValueError("RLT actor config is invalid")
+    # The actor's coordinates may differ from the frozen VLA's codec.
+    # Restore the exact training codec so the adapter normalizes inputs and
+    # decodes outputs (including fixed/held joints) in the trained domain.
+    mlp_normalization = config.get("mlp_normalization")
+    if mlp_normalization is not None:
+        from .normalization import validate_normalization
+
+        mlp_normalization = validate_normalization(
+            mlp_normalization, spec.action_dim,
+        )
     fixed_standard_deviation = config.get("fixed_standard_deviation")
     hidden_dims = payload.get("actor_hidden_dims")
     if not isinstance(hidden_dims, Sequence) or isinstance(hidden_dims, (str, bytes)):
@@ -330,10 +340,6 @@ def load_groot_rlt_shadow_policy(
             fixed_standard_deviation=fixed_standard_deviation,
             hidden_dims=tuple(hidden_dims),
         )
-    actor.mlp_normalization = config.get("mlp_normalization")
-    if actor.mlp_normalization is not None:
-        from .normalization import validate_normalization
-        actor.mlp_normalization = validate_normalization(actor.mlp_normalization, spec.action_dim)
     actor_state = payload.get("actor")
     if not isinstance(actor_state, Mapping):
         raise ValueError("RLT actor state is invalid")
@@ -347,6 +353,7 @@ def load_groot_rlt_shadow_policy(
     ):
         raise ValueError("RLT actor artifact contains non-finite tensors")
     actor.to(device=torch.device(device), dtype=dtype)
+    actor.mlp_normalization = mlp_normalization
     actor.eval()
     qualification = payload.get("qualification")
     if not isinstance(qualification, str) or not qualification:

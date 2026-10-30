@@ -37,8 +37,7 @@ import {
 } from '../../tasks/taskSlice';
 import { useRosServiceCaller } from '../../../hooks/useRosServiceCaller';
 import {
-  createNamedRecordingFolder,
-  getRecordingDatasetName,
+  createInferenceRecordingFolder,
   getRecordingDatasetFolderInfo,
   resolveRecordingDatasetFolder,
 } from '../../../utils/inferenceRecordingFolder';
@@ -72,11 +71,11 @@ const PATH_CONFIG = {
     allowDirectorySelect: true,
     allowFileSelect: false,
   },
-  recording: {
-    label: 'Inference Data Folder',
-    placeholder: 'Dataset name',
+  dataset: {
+    label: 'MCAP Dataset',
+    placeholder: '/workspace/rosbag2/Task_*_MCAP',
     root: DEFAULT_PATHS.ROSBAG2_PATH,
-    title: 'Select inference data folder',
+    title: 'Select source MCAP dataset',
     allowDirectorySelect: true,
     allowFileSelect: false,
   },
@@ -112,64 +111,6 @@ function WorkspacePathField({ name, value, onChange, onBrowse, disabled }) {
           <MdFolderOpen size={17} />
         </button>
       </div>
-    </div>
-  );
-}
-
-function RecordingDatasetNameField({
-  value,
-  resolvedPath,
-  onChange,
-  onCommit,
-  onBrowse,
-  disabled,
-  inputRef = null,
-}) {
-  return (
-    <div>
-      <label
-        htmlFor="offline-rl-recording-dataset-name"
-        className="mb-1 block text-[10px] font-semibold text-[#6e675c]"
-      >
-        Inference Dataset Name
-      </label>
-      <div className="flex min-w-0 gap-1.5">
-        <input
-          ref={inputRef}
-          id="offline-rl-recording-dataset-name"
-          type="text"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onBlur={onCommit}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              event.preventDefault();
-              onCommit();
-              event.currentTarget.blur();
-            }
-          }}
-          disabled={disabled}
-          placeholder="예: Drill_into_Screw_Inference"
-          className="h-9 min-w-0 flex-1 rounded-lg border border-[#d9d2c5] bg-white px-2.5 text-[10px] text-[#403b34] outline-none focus:border-[#9a9182] focus:ring-1 focus:ring-[#c7beb0] disabled:cursor-not-allowed disabled:bg-[#ece8df]"
-          aria-label="Inference Dataset Name"
-        />
-        <button
-          type="button"
-          onClick={onBrowse}
-          disabled={disabled}
-          className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-[#d9d2c5] bg-[#f5f2eb] text-[#625b50] hover:bg-[#ebe6dd] disabled:cursor-not-allowed disabled:opacity-50"
-          aria-label="Browse Inference Data Folder"
-          title="기존 데이터셋을 선택하면 다음 episode 번호부터 이어서 저장합니다"
-        >
-          <MdFolderOpen size={17} />
-        </button>
-      </div>
-      <p
-        className="mt-1 truncate font-mono text-[9px] text-[#8f877b]"
-        title={resolvedPath || DEFAULT_PATHS.ROSBAG2_PATH}
-      >
-        {resolvedPath || `${DEFAULT_PATHS.ROSBAG2_PATH}/Task_<name>_MCAP`}
-      </p>
     </div>
   );
 }
@@ -212,9 +153,6 @@ export default function OfflineRLInferenceWorkspace({
   const [datasetPlanLoading, setDatasetPlanLoading] = useState(false);
   const [selectedDatasetEpisodeNumber, setSelectedDatasetEpisodeNumber] = useState(0);
   const [flowSdeJobBusy, setFlowSdeJobBusy] = useState(false);
-  const [recordingDatasetName, setRecordingDatasetName] = useState(() => (
-    getRecordingDatasetName(taskInfo.recordingFolder || replayBufferPath)
-  ));
   const recordingFolderRef = useRef(taskInfo.recordingFolder || '');
   const recordingDatasetInputRef = useRef(null);
   const preparedSessionSignatureRef = useRef('');
@@ -272,13 +210,23 @@ export default function OfflineRLInferenceWorkspace({
 
   const pathValues = useMemo(() => ({
     model: taskInfo.policyPath || '',
-  }), [taskInfo.policyPath]);
+    dataset: replayBufferPath,
+  }), [replayBufferPath, taskInfo.policyPath]);
 
   const updatePath = useCallback((name, value) => {
     if (name === 'model') {
       dispatch(setInferenceTaskInfo({ policyPath: value }));
       dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
       return;
+    }
+    if (name === 'dataset') {
+      // Raw MCAP recording and Replay Buffer must always point to the same
+      // source. LeRobot training roots remain independent in Step 3.
+      const normalized = String(value || '').trim().replace(/\/+$/, '');
+      recordingFolderRef.current = normalized;
+      dispatch(setInferenceTaskInfo({ recordingFolder: normalized }));
+      dispatch(setOfflineRLReplayBufferPath(normalized));
+      dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
     }
   }, [dispatch]);
 
@@ -299,24 +247,7 @@ export default function OfflineRLInferenceWorkspace({
       return false;
     }
     setRecordingTarget(normalized);
-    setRecordingDatasetName(getRecordingDatasetName(normalized));
     return true;
-  }, [setRecordingTarget]);
-
-  const updateRecordingDatasetName = useCallback((value) => {
-    setRecordingDatasetName(value);
-    preparedSessionSignatureRef.current = '';
-    const normalizedName = String(value || '').trim();
-    if (!normalizedName) {
-      setRecordingTarget('');
-      return;
-    }
-    try {
-      setRecordingTarget(createNamedRecordingFolder(normalizedName));
-    } catch {
-      // Keep the text editable while incomplete; blur/Enter shows validation.
-      setRecordingTarget('');
-    }
   }, [setRecordingTarget]);
 
   const resetSubtaskProgress = useCallback(() => {
@@ -357,10 +288,8 @@ export default function OfflineRLInferenceWorkspace({
       .find(Boolean) || '';
     if (recordingFolder) {
       recordingFolder = resolveRecordingDatasetFolder(recordingFolder);
-    } else if (String(recordingDatasetName || '').trim()) {
-      recordingFolder = createNamedRecordingFolder(recordingDatasetName);
     } else {
-      throw new Error('Enter an inference dataset name before recording');
+      recordingFolder = createInferenceRecordingFolder();
     }
     setRecordingTarget(recordingFolder);
 
@@ -391,7 +320,6 @@ export default function OfflineRLInferenceWorkspace({
     dispatch,
     recordTaskInfo.includeRobotisLicense,
     replayBufferPath,
-    recordingDatasetName,
     setRecordingTarget,
     subtaskInstructions,
     taskInfo.recordingFolder,
@@ -459,7 +387,6 @@ export default function OfflineRLInferenceWorkspace({
     awaitingDatasetNameRef.current = true;
     preparedSessionSignatureRef.current = '';
     setSelectedDatasetEpisodeNumber(0);
-    setRecordingDatasetName('');
     setRecordingTarget('');
     window.setTimeout(() => recordingDatasetInputRef.current?.focus(), 0);
     toast.success('Enter a dataset name, then press Enter or leave the field');
@@ -535,14 +462,12 @@ export default function OfflineRLInferenceWorkspace({
   }, [resetSubtaskProgress]);
 
   const finalizeRecordingTarget = useCallback(() => {
-    const rawValue = String(recordingDatasetName || '').trim();
+    const rawValue = String(recordingFolderRef.current || '').trim();
     try {
-      if (!rawValue) {
-        throw new Error('Enter an inference dataset name');
-      }
-      const resolved = createNamedRecordingFolder(rawValue);
+      const resolved = rawValue
+        ? resolveRecordingDatasetFolder(rawValue)
+        : createInferenceRecordingFolder();
       awaitingDatasetNameRef.current = false;
-      setRecordingDatasetName(getRecordingDatasetName(resolved));
       setRecordingTarget(resolved);
       loadExistingDatasetPlan(resolved);
       return resolved;
@@ -550,7 +475,7 @@ export default function OfflineRLInferenceWorkspace({
       toast.error(error?.message || 'Invalid recording dataset');
       return '';
     }
-  }, [loadExistingDatasetPlan, recordingDatasetName, setRecordingTarget]);
+  }, [loadExistingDatasetPlan, setRecordingTarget]);
 
   useEffect(() => {
     if (
@@ -562,7 +487,10 @@ export default function OfflineRLInferenceWorkspace({
     if (awaitingDatasetNameRef.current) return undefined;
 
     let target = String(recordingFolderRef.current || '').trim();
-    if (!target) return undefined;
+    if (!target) {
+      target = createInferenceRecordingFolder();
+      setRecordingTarget(target);
+    }
     if (!getRecordingDatasetFolderInfo(target)) return undefined;
 
     const timer = window.setTimeout(async () => {
@@ -619,7 +547,7 @@ export default function OfflineRLInferenceWorkspace({
         <MdFolderOpen size={13} /> Workspace paths
       </div>
       <div className="space-y-2.5">
-        {['model'].map((name) => (
+        {Object.keys(PATH_CONFIG).map((name) => (
           <WorkspacePathField
             key={name}
             name={name}
@@ -629,14 +557,6 @@ export default function OfflineRLInferenceWorkspace({
             disabled={!isEditable}
           />
         ))}
-        <RecordingDatasetNameField
-          value={recordingDatasetName}
-          resolvedPath={recordingTarget}
-          onChange={updateRecordingDatasetName}
-          onCommit={finalizeRecordingTarget}
-          onBrowse={() => setBrowserTarget('recording')}
-          disabled={!isEditable}
-        />
       </div>
     </div>
   );
@@ -783,15 +703,39 @@ export default function OfflineRLInferenceWorkspace({
                 <div className="mb-3 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#8f877b]">
                   <MdFolderOpen size={13} /> Save session
                 </div>
-                <RecordingDatasetNameField
-                  value={recordingDatasetName}
-                  resolvedPath={recordingTarget}
-                  onChange={updateRecordingDatasetName}
-                  onCommit={finalizeRecordingTarget}
-                  onBrowse={() => setBrowserTarget('recording')}
-                  disabled={!isEditable}
-                  inputRef={recordingDatasetInputRef}
-                />
+                <label className="block text-[10px] font-semibold text-[#6e675c]">
+                  MCAP Dataset
+                  <div className="mt-1 flex min-w-0 gap-1.5">
+                    <input
+                      ref={recordingDatasetInputRef}
+                      type="text"
+                      value={recordingTarget || ''}
+                      onChange={(event) => setRecordingTarget(event.target.value)}
+                      onBlur={finalizeRecordingTarget}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          finalizeRecordingTarget();
+                          event.currentTarget.blur();
+                        }
+                      }}
+                      disabled={!isEditable}
+                      placeholder="Dataset name or /workspace/rosbag2/Task_*_MCAP"
+                      className="h-9 min-w-0 flex-1 rounded-lg border border-[#d9d2c5] bg-white px-2.5 text-[10px] text-[#403b34] outline-none"
+                      aria-label="Recording MCAP Dataset"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setBrowserTarget('dataset')}
+                      disabled={!isEditable}
+                      className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-[#d9d2c5] bg-[#f5f2eb] text-[#625b50] hover:bg-[#ebe6dd] disabled:cursor-not-allowed disabled:opacity-50"
+                      aria-label="Select recording MCAP Dataset"
+                      title="Append to an existing Record or inference MCAP dataset"
+                    >
+                      <MdFolderOpen size={17} />
+                    </button>
+                  </div>
+                </label>
                 <button
                   type="button"
                   onClick={handleNewRecordingDataset}
@@ -844,7 +788,7 @@ export default function OfflineRLInferenceWorkspace({
         onClose={() => setBrowserTarget(null)}
         onFileSelect={(item) => {
           if (browserTarget) {
-            if (browserTarget === 'recording') {
+            if (browserTarget === 'dataset') {
               const selectedPath = item?.full_path || '';
               if (updateRecordingTarget(selectedPath)) {
                 if (isRecordingWorkspace) {

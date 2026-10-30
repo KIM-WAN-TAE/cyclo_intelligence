@@ -4,11 +4,12 @@ from pathlib import Path
 import torch
 
 from cyclo_brain.algorithm.common import canonical_json_sha256
+from cyclo_brain.contracts.rlt import TT_RTC_RETURN_CACHE_SUBDIR
 from .rlt_stage2_dataset import RLTStage2FeatureReplay
 
 
 def tt_replay_cache(root, training_phase):
-    subdir = "tt_rtc_actor_v1" if training_phase == "actor_warmup" else "tt_rtc_transition_v1"
+    subdir = "tt_rtc_actor_v1" if training_phase == "actor_warmup" else TT_RTC_RETURN_CACHE_SUBDIR
     return Path(root) / "rlt" / subdir / "replay_cache"
 
 
@@ -36,14 +37,20 @@ def load_saved_replay(
         parts.append(parent)
         remaining = roots[len(recorded):]
     for root in remaining:
-        if parts:
+        if training_phase in {"critic_warmup", "rl"}:
+            candidates = [tt_replay_cache(root, training_phase),
+                          root / "rlt/tt_rtc_transition_v1/replay_cache",
+                          root / "rlt/tt_rtc_actor_v1/replay_cache", root / "rlt/replay_cache"]
+            cache = next((p for p in candidates if p.is_dir()), candidates[-1])
+        elif parts:
             role = parts[0].metadata.get("replay_role", "transition")
             subdir = {"transition": "", "tt_rtc_actor/v1": "tt_rtc_actor_v1",
                       "tt_rtc_transition/v1": "tt_rtc_transition_v1"}[role]
             cache = root / "rlt" / subdir / "replay_cache"
         else:
             preferred = tt_replay_cache(root, training_phase)
-            candidates = [preferred, root / "rlt/tt_rtc_transition_v1/replay_cache",
+            candidates = [preferred, root / "rlt" / TT_RTC_RETURN_CACHE_SUBDIR / "replay_cache",
+                          root / "rlt/tt_rtc_transition_v1/replay_cache",
                           root / "rlt/tt_rtc_actor_v1/replay_cache", root / "rlt/replay_cache"]
             cache = next((p for p in candidates if p.is_dir()), candidates[-1])
         if not (cache / "manifest.json").is_file():
@@ -61,6 +68,10 @@ def load_saved_replay(
                 continue
             from .rlt_data_validation import verify_snapshots
             verify_snapshots(part)
+    if training_phase in {"critic_warmup", "rl"}:
+        from .rlt_tt_rtc_transition_replay import as_discounted_terminal_return_replay
+        parts = [as_discounted_terminal_return_replay(part) if part.tt_rtc else part
+                 for part in parts]
     metadata = dict(parts[0].metadata)
     for part in parts[1:]:
         if part._TENSOR_NAMES != parts[0]._TENSOR_NAMES:

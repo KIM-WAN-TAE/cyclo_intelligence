@@ -98,35 +98,18 @@ class ActionChunkProcessor:
         chunk: np.ndarray,
         scheduled_start_delay_s: Optional[float] = None,
         align: bool = True,
-        boundary_blend_source_steps: Optional[int] = None,
     ) -> int:
         if chunk.ndim != 2:
             raise ValueError(f"chunk must be 2D (T, D); got shape {chunk.shape}")
-        if (
-            boundary_blend_source_steps is not None
-            and (
-                isinstance(boundary_blend_source_steps, bool)
-                or not isinstance(boundary_blend_source_steps, int)
-                or boundary_blend_source_steps <= 0
-            )
-        ):
-            raise ValueError("boundary_blend_source_steps must be a positive integer")
 
         with self._lock:
             anchor = self._alignment_anchor()
             if not self._postprocess:
-                buffered = chunk
-                if boundary_blend_source_steps is not None:
-                    buffered = self._blend(
-                        chunk,
-                        anchor,
-                        smooth_blend_steps=boundary_blend_source_steps,
-                    )
-                for action in buffered:
+                for action in chunk:
                     self._buffer.append(np.asarray(action).copy())
-                if len(buffered) > 0:
-                    self._last_action = np.asarray(buffered[-1]).copy()
-                return len(buffered)
+                if len(chunk) > 0:
+                    self._last_action = np.asarray(chunk[-1]).copy()
+                return len(chunk)
 
             aligned = (
                 self._align(chunk, anchor, scheduled_start_delay_s)
@@ -137,23 +120,7 @@ class ActionChunkProcessor:
                 return 0
 
             interpolated = self._interpolate(aligned)
-            smooth_blend_steps = None
-            if boundary_blend_source_steps is not None:
-                smooth_blend_steps = max(
-                    1,
-                    int(
-                        round(
-                            boundary_blend_source_steps
-                            * self._control_hz
-                            / self._inference_hz
-                        )
-                    ),
-                )
-            blended = self._blend(
-                interpolated,
-                anchor,
-                smooth_blend_steps=smooth_blend_steps,
-            )
+            blended = self._blend(interpolated, anchor)
 
             for action in blended:
                 self._buffer.append(action)
@@ -167,14 +134,8 @@ class ActionChunkProcessor:
         actions: np.ndarray,
         scheduled_start_delay_s: Optional[float] = None,
         align: bool = True,
-        boundary_blend_source_steps: Optional[int] = None,
     ) -> int:
-        return self.push_chunk(
-            actions,
-            scheduled_start_delay_s,
-            align=align,
-            boundary_blend_source_steps=boundary_blend_source_steps,
-        )
+        return self.push_chunk(actions, scheduled_start_delay_s, align=align)
 
     def pop_action(self) -> Optional[np.ndarray]:
         with self._lock:
@@ -279,29 +240,14 @@ class ActionChunkProcessor:
             out[:, d] = np.interp(t_interp, t_original, chunk[:, d])
         return out
 
-    def _blend(
-        self,
-        chunk: np.ndarray,
-        anchor: Optional[np.ndarray],
-        smooth_blend_steps: Optional[int] = None,
-    ) -> np.ndarray:
+    def _blend(self, chunk: np.ndarray, anchor: Optional[np.ndarray]) -> np.ndarray:
         if anchor is None or len(chunk) == 0:
             return chunk
         chunk = chunk.copy()
-        n_blend = min(
-            self._blend_steps if smooth_blend_steps is None else smooth_blend_steps,
-            len(chunk),
-        )
-        blend_target = chunk[n_blend - 1].copy()
+        n_blend = min(self._blend_steps, len(chunk))
         for i in range(n_blend):
-            if smooth_blend_steps is None:
-                alpha = (i + 1) / (n_blend + 1)
-                target = chunk[i]
-            else:
-                progress = (i + 1) / n_blend
-                alpha = progress * progress * (3.0 - 2.0 * progress)
-                target = blend_target
-            chunk[i] = (1 - alpha) * anchor + alpha * target
+            alpha = (i + 1) / (n_blend + 1)
+            chunk[i] = (1 - alpha) * anchor + alpha * chunk[i]
         return chunk
 
 

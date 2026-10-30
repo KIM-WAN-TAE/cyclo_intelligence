@@ -109,6 +109,14 @@ export function getPolicyBackendReadiness(status) {
     };
   }
 
+  if (status.health_status && status.health_status !== 'healthy') {
+    return {
+      ready: false,
+      state: 'warming',
+      message: 'Backend health check is not ready yet...',
+    };
+  }
+
   const services = getPolicyBackendServices(status);
   if (services.length === 0 || services.some((service) => service.state !== 'up')) {
     return {

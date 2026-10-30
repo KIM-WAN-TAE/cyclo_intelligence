@@ -159,6 +159,20 @@ class EditService:
                         f'{outcome} in {result.task_dir}'
                     )
 
+                elif request.mode == EditDataset.Request.RELABEL:
+                    result = self._editor.relabel_rosbag_episodes(
+                        Path(request.relabel_task_dir),
+                        [int(i) for i in request.relabel_episode_num],
+                        episode_success=bool(request.relabel_success),
+                    )
+                    response.success = True
+                    response.affected_count = int(result.updated_count)
+                    outcome = 'Success' if result.episode_success else 'Fail'
+                    response.message = (
+                        f'Relabeled episodes {result.episode_indices} as '
+                        f'{outcome} in {result.task_dir}'
+                    )
+
             self._publish_status(
                 DataOperationStatus.COMPLETED, mode_name, response.message)
             return response

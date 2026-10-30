@@ -82,15 +82,22 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _episode_digest(path: Path) -> str:
-    """Return one stable digest for every file in an episode directory."""
-    digest = hashlib.sha256()
-    for item in sorted(candidate for candidate in path.rglob("*") if candidate.is_file()):
-        relative = item.relative_to(path).as_posix().encode("utf-8")
-        digest.update(len(relative).to_bytes(4, "big"))
-        digest.update(relative)
-        digest.update(bytes.fromhex(_sha256_file(item)))
-    return digest.hexdigest()
+def _verify_mcap_files_unchanged(source: Path, destination: Path) -> None:
+    """Verify every MCAP in a copied episode is present and byte-identical."""
+    source_files = {
+        item.relative_to(source): _sha256_file(item)
+        for item in source.rglob("*.mcap")
+        if item.is_file()
+    }
+    destination_files = {
+        item.relative_to(destination): _sha256_file(item)
+        for item in destination.rglob("*.mcap")
+        if item.is_file()
+    }
+    if not source_files:
+        raise RuntimeError(f"source episode has no MCAP file: {source}")
+    if source_files != destination_files:
+        raise RuntimeError(f"curated MCAP files changed: {destination}")
 
 
 def _verify_mcap_files_unchanged(source: Path, destination: Path) -> None:
@@ -109,6 +116,17 @@ def _verify_mcap_files_unchanged(source: Path, destination: Path) -> None:
         raise RuntimeError(f"source episode has no MCAP file: {source}")
     if source_files != destination_files:
         raise RuntimeError(f"curated MCAP files changed: {destination}")
+
+
+def _episode_digest(path: Path) -> str:
+    """Return one stable digest for every file in an episode directory."""
+    digest = hashlib.sha256()
+    for item in sorted(candidate for candidate in path.rglob("*") if candidate.is_file()):
+        relative = item.relative_to(path).as_posix().encode("utf-8")
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        digest.update(bytes.fromhex(_sha256_file(item)))
+    return digest.hexdigest()
 
 
 def _video_frame_count(path: Path) -> int:

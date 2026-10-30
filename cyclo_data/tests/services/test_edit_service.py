@@ -172,6 +172,44 @@ def test_relabel_callback_updates_episode_outcome(monkeypatch):
     )]
 
 
+def test_relabel_callback_updates_episode_outcome(monkeypatch):
+    node = _Node()
+    service = EditService(node, _Publisher())
+    calls = []
+    expected = SimpleNamespace(
+        task_dir='/workspace/rosbag2/Task_test_MCAP',
+        updated_count=1,
+        episode_indices=[7],
+        episode_success=True,
+    )
+    monkeypatch.setattr(
+        service._editor,
+        'relabel_rosbag_episodes',
+        lambda task_dir, indices, episode_success: (
+            calls.append((task_dir, indices, episode_success)) or expected
+        ),
+    )
+    response = SimpleNamespace()
+    request = SimpleNamespace(
+        mode=EditDataset.Request.RELABEL,
+        relabel_task_dir='/workspace/rosbag2/Task_test_MCAP',
+        relabel_episode_num=[7],
+        relabel_success=True,
+    )
+
+    result = service._callback(request, response)
+
+    assert result is response
+    assert response.success is True
+    assert response.affected_count == 1
+    assert 'Success' in response.message
+    assert calls == [(
+        Path('/workspace/rosbag2/Task_test_MCAP'),
+        [7],
+        True,
+    )]
+
+
 def test_communicator_does_not_advertise_dataset_info_service():
     node = _Node()
     communicator = Communicator.__new__(Communicator)

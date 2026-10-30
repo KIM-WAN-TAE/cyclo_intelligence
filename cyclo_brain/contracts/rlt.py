@@ -6,6 +6,10 @@ from typing import Any
 from .fingerprints import canonical_json_sha256, validate_lowercase_sha256
 
 
+TT_RTC_RETURN_REWARD_CONTRACT = "tt_rtc_all_interval_discounted_terminal_return/v1"
+TT_RTC_RETURN_CACHE_SUBDIR = "tt_rtc_return_v1"
+
+
 def _digest(value: Any, name: str) -> str:
     return validate_lowercase_sha256(
         value,
@@ -126,9 +130,7 @@ def validate_training_round(value: Any) -> None:
         "feature_batch_size",
     }:
         raise ValueError("RLT Stage 2 reference extraction fields are invalid")
-    # Live feature extraction preserves the inference RNG instead of reseeding it.
-    if reference.get("seed") is not None:
-        _positive_integer(reference.get("seed"), "reference seed", allow_zero=True)
+    _positive_integer(reference.get("seed"), "reference seed", allow_zero=True)
     _positive_integer(reference.get("feature_batch_size"), "feature batch size")
 
     optimization = value.get("optimization")

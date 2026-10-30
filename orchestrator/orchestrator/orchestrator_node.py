@@ -1263,17 +1263,6 @@ class OrchestratorNode(Node):
             if sync_was_active:
                 self._mark_initial_pose_sync_hold_failed(client, str(exc))
             raise
-        if (
-            not result.success
-            and self._inference_runtime_is_inactive(result.message)
-        ):
-            # PAUSE is a safety/cleanup operation here.  If the runtime has
-            # already stopped (or was unloaded), the desired non-driving state
-            # is already established.  Keep the operation idempotent instead
-            # of turning an earlier lifecycle error into the misleading
-            # suffix "pause/hold failed: not running".
-            result.success = True
-            result.message = 'already stopped'
         if result.success:
             self._clear_initial_pose_sync_hold_pending(client)
             if arbiter_required and sync_was_active:
@@ -1871,9 +1860,8 @@ class OrchestratorNode(Node):
 
                 # If the requested policy is already loaded on this
                 # container, treat START_INFERENCE as RESUME. If the user
-                # selected a different checkpoint, deploy target, or another
-                # LOAD-time option on the same backend, tear down first so
-                # START performs a real fresh LOAD.
+                # selected a different checkpoint on the same backend, tear
+                # down first so START performs a real fresh LOAD.
                 #
                 # The policy container may have been restarted outside
                 # orchestrator, though; in that case the cached client is
@@ -1888,9 +1876,6 @@ class OrchestratorNode(Node):
                 with self._state_lock:
                     existing_client = self.container_service_client
                     loaded_policy_path = self._loaded_inference_policy_path
-                    loaded_publish_to_robot = (
-                        self._loaded_inference_publish_to_robot
-                    )
                     loaded_acceleration_mode = (
                         self._loaded_inference_acceleration_mode
                     )
@@ -1915,33 +1900,25 @@ class OrchestratorNode(Node):
                     existing_client is not None
                     and existing_client._service_prefix == service_prefix
                 ):
-                    loaded_signature = self._inference_runtime_signature(
-                        policy_path=loaded_policy_path,
-                        publish_to_robot=loaded_publish_to_robot,
-                        acceleration_mode=loaded_acceleration_mode,
-                        acceleration_engine_path=loaded_acceleration_engine_path,
-                        action_request_mode=loaded_action_request_mode,
-                        rlt_enabled=loaded_rlt_enabled,
-                        rlt_bundle_path=loaded_rlt_bundle_path,
-                        initial_pose_sync=loaded_initial_pose_sync,
-                        initial_pose_sync_duration_s=(
-                            loaded_initial_pose_sync_duration_s
-                        ),
+                    loaded_signature = (
+                        loaded_policy_path,
+                        loaded_acceleration_mode,
+                        loaded_acceleration_engine_path,
+                        loaded_action_request_mode,
+                        loaded_rlt_enabled,
+                        loaded_rlt_bundle_path,
+                        loaded_initial_pose_sync,
+                        loaded_initial_pose_sync_duration_s,
                     )
-                    requested_signature = self._inference_runtime_signature(
-                        policy_path=requested_policy_path,
-                        publish_to_robot=publish_to_robot,
-                        acceleration_mode=requested_acceleration_mode,
-                        acceleration_engine_path=(
-                            requested_acceleration_engine_path
-                        ),
-                        action_request_mode=requested_action_request_mode,
-                        rlt_enabled=requested_rlt_enabled,
-                        rlt_bundle_path=requested_rlt_bundle_path,
-                        initial_pose_sync=requested_initial_pose_sync,
-                        initial_pose_sync_duration_s=(
-                            requested_initial_pose_sync_duration_s
-                        ),
+                    requested_signature = (
+                        requested_policy_path,
+                        requested_acceleration_mode,
+                        requested_acceleration_engine_path,
+                        requested_action_request_mode,
+                        requested_rlt_enabled,
+                        requested_rlt_bundle_path,
+                        requested_initial_pose_sync,
+                        requested_initial_pose_sync_duration_s,
                     )
                     if (
                         requested_policy_path
@@ -2043,9 +2020,7 @@ class OrchestratorNode(Node):
                             start_handled = True
                         else:
                             resume_message = resume_result.message or ''
-                            if self._inference_resume_requires_reload(
-                                resume_message
-                            ):
+                            if resume_message in ('not running', 'LOAD first'):
                                 self.get_logger().warning(
                                     'Cached inference client for '
                                     f'{service_prefix} is stale '
@@ -3349,46 +3324,6 @@ class OrchestratorNode(Node):
         if not value:
             return ''
         return os.path.normpath(value)
-
-    @staticmethod
-    def _inference_runtime_signature(
-        *,
-        policy_path: str,
-        publish_to_robot: bool,
-        acceleration_mode: str,
-        acceleration_engine_path: str,
-        action_request_mode: str,
-        rlt_enabled: bool,
-        rlt_bundle_path: str,
-        initial_pose_sync: bool,
-        initial_pose_sync_duration_s: float,
-    ) -> tuple:
-        """Return every LOAD-time setting that requires a fresh deployment."""
-
-        return (
-            str(policy_path),
-            bool(publish_to_robot),
-            str(acceleration_mode),
-            str(acceleration_engine_path),
-            str(action_request_mode),
-            bool(rlt_enabled),
-            str(rlt_bundle_path),
-            bool(initial_pose_sync),
-            float(initial_pose_sync_duration_s),
-        )
-
-    @staticmethod
-    def _inference_runtime_is_inactive(message: str) -> bool:
-        value = str(message or '').strip().lower()
-        return value in {'not running', 'not running - start first', 'load first'}
-
-    @classmethod
-    def _inference_resume_requires_reload(cls, message: str) -> bool:
-        value = str(message or '').strip()
-        return (
-            cls._inference_runtime_is_inactive(value)
-            or 'deploy target differs from the loaded policy' in value.lower()
-        )
 
     @staticmethod
     def _is_policy_already_loaded_message(message: str) -> bool:

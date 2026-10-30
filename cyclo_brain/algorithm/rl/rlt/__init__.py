@@ -24,7 +24,6 @@ from .stage2 import (
     RLTStage2Update,
     stage2_spec_fingerprint,
 )
-from .async_learner import RLTAsyncLearner
 from .stage2_bundle import (
     InitializationMode,
     RLTStage2Run,
@@ -37,6 +36,7 @@ from .shadow import (
     RLTStage2InferenceSpec,
     load_groot_rlt_shadow_policy,
 )
+from .async_learner import RLTAsyncLearner
 
 __all__ = [
     "FrozenRLTokenEncoder",

@@ -153,6 +153,14 @@ def test_rlt_stage2_replay_conflict_does_not_reenter_its_own_lock(monkeypatch):
     assert app._rlt_stage2_replay_conflict() is None
 
 
+def test_rlt_stage2_replay_conflict_does_not_reenter_its_own_lock(monkeypatch):
+    monkeypatch.setattr(app._RLT_STAGE2_SUPERVISOR, "is_running", lambda: False)
+    monkeypatch.setattr(app._RLT_STAGE1_SUPERVISOR, "is_running", lambda: False)
+    monkeypatch.setattr(app._FLOW_SDE_PPO_SUPERVISOR, "is_running", lambda: False)
+
+    assert app._rlt_stage2_replay_conflict() is None
+
+
 def test_act_td3_critic_warmup_routes_are_registered():
     paths = {route.path for route in app.app.routes if hasattr(route, "path")}
 
@@ -537,16 +545,18 @@ def test_tt_rtc_uses_separate_engine_path():
         _resolve_groot_trt_paths(model, "dit_model_bf16.trt", "tt_rtc")
 
 
-def test_tt_rtc_accepts_existing_legacy_engine_path(monkeypatch, tmp_path):
-    model = tmp_path / "example"
-    model.mkdir()
-    legacy_engine = model / "dit_model_tt_rtc_bf16.trt"
-    legacy_engine.write_bytes(b"engine")
+def test_tt_rtc_prefers_existing_canonical_engine_over_failed_legacy(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_GROOT_MODEL_ROOT", str(tmp_path))
-
-    assert _resolve_groot_trt_paths(
-        str(model), action_request_mode="tt_rtc"
-    )[1] == str(legacy_engine)
+    (tmp_path / "dit_model_bf16_ttrtc.trt").write_bytes(b"engine")
+    (tmp_path / "dit_model_tt_rtc_bf16.trt.json").write_text('{"status":"failed"}')
+    model, engine = _resolve_groot_trt_paths(str(tmp_path), action_request_mode="tt_rtc")
+    assert _trt_status(model, engine).status == "ready"
+    (tmp_path / "dit_model_tt_rtc_bf16.trt").write_bytes(b"legacy")
+    assert _resolve_groot_trt_paths(model, action_request_mode="tt_rtc")[1] == engine
+    (tmp_path / "dit_model_bf16_ttrtc.trt").unlink()
+    assert _resolve_groot_trt_paths(model, action_request_mode="tt_rtc")[1] == (
+        str(tmp_path / "dit_model_tt_rtc_bf16.trt")
+    )
 
 
 def test_trt_status_reports_missing_engine(tmp_path):
@@ -708,6 +718,20 @@ def test_backend_status_model_exposes_stale_image_status():
     )
 
     assert status.image_status == "stale"
+
+
+def test_backend_status_exposes_container_health(monkeypatch):
+    container = SimpleNamespace(id="groot-test", attrs={"State": {"Health": {"Status": "starting"}}})
+    client = SimpleNamespace(containers=SimpleNamespace(get=lambda _name: container))
+    monkeypatch.setattr(app, "_docker_client", lambda: client)
+    monkeypatch.setattr(app, "_local_backend_image", lambda *_args: "local-image")
+    monkeypatch.setattr(app, "_backend_container_stale_reason", lambda *_args: None)
+    monkeypatch.setattr(app, "_host_workspace_dir", lambda: "/workspace")
+    monkeypatch.setattr(app, "_container_raw_state", lambda _ctr: "running")
+    monkeypatch.setattr(app, "_backend_service_statuses", lambda *_args: [])
+    status = asyncio.run(app.backend_status("groot"))
+    assert status.container_state == "running"
+    assert status.health_status == "starting"
 
 
 def test_host_project_dir_falls_back_to_compose_container_name(monkeypatch):
@@ -1699,6 +1723,77 @@ def test_offline_rl_dataset_delete_rebuilds_v21_without_reencoding(monkeypatch, 
     ) == {"source": 2}
     assert not list(dataset.parent.glob(f".{dataset.name}.delete-*.tmp"))
     assert not list(dataset.parent.glob(f".{dataset.name}.delete-*.backup"))
+
+
+def test_offline_rl_dataset_relabel_persists_v21_outcome(monkeypatch, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    dataset, _act, _model_root = _offline_rl_test_layout(
+        monkeypatch,
+        tmp_path,
+        episodes=2,
+    )
+    info_path = dataset / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info.update({
+        "codebase_version": "v2.1",
+        "total_episodes": 2,
+        "total_frames": 4,
+        "total_videos": 0,
+        "total_chunks": 1,
+        "chunks_size": 1000,
+        "splits": {"train": "0:2"},
+        "data_path": (
+            "data/chunk-{episode_chunk:03d}/"
+            "episode_{episode_index:06d}.parquet"
+        ),
+        "features": {},
+    })
+    info_path.write_text(json.dumps(info))
+    (dataset / "meta" / "episodes.jsonl").write_text("".join(
+        json.dumps({"episode_index": index, "length": 2, "tasks": []}) + "\n"
+        for index in range(2)
+    ))
+    (dataset / "meta" / "episodes_stats.jsonl").write_text("".join(
+        json.dumps({"episode_index": index, "stats": {}}) + "\n"
+        for index in range(2)
+    ))
+    data_dir = dataset / "data" / "chunk-000"
+    data_dir.mkdir(parents=True)
+    for index in range(2):
+        pq.write_table(pa.table({
+            "episode_index": pa.array([index, index], type=pa.int64()),
+            "index": pa.array([index * 2, index * 2 + 1], type=pa.int64()),
+        }), data_dir / f"episode_{index:06d}.parquet")
+
+    monkeypatch.setattr(app, "_OFFLINE_RL_DATASET_LOCK_PATH", tmp_path / "dataset.lock")
+    monkeypatch.setattr(app, "_OFFLINE_RL_JOB", None)
+    monkeypatch.setattr(app, "_OFFLINE_RL_DATASET_EDIT_ACTIVE", False)
+
+    result = app._offline_rl_relabel_dataset_episodes(str(dataset), [1], True)
+
+    assert result.success_count == 1
+    assert result.failure_count == 0
+    assert result.unlabeled_count == 1
+    assert result.episodes[1].outcome == "success"
+    assert json.loads(info_path.read_text())["features"]["episode_success"] == {
+        "dtype": "bool",
+        "shape": [1],
+        "names": None,
+    }
+    first = pq.read_table(data_dir / "episode_000000.parquet")
+    second = pq.read_table(data_dir / "episode_000001.parquet")
+    assert first.column("episode_success").to_pylist() == [None, None]
+    assert second.column("episode_success").to_pylist() == [True, True]
+    stats_rows = [
+        json.loads(line)
+        for line in (dataset / "meta/episodes_stats.jsonl").read_text().splitlines()
+    ]
+    assert "episode_success" not in stats_rows[0]["stats"]
+    assert stats_rows[1]["stats"]["episode_success"]["mean"] == [1.0]
+    assert not list(dataset.parent.glob(f".{dataset.name}.relabel-*.tmp"))
+    assert not list(dataset.parent.glob(f".{dataset.name}.relabel-*.backup"))
 
 
 def test_offline_rl_dataset_relabel_persists_v21_outcome(monkeypatch, tmp_path):

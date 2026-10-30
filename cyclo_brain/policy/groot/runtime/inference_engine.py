@@ -43,6 +43,7 @@ import numpy as np
 import torch
 
 try:
+    from runtime.processor_compat import install_full_frame_processor_compat
     from runtime.tt_rtc import (
         TT_RTC_ACTION_DIM,
         TT_RTC_ACTION_HORIZON,
@@ -55,6 +56,7 @@ try:
         validate_tt_rtc_model_contract,
     )
 except ModuleNotFoundError:  # pragma: no cover - repository-local import path.
+    from cyclo_brain.policy.groot.runtime.processor_compat import install_full_frame_processor_compat
     from cyclo_brain.policy.groot.runtime.tt_rtc import (
         TT_RTC_ACTION_DIM,
         TT_RTC_ACTION_HORIZON,
@@ -202,16 +204,12 @@ def build_trt_engine(
     engine_path: str,
     workspace_mb: Optional[int] = None,
     tt_rtc_capability=None,
-    release_model_after_export: bool = False,
 ):
     """Export DiT to ONNX and build TensorRT engine automatically.
 
     Uses DiTInputCapture and export_dit_to_onnx from GR00T deployment scripts,
     then builds the TRT engine via build_tensorrt_engine.build_engine().
     Takes ~3-5 min on Orin.
-
-    The standalone converter may release its disposable policy after export.
-    This option clears policy.model; callers retaining the policy must leave it off.
     """
     from scripts.deployment.build_tensorrt_engine import (
         build_engine,
@@ -298,16 +296,6 @@ def build_trt_engine(
                 widened[1] = max(widened[1], 512)
                 max_shapes[name] = tuple(widened)
 
-        if release_model_after_export:
-            # Only the standalone conversion process opts in. ONNX and shape
-            # profiles are now sufficient; do not keep GR00T alongside the builder.
-            torch.cuda.synchronize()
-            policy.model = None
-            del capture
-            gc.collect()
-            torch.cuda.empty_cache()
-            logger.info("Released conversion-only GR00T model before TensorRT build")
-
         build_engine(
             onnx_path=onnx_path,
             engine_path=engine_path,
@@ -359,7 +347,9 @@ class GR00TInference:
                 "Ignoring CYCLO_TT_RTC_NUM_INFERENCE_TIMESTEPS=%s; maximum is 64",
                 self._tt_rtc_num_inference_timesteps,
             )
-            self._tt_rtc_num_inference_timesteps = TT_RTC_NUM_INFERENCE_TIMESTEPS
+            self._tt_rtc_num_inference_timesteps = (
+                TT_RTC_NUM_INFERENCE_TIMESTEPS
+            )
         self._tt_rtc_temporal_overlap_steps = _env_nonnegative_int(
             "CYCLO_TT_RTC_TEMPORAL_OVERLAP_STEPS",
             0,
@@ -475,8 +465,6 @@ class GR00TInference:
                 }
 
             if self.policy is not None:
-                if self._rlt_adapter is not None:
-                    self._rlt_adapter.close_async_training(dispose=True)
                 self.logger.info(
                     "Reloading GR00T policy due to model/runtime change "
                     "(model=%s, acceleration=%s)",
@@ -486,6 +474,8 @@ class GR00TInference:
                 if self.robot is not None:
                     self.robot.close()
                     self.robot = None
+                if self._rlt_adapter is not None:
+                    self._rlt_adapter.close_async_training(dispose=True)
                 self.policy = None
                 self._rlt_adapter = None
                 self._loaded_model_path = None
@@ -504,6 +494,7 @@ class GR00TInference:
             self._sync_hf_token_for_gated_backbones()
 
             self._tt_rtc_trt_ready = False
+            install_full_frame_processor_compat(model_path)
             self.policy = Gr00tPolicy(
                 embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
                 model_path=model_path,
@@ -967,10 +958,12 @@ class GR00TInference:
         self.logger.info("Robot info: %s", self.robot_info)
 
     def _tt_rtc_load_shape(self) -> dict:
+        mode = {'rlt_execution_mode': 'insertion_step' if getattr(self._rlt_adapter, 'requires_step_execution', False) else ''}
         if self._tt_rtc_capability is None:
-            return {}
+            return mode
         rtc = self._tt_rtc_capability.payload["training_time_rtc"]
         return {
+            **mode,
             "chunk_size": rtc["action_horizon"],
             "action_dim": rtc["action_dimension"],
             "rtc_min_delay_steps": rtc["min_delay_steps"],
@@ -1290,6 +1283,24 @@ class GR00TInference:
             if "success" in observation:
                 return observation
 
+            if action_policy_mode == 'rlt' and getattr(self._rlt_adapter, 'requires_step_execution', False):
+                if tt_request is None:
+                    return self.fail('Insertion RLT requires the TT-RTC request mode')
+                context_started = time.monotonic()
+                z, reference = self._rlt_adapter.get_frozen_context(
+                    observation,
+                    committed_action_prefix=np.asarray(tt_request.prefix_actions, dtype=np.float32).reshape(1, tt_request.delay_steps, 16),
+                    delay_steps=tt_request.delay_steps,
+                    action_horizon=32,
+                )
+                self.logger.info('Insertion frozen context ready in %.3fs', time.monotonic()-context_started)
+                return {
+                    'success': True, 'message': 'Insertion frozen context ready',
+                    'action_domain': 'insertion_features', 'chunk_size': 0, 'action_dim': 16,
+                    'rlt_z_rl': z, 'rlt_reference_actions': reference,
+                    'rlt_context_time_ns': observed_at_ns,
+                }
+
             t0 = time.monotonic()
             request_mode = "tt_rtc" if tt_request is not None else "standard"
             self.logger.info(
@@ -1456,8 +1467,6 @@ class GR00TInference:
 
     def cleanup(self) -> None:
         """Release robot resources. Policy is kept cached for fast restart."""
-        if self._rlt_adapter is not None and hasattr(self._rlt_adapter, 'close_async_training'):
-            self._rlt_adapter.close_async_training()
         if self._rlt_trace is not None:
             self._rlt_trace.close()
         self._rlt_trace = None

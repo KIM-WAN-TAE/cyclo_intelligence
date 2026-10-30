@@ -77,7 +77,11 @@ setup(
         ),
         (
             'share/' + package_name + '/bt/templates',
-            glob(f'{package_name}/bt/templates/*'),
+            # Only install source/template files. A broad ``*`` also picks up
+            # the runtime-created __pycache__ directory, which setuptools
+            # cannot copy as a regular data file during a clean image build.
+            glob(f'{package_name}/bt/templates/*.py')
+            + glob(f'{package_name}/bt/templates/*.md'),
         ),
     ],
     install_requires=[

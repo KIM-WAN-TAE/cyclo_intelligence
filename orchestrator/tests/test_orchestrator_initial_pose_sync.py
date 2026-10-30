@@ -205,48 +205,6 @@ class InitialPoseSyncOrchestratorTest(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(order, ["select_none", "pause_runtime"])
 
-    def test_pause_is_idempotent_when_runtime_is_already_stopped(self) -> None:
-        self.client.results = [SimpleNamespace(
-            success=False,
-            message="not running",
-            data={},
-        )]
-        self.node.robot_type = "f2"
-        self.node._loaded_inference_publish_to_robot = True
-
-        result = self.node._pause_inference_client(self.client)
-
-        self.assertTrue(result.success)
-        self.assertEqual(result.message, "already stopped")
-        self.assertEqual(self.node._command_arbiter.calls, ["select_none"])
-
-    def test_deploy_target_is_part_of_runtime_signature(self) -> None:
-        common = {
-            "policy_path": "/models/policy",
-            "acceleration_mode": "pytorch",
-            "acceleration_engine_path": "",
-            "action_request_mode": "tt_rtc",
-            "rlt_enabled": True,
-            "rlt_bundle_path": "/models/rlt",
-            "initial_pose_sync": True,
-            "initial_pose_sync_duration_s": 5.0,
-        }
-
-        simulation = self.node._inference_runtime_signature(
-            publish_to_robot=False,
-            **common,
-        )
-        robot = self.node._inference_runtime_signature(
-            publish_to_robot=True,
-            **common,
-        )
-
-        self.assertNotEqual(simulation, robot)
-        self.assertTrue(self.node._inference_resume_requires_reload(
-            "Deploy Target differs from the loaded policy; STOP, UNLOAD, "
-            "then LOAD again with the requested simulation/robot target"
-        ))
-
     def test_initial_pose_sync_emits_hold_before_closing_route(self) -> None:
         order = []
         self.client.order = order

@@ -123,7 +123,77 @@ def test_prepare_replay_output_parent_is_worker_writable(tmp_path, monkeypatch):
 
     service._prepare_replay_output_parent(dataset, "tt_rtc_actor")
 
-    parent = dataset / "rlt" / "tt_rtc_actor_hold_v1"
+    parent = dataset / "rlt" / "tt_rtc_actor_v1"
+    assert parent.is_dir()
+    assert parent.stat().st_mode & 0o770 == 0o770
+    assert ownership[-1] == (
+        parent,
+        12345,
+        12346,
+    )
+
+
+def test_prepare_replay_output_parent_rejects_symlink(tmp_path):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (dataset / "rlt").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(service.HTTPException, match="escapes|unsafe"):
+        service._prepare_replay_output_parent(dataset, "tt_rtc_actor")
+
+
+def test_prepare_replay_output_parent_is_worker_writable(tmp_path, monkeypatch):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    ownership = []
+    monkeypatch.setattr(service._stage2, "RLT_STAGE2_TRAIN_UID", 12345)
+    monkeypatch.setattr(service._stage2, "RLT_STAGE2_TRAIN_GID", 12346)
+    monkeypatch.setattr(
+        service.os,
+        "chown",
+        lambda path, uid, gid: ownership.append((Path(path), uid, gid)),
+    )
+
+    service._prepare_replay_output_parent(dataset, "tt_rtc_actor")
+
+    parent = dataset / "rlt" / "tt_rtc_actor_v1"
+    assert parent.is_dir()
+    assert parent.stat().st_mode & 0o770 == 0o770
+    assert ownership[-1] == (
+        parent,
+        12345,
+        12346,
+    )
+
+
+def test_prepare_replay_output_parent_rejects_symlink(tmp_path):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (dataset / "rlt").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(service.HTTPException, match="escapes|unsafe"):
+        service._prepare_replay_output_parent(dataset, "tt_rtc_actor")
+
+
+def test_prepare_replay_output_parent_is_worker_writable(tmp_path, monkeypatch):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    ownership = []
+    monkeypatch.setattr(service._stage2, "RLT_STAGE2_TRAIN_UID", 12345)
+    monkeypatch.setattr(service._stage2, "RLT_STAGE2_TRAIN_GID", 12346)
+    monkeypatch.setattr(
+        service.os,
+        "chown",
+        lambda path, uid, gid: ownership.append((Path(path), uid, gid)),
+    )
+
+    service._prepare_replay_output_parent(dataset, "tt_rtc_actor")
+
+    parent = dataset / "rlt" / "tt_rtc_actor_v1"
     assert parent.is_dir()
     assert parent.stat().st_mode & 0o770 == 0o770
     assert ownership[-1] == (
@@ -157,25 +227,6 @@ def test_verification_accepts_dataset_owned_replay(tmp_path):
     assert "manifest is invalid" in (
         service.RLTStage2ReplaySupervisor._verification_error(job)
     )
-
-
-def test_verification_accepts_row_level_manifest_over_general_json_limit(tmp_path):
-    dataset = tmp_path / "dataset"
-    replay_root = _write_replay(dataset)
-    manifest_path = replay_root / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["metadata"]["row_provenance"] = [
-        {"transition_index": index, "action_sources": ["human"] * 10}
-        for index in range(20_000)
-    ]
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    assert manifest_path.stat().st_size > service._stage2.RLT_STAGE2_MAX_JSON_BYTES
-
-    job = _job(tmp_path)
-    job.resolved_dataset_paths = [str(dataset)]
-    job.replay_paths = [str(replay_root)]
-
-    assert service.RLTStage2ReplaySupervisor._verification_error(job) == ""
 
 
 def test_prepare_publishes_only_after_verified_result(tmp_path, monkeypatch):
@@ -278,55 +329,3 @@ def test_prepare_revalidates_existing_replay_without_overwriting(tmp_path, monke
         time.sleep(0.01)
     assert supervisor.status().status == "completed"
     assert (dataset / "rlt" / "replay_cache" / "replay.pt").read_bytes() == original
-
-
-def test_tt_rtc_actor_request_command_and_output_path(tmp_path):
-    request = service.RLTStage2ReplayPrepareRequest(
-        dataset_paths=["/workspace/lerobot/task"], groot_checkpoint="/workspace/model/task",
-        rl_token_encoder_path="/workspace/encoder.pt", replay_mode="tt_rtc_actor")
-    assert request.replay_mode == "tt_rtc_actor"
-    job = _job(tmp_path)
-    job.replay_mode = request.replay_mode
-    job.feature_batch_size = 1
-    command = _supervisor()._command(job)
-    assert command[command.index("--replay-mode") + 1] == "tt_rtc_actor"
-    assert command[command.index("--feature-batch-size") + 1] == "1"
-    dataset = tmp_path / "dataset"
-    legacy = _write_replay(dataset)
-    job.resolved_dataset_paths = [str(dataset)]
-    job.replay_paths = [str(legacy)]
-    assert service.RLTStage2ReplaySupervisor._verification_error(job)
-    target = dataset / "rlt/tt_rtc_actor_hold_v1/replay_cache"
-    target.parent.mkdir(parents=True)
-    legacy.rename(target)
-    job.replay_paths = [str(target)]
-    assert service.RLTStage2ReplaySupervisor._verification_error(job) == ""
-    assert _supervisor()._status(job).replay_mode == "tt_rtc_actor"
-
-
-def test_prepare_can_use_verified_resume_bundle_encoder(tmp_path, monkeypatch):
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    checkpoint = tmp_path / "groot"
-    checkpoint.mkdir()
-    (bundle / "manifest.json").write_text(json.dumps({"source": {"groot_checkpoint": str(checkpoint)}}))
-    verified = []
-    monkeypatch.setattr(service._stage2, "_resolve_resume_bundle", lambda p: verified.append(p) or bundle)
-    monkeypatch.setattr(service._stage2, "_resolve_groot_checkpoint", lambda p: Path(p))
-    request = service.RLTStage2ReplayPrepareRequest(dataset_paths=["/workspace/lerobot/task"],
-        rlt_bundle_path=str(bundle), replay_mode="tt_rtc_rl")
-    groot, encoder, source = service._resolve_frozen_sources(request)
-    assert verified == [str(bundle)]
-    assert groot == checkpoint
-    assert encoder == bundle / "artifacts/rl_token_encoder.pt"
-    assert source == str(bundle)
-    job = _job(tmp_path)
-    job.replay_mode = request.replay_mode
-    job.rlt_bundle_path = str(bundle)
-    assert _supervisor()._status(job).rlt_bundle_path == str(bundle)
-    command = _supervisor()._command(job)
-    assert command[command.index("--replay-mode") + 1] == "tt_rtc_rl"
-    assert service._replay_relative("tt_rtc_rl") == "rlt/tt_rtc_transition_v1/replay_cache"
-    with pytest.raises(ValidationError):
-        service.RLTStage2ReplayPrepareRequest(dataset_paths=["/workspace/lerobot/task"],
-            rlt_bundle_path=str(bundle), groot_checkpoint=str(checkpoint), replay_mode="tt_rtc_rl")

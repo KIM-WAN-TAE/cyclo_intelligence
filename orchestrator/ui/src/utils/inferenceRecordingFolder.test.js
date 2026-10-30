@@ -1,12 +1,10 @@
 import {
   buildInferenceRecordingFolderPath,
   createRecordRecordingFolder,
-  createNamedRecordingFolder,
   createInferenceRecordingFolder,
   getInferenceRecordingFolderName,
   getInferenceRecordingSessionId,
   getRecordingDatasetFolderInfo,
-  getRecordingDatasetName,
   resolveRecordingDatasetFolder,
 } from './inferenceRecordingFolder';
 
@@ -77,17 +75,6 @@ describe('inference recording folder', () => {
       now: new Date('2026-09-11T08:30:45.123Z'),
     })).toBe(
       '/workspace/rosbag2/Task_20260911T083045_123Z_F2_조립_작업_MCAP'
-    );
-  });
-
-  test('maps an inference dataset name to one stable rosbag folder', () => {
-    const folder = createNamedRecordingFolder('F2 조립 작업');
-
-    expect(folder).toBe('/workspace/rosbag2/Task_F2_조립_작업_MCAP');
-    expect(createNamedRecordingFolder('F2 조립 작업')).toBe(folder);
-    expect(getRecordingDatasetName(folder)).toBe('F2_조립_작업');
-    expect(createNamedRecordingFolder('Task_existing_MCAP')).toBe(
-      '/workspace/rosbag2/Task_existing_MCAP'
     );
   });
 

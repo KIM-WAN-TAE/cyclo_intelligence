@@ -1,9 +1,9 @@
 import { configureStore } from '@reduxjs/toolkit';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Provider } from 'react-redux';
 import InferencePanel from './InferencePanel';
 import { InferencePhase, RecordPhase } from '../constants/taskPhases';
-import taskReducer from '../features/tasks/taskSlice';
+import taskReducer, { setInferenceStatus } from '../features/tasks/taskSlice';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 
 jest.mock('react-hot-toast', () => {
@@ -28,10 +28,10 @@ jest.mock('./FileBrowserModal', () => function MockFileBrowserModal(props) {
             is_directory: true,
             name: isRltBundle
               ? 'showroom_groot_bundle'
-              : 'Task_900003_Drill_into_Screw_Fast_MCAP',
+              : 'Task_existing_inference_MCAP',
             full_path: isRltBundle
               ? '/workspace/checkpoint/rlt/showroom_groot_bundle'
-              : '/workspace/rosbag2/Task_900003_Drill_into_Screw_Fast_MCAP',
+              : '/workspace/rosbag2/Task_existing_inference_MCAP',
           })}
         >
           Choose {props.title}
@@ -76,7 +76,9 @@ const renderPanel = ({
     success: true,
     message: 'ok',
   });
-  useRosServiceCaller.mockReturnValue({ sendRecordCommand });
+  const callService = jest.fn().mockResolvedValue({ success: true,
+    message: JSON.stringify({ auto_apply: false, can_apply: false, max_updates: 1000 }) });
+  useRosServiceCaller.mockReturnValue({ sendRecordCommand, callService });
   const initialTasks = taskReducer(undefined, { type: '@@INIT' });
   const store = configureStore({
     reducer: { tasks: taskReducer },
@@ -122,12 +124,23 @@ const renderPanel = ({
       <InferencePanel {...panelProps} />
     </Provider>
   );
-  return { ...view, sendRecordCommand, store };
+  return { ...view, sendRecordCommand, callService, store };
 };
 
 describe('InferencePanel RL Recording', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  test('RLT status does not poll a missing or loading service', async () => {
+    const { store, callService } = renderPanel({ serviceType: 'groot', policyType: 'n17',
+      rltEnabled: true, rltBundlePath: '/bundle' });
+    for (const inferencePhase of [InferencePhase.READY, InferencePhase.LOADING, InferencePhase.SYNCING]) {
+      await act(async () => store.dispatch(setInferenceStatus({ inferencePhase })));
+      expect(callService).not.toHaveBeenCalled();
+    }
+    await act(async () => store.dispatch(setInferenceStatus({ inferencePhase: InferencePhase.INFERENCING })));
+    await waitFor(() => expect(callService).toHaveBeenCalledTimes(1));
   });
 
   test('normalizes RL Recording off and disables it for simulation', async () => {
@@ -151,7 +164,7 @@ describe('InferencePanel RL Recording', () => {
       .toBe(true);
   });
 
-  test('selects and clears an existing ROS bag dataset as the RL Recording folder', () => {
+  test('selects and clears an existing RL Recording folder', () => {
     const { store } = renderPanel({
       inferenceMode: 'robot',
       recordInferenceMode: true,
@@ -166,10 +179,9 @@ describe('InferencePanel RL Recording', () => {
     }));
 
     expect(store.getState().tasks.inferenceTaskInfo.recordingFolder).toBe(
-      '/workspace/rosbag2/Task_900003_Drill_into_Screw_Fast_MCAP'
+      '/workspace/rosbag2/Task_existing_inference_MCAP'
     );
-    expect(screen.getByText('Task_900003_Drill_into_Screw_Fast_MCAP'))
-      .toBeInTheDocument();
+    expect(screen.getByText('Task_existing_inference_MCAP')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', {
       name: /clear rl recording folder/i,
@@ -406,8 +418,8 @@ describe('InferencePanel RL Recording', () => {
       .not.toBeInTheDocument();
   });
 
-  test('locks RLT settings while inference is running', () => {
-    renderPanel({
+  test('locks RLT settings while inference is running', async () => {
+    const { callService } = renderPanel({
       serviceType: 'groot',
       policyType: 'n17',
       rltEnabled: true,
@@ -421,6 +433,7 @@ describe('InferencePanel RL Recording', () => {
       .toBeDisabled();
     expect(screen.getByRole('checkbox', { name: 'Allow RLT on Real Robot' }))
       .toBeDisabled();
+    await waitFor(() => expect(callService).toHaveBeenCalledTimes(1));
   });
 
   test('places Pi instruction inside Deploy Target without TensorRT', () => {

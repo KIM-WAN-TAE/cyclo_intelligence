@@ -408,10 +408,10 @@ function RLTStage2TrainingCard({
   onTrainingPhaseChange,
   actorWarmupDataScope,
   onActorWarmupDataScopeChange,
-  onSourceModeChange,
   phaseBlockedReason,
   sourceMode,
   sourcePath,
+  candidateBundlePath,
   steps,
   onStepsChange,
   batchSize,
@@ -488,15 +488,18 @@ function RLTStage2TrainingCard({
             </select>
           </label>
         )}
-        <label className="mt-3 block text-[12px] font-semibold text-[#696256]">
+        <div className="mt-3 text-[12px] font-semibold text-[#696256]">
           Weight initialization
-          <select aria-label="RLT weight initialization" value={sourceMode}
-            onChange={(event) => onSourceModeChange(event.target.value)} disabled={disabled}
-            className={inputClassName}>
-            <option value="new">New — RL Token Seed</option>
-            <option value="resume">Resume — Inference Bundle</option>
-          </select>
-        </label>
+          <output
+            aria-label="RLT automatic source"
+            data-source-mode={sourceMode}
+            className="mt-1 block h-8 w-full rounded-lg border border-[#d9d2c5] bg-[#f4f1ea] px-2.5 py-1.5 text-[14px] font-medium text-[#4a4038]"
+          >
+            {sourceMode === 'resume'
+              ? 'Automatic · Inference Bundle'
+              : 'Automatic · RL Token Seed'}
+          </output>
+        </div>
         <output
           aria-label="RLT training source"
           className={clsx(
@@ -507,6 +510,15 @@ function RLTStage2TrainingCard({
         >
           {sourcePath || 'No model selected'}
         </output>
+        {candidateBundlePath && (
+          <output
+            aria-label="Candidate RLT Bundle"
+            className="mt-2 block truncate rounded-lg border border-[#b8c8b8] bg-[#edf3ec] px-2.5 py-1.5 font-mono text-[12px] text-[#4e6954]"
+            title={candidateBundlePath}
+          >
+            {candidateBundlePath}
+          </output>
+        )}
         {phaseBlockedReason && <p role="status" className="mt-2 text-[12px] text-[#a56e50]">{phaseBlockedReason}</p>}
         <label className="mt-3 block text-[12px] font-semibold text-[#696256]">
           Saved replay source bundle
@@ -859,7 +871,6 @@ function WorkflowTrainingView({
   rltStage1SaveFreq,
   setRltStage1SaveFreq,
   rltSourceMode,
-  setRltSourceMode,
   rltTrainingPhase,
   rltActorWarmupDataScope,
   rltReplayBundlePath,
@@ -874,6 +885,7 @@ function WorkflowTrainingView({
   rltPhaseError,
   rltDataValidation,
   rltSourcePath,
+  rltCandidateBundlePath,
   rltStage2Steps,
   setRltStage2Steps,
   rltStage2BatchSize,
@@ -905,6 +917,7 @@ function WorkflowTrainingView({
   statusReady,
   isConversionRunning,
   trainabilityError,
+  validationError,
   onCompactLayoutChange,
 }) {
   const isReinforcementLearning = trainingMethod === 'reinforcement';
@@ -1654,7 +1667,7 @@ function WorkflowTrainingView({
             <RLTStage2TrainingCard
               policyLabel={selectedPolicyLabel}
               sourceMode={rltSourceMode}
-              onSourceModeChange={setRltSourceMode}
+              candidateBundlePath={rltCandidateBundlePath}
               replayBundlePath={rltReplayBundlePath}
               onReplayBundlePathChange={onRltReplayBundlePathChange}
               replayPreparationStatus={rltReplayPreparationStatus}
@@ -1883,6 +1896,11 @@ function WorkflowTrainingView({
               <p className="mt-1 text-[12px] leading-relaxed text-[#a06458]" role="alert">
                 {trainabilityError}
               </p>
+            ) : isActSelected && datasetSelections.length > 0 && actCheckpoint.trim() &&
+                (isReinforcementLearning || isImitationLearning) && validationError ? (
+              <p className="mt-1 text-[12px] leading-relaxed text-[#a06458]" role="alert">
+                {validationError}
+              </p>
             ) : null}
             {isConversionRunning && !isFlowSdePpo && (
               <p className="mt-1 text-[12px] font-medium text-[#a8795b]">
@@ -2011,7 +2029,7 @@ export default function OfflineRLTrainingSection({
   const [rltReplayBundlePath, setRltReplayBundlePath] = useState('');
   const [rltTrainingPhase, setRltTrainingPhase] = useState('actor_warmup');
   const [rltActorWarmupDataScope, setRltActorWarmupDataScope] = useState('all');
-  const [rltInitializationMode, setRltInitializationMode] = useState('new');
+  const [, setRltInitializationMode] = useState('new');
   const [rltStage2BatchSize, setRltStage2BatchSize] = useState('1');
   const [rltStage2SaveFreq, setRltStage2SaveFreq] = useState('1000');
   const [rltReplayPreparationStatus, setRltReplayPreparationStatus] = useState({
@@ -2101,7 +2119,9 @@ export default function OfflineRLTrainingSection({
   const rltPhaseRequiresResume = ['critic_warmup', 'rl'].includes(rltTrainingPhase);
   const effectiveRltInitializationMode = rltPhaseRequiresResume
     ? 'resume'
-    : (forceFreshLineage ? 'new' : rltInitializationMode);
+    : (forceFreshLineage
+      ? 'new'
+      : (hasCompatibleInferenceRltBundle ? 'resume' : 'new'));
   const completedRltBundlePath = mapWorkspacePathToContainer(
     normalizeContractPath(jobStatus?.output_dir)
   );
@@ -3263,9 +3283,6 @@ export default function OfflineRLTrainingSection({
         if (!effectiveRltGrootCheckpoint) {
           return 'The RL Token Seed does not report its frozen GR00T checkpoint';
         }
-        if (!String(rltReplayBundlePath || '').trim() && !selectedReplayAlreadyPrepared && !rltDataValidation.ready) {
-          return 'Prepare Stage 2 replay for the selected datasets, or select a saved replay source bundle';
-        }
         return '';
       }
       if (effectiveRltInitializationMode === 'resume') {
@@ -3538,9 +3555,15 @@ export default function OfflineRLTrainingSection({
           ? await startRLTStage2Training({
             ...(rltDataValidation.ready ? { data_validation_id: rltDataValidation.result.validation_id } : {}),
             initialization_mode: effectiveRltInitializationMode,
-            replay_bundle_path: mapWorkspacePathToContainer(rltReplayBundlePath),
-            training_phase: rltTrainingPhase,
-            actor_warmup_data_scope: rltActorWarmupDataScope,
+            ...(String(rltReplayBundlePath || '').trim()
+              ? { replay_bundle_path: mapWorkspacePathToContainer(rltReplayBundlePath) }
+              : {}),
+            ...(rltTrainingPhase !== 'actor_warmup'
+              ? { training_phase: rltTrainingPhase }
+              : {}),
+            ...(rltActorWarmupDataScope !== 'all'
+              ? { actor_warmup_data_scope: rltActorWarmupDataScope }
+              : {}),
             dataset_paths: datasetPaths,
             groot_checkpoint: effectiveRltInitializationMode === 'new'
               ? effectiveRltGrootCheckpoint
@@ -3871,7 +3894,6 @@ export default function OfflineRLTrainingSection({
         rltStage1SaveFreq={rltStage1SaveFreq}
         setRltStage1SaveFreq={setRltStage1SaveFreq}
         rltSourceMode={effectiveRltInitializationMode}
-        setRltSourceMode={setRltInitializationMode}
         rltReplayBundlePath={rltReplayBundlePath}
         onRltReplayBundlePathChange={setRltReplayBundlePath}
         rltReplayPreparationStatus={rltReplayPreparationStatus}
@@ -3886,6 +3908,7 @@ export default function OfflineRLTrainingSection({
         rltPhaseError={rltPhaseError}
         rltDataValidation={{ ...rltDataValidation, disabled: !rltDataValidationEnabled }}
         rltSourcePath={effectiveRltSourcePath}
+        rltCandidateBundlePath={rltCandidateBundlePath}
         rltStage2Steps={rltStage2Steps}
         setRltStage2Steps={setRltStage2Steps}
         rltStage2BatchSize={rltStage2BatchSize}
@@ -3917,6 +3940,7 @@ export default function OfflineRLTrainingSection({
         statusReady={statusReady}
         isConversionRunning={isConversionRunning}
         trainabilityError={trainabilityError}
+        validationError={requestValidationError}
         onCompactLayoutChange={onCompactLayoutChange}
       />
     </>

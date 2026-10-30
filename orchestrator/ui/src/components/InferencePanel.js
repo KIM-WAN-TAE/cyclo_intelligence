@@ -572,7 +572,9 @@ const InferencePanel = ({
       </div>
       {isRltCapableModel && (
         <RltPolicyUpdateControl callService={callService}
-          available={Boolean(info.rltEnabled)}
+          available={Boolean(info.rltEnabled) && [
+            InferencePhase.INFERENCING, InferencePhase.PAUSED,
+          ].includes(inferenceStatus.inferencePhase)}
           bundlePath={info.rltBundlePath || ''} />
       )}
     </div>

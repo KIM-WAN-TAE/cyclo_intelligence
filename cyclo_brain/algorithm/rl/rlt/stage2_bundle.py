@@ -38,7 +38,6 @@ from .stage2 import (
     RLTStage2FrozenSource,
     RLTStage2Learner,
     RLTStage2Spec,
-    stage2_config_payload,
     stage2_spec_fingerprint,
 )
 
@@ -557,7 +556,7 @@ class RLTStage2Run:
             "manifest_fingerprint",
         }
         if (
-            set(manifest) not in (required_manifest, required_manifest | {"phase_state"})
+            set(manifest) != required_manifest
             or manifest.get("format") != _BUNDLE_FORMAT
         ):
             raise ValueError("RLT Stage 2 bundle manifest fields are invalid")
@@ -688,8 +687,6 @@ class RLTStage2Run:
                 "RLT Stage 2 learner construction contract is invalid"
             ) from error
         learner.load_state_dict(learner_state)
-        if manifest.get("phase_state") != learner_state.get("phase_state"):
-            raise ValueError("RLT manifest and learner phase state disagree")
         async_state = checkpoint.get('async_state')
         if async_state is not None:
             if (not isinstance(async_state, dict)
@@ -725,8 +722,6 @@ class RLTStage2Run:
             shadow.actor.state_dict(), learner.actor.state_dict()
         ):
             raise ValueError("RLT Stage 2 actor artifact and training state disagree")
-        if shadow.actor.mlp_normalization != learner.config.mlp_normalization:
-            raise ValueError("RLT Stage 2 actor normalization disagrees")
         return cls(
             learner=learner,
             source=source,
@@ -749,7 +744,7 @@ class RLTStage2Run:
             "format": _ACTOR_ARTIFACT_FORMAT,
             "spec": asdict(self.learner.spec),
             "spec_fingerprint": stage2_spec_fingerprint(self.learner.spec),
-            "config": stage2_config_payload(self.learner.config),
+            "config": asdict(self.learner.config),
             "actor_hidden_dims": tuple(self.learner.actor.hidden_dims),
             "completed_critic_updates": learner_state['completed_critic_updates'],
             "completed_actor_updates": learner_state['completed_actor_updates'],
@@ -829,7 +824,6 @@ class RLTStage2Run:
             "spec_fingerprint": stage2_spec_fingerprint(self.learner.spec),
             "completed_critic_updates": state['completed_critic_updates'],
             "completed_actor_updates": state['completed_actor_updates'],
-            "phase_state": state.get("phase_state"),
             "training_round": training_round,
             "artifacts": {
                 "rl_token_encoder": _file_record(encoder_path, _ENCODER_RELATIVE),

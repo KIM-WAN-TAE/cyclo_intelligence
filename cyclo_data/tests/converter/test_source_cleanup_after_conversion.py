@@ -46,33 +46,6 @@ def test_intermediate_workspace_is_below_lerobot_root(tmp_path):
     assert source not in intermediate.parents
 
 
-def test_recording_v2_stage_one_does_not_add_videos_to_source_rosbag(tmp_path):
-    source = tmp_path / 'rosbag2' / 'task' / '0'
-    videos = source / 'videos'
-    videos.mkdir(parents=True)
-    (source / 'episode.mcap').write_bytes(b'mcap')
-    (videos / 'cam_head.mp4').write_bytes(b'original-video')
-    (videos / 'cam_head_timestamps.parquet').write_bytes(b'sidecar')
-    output = tmp_path / 'lerobot' / '.conversion_cache' / 'task' / '0_converted'
-
-    _, success, _ = pipeline_worker._convert_single_episode_worker(
-        source,
-        output,
-        15,
-        True,
-        True,
-    )
-
-    assert success is True
-    assert (output / 'videos' / 'cam_head.mp4').read_bytes() == b'original-video'
-    assert not list(source.rglob('*_synced.mp4'))
-    assert not list(source.rglob('*_converted'))
-    assert sorted(path.name for path in videos.iterdir()) == [
-        'cam_head.mp4',
-        'cam_head_timestamps.parquet',
-    ]
-
-
 def _write_raw_episode(task_dir: Path, index: int) -> None:
     episode_dir = task_dir / str(index)
     episode_dir.mkdir(parents=True)

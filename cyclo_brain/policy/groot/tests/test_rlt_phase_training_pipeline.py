@@ -64,8 +64,6 @@ class PhasePipelineTests(unittest.TestCase):
                 with patch.object(cli, 'build_groot_rlt_provenance', return_value=provenance), \
                      patch.object(cli, '_validate_encoder_checkpoint_identity'), \
                      patch.object(cli, '_materialize', side_effect=AssertionError('VLA inference forbidden')), \
-                     patch('cyclo_brain.policy.groot.runtime.rlt_mlp_replay.prepare_mlp_replay',
-                           side_effect=lambda replay, *_args, **_kwargs: (replay, None)), \
                      patch.object(cli, 'json_line', side_effect=lambda event: events.append(event)):
                     self.assertEqual(cli.run(cli.build_parser().parse_args(argv)), 0)
                 result = events[-1]

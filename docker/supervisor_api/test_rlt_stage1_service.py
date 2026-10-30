@@ -358,48 +358,33 @@ def test_output_rejects_symlink_component(roots, tmp_path, monkeypatch):
     monkeypatch.setattr(service, "RLT_STAGE1_OUTPUT_ROOT", linked / "stage1")
 
     with pytest.raises(HTTPException, match="symbolic links"):
-        service._output_path("a" * 32, 100, [tmp_path / "dataset"])
+        service._output_path("a" * 32, 100)
 
 
-def test_output_path_identifies_dataset_weight_type_and_kst(roots, monkeypatch):
-    dataset_root, *_, output_root, _ = roots
+def test_output_path_includes_utc_timestamp(roots, monkeypatch):
+    *_, output_root, _ = roots
     monkeypatch.setattr(
         service,
-        "_kst_run_timestamp",
+        "_utc_run_timestamp",
         lambda: "20260923070102",
     )
-    dataset = dataset_root / "data_epoch_0001" / "task_lerobot_v30"
 
-    output = service._output_path("a" * 32, 100, [dataset])
+    output = service._output_path("a" * 32, 100)
 
-    assert output == output_root / (
-        "data-data_epoch_0001--task_lerobot_v30__"
-        "rlt_stage1_rl_token_encoder_weights__"
-        "steps_000100_aaaaaaaaaaaa_KST_20260923070102"
-    )
-    assert service._STAGE1_OUTPUT_PATTERN.fullmatch(output.name)
+    assert output == output_root / "steps_000100_aaaaaaaaaaaa_20260923070102"
 
 
-def test_run_timestamp_timezone_is_kst():
-    assert service._KST.utcoffset(None) == service.timedelta(hours=9)
-    assert service._KST.tzname(None) == "KST"
-
-
-def test_dataset_path_label_records_multiple_paths_and_bounds_long_names(roots):
-    dataset_root, *_ = roots
-    datasets = [
-        dataset_root / "epoch_0001" / "success_lerobot_v30",
-        dataset_root / "epoch_0002" / "failure_lerobot_v30",
-    ]
-
-    assert service._dataset_path_label(datasets) == (
-        "epoch_0001--success_lerobot_v30+epoch_0002--failure_lerobot_v30"
+def test_output_path_includes_utc_timestamp(roots, monkeypatch):
+    *_, output_root, _ = roots
+    monkeypatch.setattr(
+        service,
+        "_utc_run_timestamp",
+        lambda: "20260923070102",
     )
 
-    long_paths = [dataset_root / ("dataset_" + "x" * 120)]
-    label = service._dataset_path_label(long_paths)
-    assert len(label) <= service._DATASET_LABEL_MAX_LENGTH
-    assert "--set-1-" in label
+    output = service._output_path("a" * 32, 100)
+
+    assert output == output_root / "steps_000100_aaaaaaaaaaaa_20260923070102"
 
 
 def test_command_uses_one_shot_groot_stage1_cli(tmp_path):

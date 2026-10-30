@@ -50,7 +50,7 @@ index 3bebaca..bdfa04e 100644
  
              normalized_values[joint_group] = normalized
 diff --git a/gr00t/model/gr00t_n1d7/gr00t_n1d7.py b/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
-index 16c8916..3384a19 100644
+index 16c8916..4082cf2 100644
 --- a/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
 +++ b/gr00t/model/gr00t_n1d7/gr00t_n1d7.py
 @@ -165,6 +165,67 @@ class Gr00tN1d7ActionHead(nn.Module):
@@ -134,7 +134,7 @@ index 16c8916..3384a19 100644
          # Embed noised action trajectory.
          actions = action_input.action
          noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
-@@ -428,6 +495,162 @@ class Gr00tN1d7ActionHead(nn.Module):
+@@ -428,6 +495,121 @@ class Gr00tN1d7ActionHead(nn.Module):
              }
          )
  
@@ -447,7 +447,7 @@ index 504785d..732a047 100644
  
          # 2) Standard action MLP step for shape => (B, T, w)
 diff --git a/gr00t/policy/gr00t_policy.py b/gr00t/policy/gr00t_policy.py
-index 0abb10e..bb1e49c 100644
+index 0abb10e..c2f0a5e 100644
 --- a/gr00t/policy/gr00t_policy.py
 +++ b/gr00t/policy/gr00t_policy.py
 @@ -165,6 +165,48 @@ class Gr00tPolicy(BasePolicy):
@@ -499,7 +499,7 @@ index 0abb10e..bb1e49c 100644
      def _unbatch_observation(self, value: dict[str, Any]) -> list[dict[str, Any]]:
          """Unbatch a batched observation into a list of single observations.
  
-@@ -422,6 +464,273 @@ class Gr00tPolicy(BasePolicy):
+@@ -422,6 +464,254 @@ class Gr00tPolicy(BasePolicy):
          }
          return casted_action, {}
  
@@ -823,7 +823,7 @@ index 8b64ef2..22da610 100644
          _, action_keys = modality_keys
          # Use values within the normalization range to avoid clipping
 diff --git a/tests/gr00t/model/test_action_head.py b/tests/gr00t/model/test_action_head.py
-index 87ad561..d9f5602 100644
+index 87ad561..8be8d28 100644
 --- a/tests/gr00t/model/test_action_head.py
 +++ b/tests/gr00t/model/test_action_head.py
 @@ -97,6 +97,33 @@ def _make_action_input(config, batch_size=2):
@@ -860,7 +860,7 @@ index 87ad561..d9f5602 100644
  class TestActionHeadForward:
      """Test training forward pass."""
  
-@@ -151,6 +178,150 @@ class TestActionHeadGetAction:
+@@ -151,6 +178,93 @@ class TestActionHeadGetAction:
          assert out["action_pred"].shape[0] == 1
  
  

@@ -218,22 +218,18 @@ class RLTAsyncLearner:
                         self.replay_history.append({
                             **self._replay_info,
                             'sampling_seed': self._trained_context['sampling_seed'],
-                            'dataset_snapshot_fingerprint': self._trained_context['replay'].metadata['dataset_snapshot_fingerprint'],
                             'starting_critic_updates': self.learner.completed_critic_updates,
-                            'ending_critic_updates': self.learner.completed_critic_updates,
+                            'ending_critic_updates': None,
                         })
-                    self.learner.update_critic(self._sample_batch())
-                # The split learner reads its metrics back to the CPU before
-                # returning, so preceding device work has completed here.
-            except Exception as exception:
-                error = f"{type(exception).__name__}: {exception}"
+                    batch = self._sample_batch()
+                    self.learner.update_critic(batch)
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {exc}'
             finally:
                 with self._condition:
-                    if update is not None:
-                        self._last_update = asdict(update)
                     if error is not None:
                         self._error = error
                         self._enabled = False
-                    self._training_phase = None
                     self._busy = False
+                    self._training_phase = None
                     self._condition.notify_all()

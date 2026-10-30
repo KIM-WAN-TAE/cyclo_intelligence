@@ -1495,17 +1495,6 @@ class RosbagToLerobotConverter(RosbagToLerobotConverterBase):
                 'action_topics': self.config.action_topics,
                 'apply_trim': self.config.apply_trim,
                 'apply_exclude_regions': self.config.apply_exclude_regions,
-                'trim_stationary_edges': self.config.trim_stationary_edges,
-                'stationary_action_delta_threshold': (
-                    self.config.stationary_action_delta_threshold
-                ),
-                'stationary_context_seconds': (
-                    self.config.stationary_context_seconds
-                ),
-                'constant_action_values': dict(
-                    self.config.constant_action_values
-                ),
-                'constant_action_source': self.config.constant_action_source,
                 'quality_warning_multiplier': self.config.quality_warning_multiplier,
                 'quality_error_multiplier': self.config.quality_error_multiplier,
                 # Selection knobs (camera/topic/joint filters + per-knob
@@ -2157,6 +2146,10 @@ class RosbagToLerobotConverter(RosbagToLerobotConverterBase):
             arrays.append(
                 pa.array(episode.action_sources[:num_frames], type=pa.string())
             )
+        if has_action_source_feature:
+            arrays.append(
+                pa.array(episode.action_sources[:num_frames], type=pa.string())
+            )
 
         # Add action as fixed_size_list
         if episode.action:
@@ -2191,6 +2184,11 @@ class RosbagToLerobotConverter(RosbagToLerobotConverterBase):
         if has_episode_success_feature:
             hf_features["episode_success"] = {
                 "dtype": "bool",
+                "_type": "Value",
+            }
+        if has_action_source_feature:
+            hf_features["action_source"] = {
+                "dtype": "string",
                 "_type": "Value",
             }
         if has_action_source_feature:

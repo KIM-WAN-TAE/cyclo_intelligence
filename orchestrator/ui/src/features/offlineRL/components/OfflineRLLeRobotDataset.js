@@ -264,9 +264,10 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
     datasetPathRef.current = datasetPath;
   }, [datasetPath]);
 
-  useEffect(() => {
-    datasetSelectionsRef.current = datasetSelections;
-  }, [datasetSelections]);
+  // Keep event handlers synchronized during the same Redux/React batch. An
+  // effect is one tick too late when conversion completion appends a new
+  // epoch while inventory discovery resolves at the same time.
+  datasetSelectionsRef.current = datasetSelections;
 
   useEffect(() => {
     episodeDataRequestSequence.current += 1;
@@ -366,14 +367,17 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
     }
   }, [datasetPath]);
 
-  const toggleTrainingDataset = useCallback((dataset) => {
+  const toggleTrainingDataset = useCallback((dataset, shouldInclude) => {
     const selection = selectionFromDataset(dataset);
     if (!selection.path || !SELECTABLE_DATASET_VERSIONS.has(selection.version)) return;
     const selected = datasetSelectionsRef.current;
     const included = selected.some((item) => item.path === selection.path);
-    const next = included
-      ? selected.filter((item) => item.path !== selection.path)
-      : [...selected, selection];
+    const include = typeof shouldInclude === 'boolean' ? shouldInclude : !included;
+    const next = include
+      ? (included
+        ? selected.map((item) => item.path === selection.path ? selection : item)
+        : [...selected, selection])
+      : selected.filter((item) => item.path !== selection.path);
     const ordered = next.sort(compareDatasetSelections);
     datasetSelectionsRef.current = ordered;
     dispatch(setOfflineRLDatasetSelections(ordered));
@@ -682,7 +686,10 @@ export default function OfflineRLLeRobotDataset({ isActive = true }) {
                           aria-label={`Include ${epochLabel} ${selection.version} in training`}
                           checked={included}
                           disabled={!isActive || conversionStatus === 'running' || !isSelectable}
-                          onChange={() => toggleTrainingDataset(dataset)}
+                          onChange={(event) => toggleTrainingDataset(
+                            dataset,
+                            event.target.checked
+                          )}
                           className="h-4 w-4 shrink-0 accent-[#4c7055] disabled:opacity-40"
                         />
                       </span>

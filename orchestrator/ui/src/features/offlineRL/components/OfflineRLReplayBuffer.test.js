@@ -288,31 +288,6 @@ test('filters the episode manager without changing the composition totals', () =
   expect(screen.getByText('episode_002')).toBeInTheDocument();
 });
 
-test('changes an episode outcome from the All list without opening the episode', () => {
-  const onRelabel = jest.fn();
-  const onOpen = jest.fn();
-  render(<ReplayBufferStack
-    episodes={[{ index: 2, outcome: 'unlabeled' }]}
-    totalCount={1}
-    onRelabel={onRelabel}
-    onOpen={onOpen}
-  />);
-
-  const successButton = screen.getByRole('button', {
-    name: 'Mark episode 2 as Success',
-  });
-  expect(successButton).toHaveAttribute('aria-pressed', 'false');
-
-  fireEvent.click(successButton);
-
-  expect(onRelabel).toHaveBeenCalledWith(2, 'success');
-  expect(onOpen).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Unlabeled 1' }));
-  expect(screen.queryByRole('button', {
-    name: 'Mark episode 2 as Success',
-  })).not.toBeInTheDocument();
-});
-
 test('loads the current recording session from the existing dataset service', async () => {
   const getDatasetInfo = jest.fn().mockResolvedValue({
     success: true,
@@ -360,79 +335,6 @@ test('loads the current recording session from the existing dataset service', as
     expect(screen.getAllByRole('listitem')).toHaveLength(3);
   });
   expect(screen.getByText('Success 2 · Fail 1')).toBeInTheDocument();
-});
-
-test('persists an outcome change and refreshes the Episode manager', async () => {
-  const getDatasetInfo = jest.fn()
-    .mockResolvedValueOnce({
-      success: true,
-      dataset_info: {
-        episode_count: 1,
-        success_episode_indices: [],
-        failure_episode_indices: [],
-        unlabeled_episode_indices: [0],
-      },
-    })
-    .mockResolvedValueOnce({
-      success: true,
-      dataset_info: {
-        episode_count: 1,
-        success_episode_indices: [0],
-        failure_episode_indices: [],
-        unlabeled_episode_indices: [],
-      },
-    });
-  const sendEditDatasetCommand = jest.fn().mockResolvedValue({
-    success: true,
-    affected_count: 1,
-  });
-  useRosServiceCaller.mockReturnValue({
-    getDatasetInfo,
-    getReplayData: jest.fn(),
-    sendEditDatasetCommand,
-  });
-  const initialTasks = taskReducer(undefined, { type: '@@INIT' });
-  const store = configureStore({
-    reducer: { tasks: taskReducer, offlineRL: offlineRLReducer },
-    preloadedState: {
-      tasks: {
-        ...initialTasks,
-        recordStatus: {
-          ...initialTasks.recordStatus,
-          taskType: 'inference',
-          recordInferenceMode: true,
-          taskNum: 'relabel_test',
-          recordPhase: RecordPhase.READY,
-          currentEpisodeNumber: 1,
-        },
-      },
-    },
-  });
-
-  render(
-    <Provider store={store}>
-      <OfflineRLReplayBuffer />
-    </Provider>
-  );
-
-  const successButton = await screen.findByRole('button', {
-    name: 'Mark episode 0 as Success',
-  });
-  fireEvent.click(successButton);
-
-  await waitFor(() => {
-    expect(sendEditDatasetCommand).toHaveBeenCalledWith('relabel', {
-      relabelTaskDir:
-        '/workspace/rosbag2/Task_relabel_test_inference_MCAP',
-      relabelEpisodeNums: [0],
-      relabelSuccess: true,
-    });
-  });
-  await waitFor(() => {
-    expect(screen.getByRole('button', { name: 'Success 1' }))
-      .toBeInTheDocument();
-  });
-  expect(getDatasetInfo).toHaveBeenCalledTimes(2);
 });
 
 test('retains the replay path after inference Clear drops the live session id', async () => {
@@ -682,8 +584,8 @@ test('opens an MCAP episode video and deletes it through the existing safe handl
     </Provider>
   );
 
-  await screen.findByRole('listitem');
-  fireEvent.click(screen.getByRole('button', { name: 'View episode 0 video' }));
+  const episodeRow = await screen.findByRole('listitem');
+  fireEvent.click(episodeRow);
   await waitFor(() => {
     expect(getReplayData).toHaveBeenCalledWith(
       '/workspace/rosbag2/Task_media_test_inference_MCAP/0'

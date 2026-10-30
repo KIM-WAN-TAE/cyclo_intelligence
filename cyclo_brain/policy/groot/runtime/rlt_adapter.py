@@ -247,6 +247,15 @@ class GR00TRLTInferenceAdapter:
         )
 
         provenance = build_groot_rlt_provenance(model_path)
+        # This codec is a per-frame anchor controller plus a held residual.  It
+        # must never enter the absolute-joint decoder below, even though its
+        # actor tensor dimensions match the ordinary 16D bundles.
+        if getattr(shadow.spec, "action_codec_id", None) == "task100002.insertion_constant_residual/v1":
+            from .rlt_insertion import InsertionRLTInferenceAdapter
+
+            return InsertionRLTInferenceAdapter.load_validated(
+                policy, shadow, bundle, provenance,
+            )
         validate_stage1_encoder_provenance(
             shadow.encoder.representation_contract,
             provenance,
@@ -311,7 +320,7 @@ class GR00TRLTInferenceAdapter:
     def set_async_training(self, enabled, *, max_updates=None):
         """Keep learner state; selected datasets, not bundled replay, supply batches."""
         if enabled and getattr(getattr(self.shadow_policy, 'actor', None), 'mlp_normalization', None) is not None:
-            raise ValueError('MLP joint-normalized bundle offline Critic/RL is supported; Async RL migration is pending')
+            raise ValueError('MLP joint-normalized bundle supports Actor warmup only; Async RL migration is pending')
         if max_updates is not None and (
             isinstance(max_updates, bool) or not isinstance(max_updates, int)
             or not 1 <= max_updates <= 4294967295

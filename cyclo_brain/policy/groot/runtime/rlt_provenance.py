@@ -11,7 +11,7 @@ Model weights alone do not identify an executable robot policy.  GR00T's
 processor configuration and normalization statistics change both the frozen
 features consumed by RLT and the physical meaning of a normalized action.
 This module derives path-independent SHA-256 identities from those assets and
-from the exact SG2 recorder-to-16D/19D mapping used by the RLT Action MLP.
+from the exact SG2 recorder projection used by the 16D or 19D RLT Action MLP.
 """
 
 from __future__ import annotations
@@ -46,6 +46,17 @@ _STAGE2_BUNDLE_FORMAT = "cyclo_brain.rlt.stage2_bundle/v2"
 GROOT_EMBODIMENT = "new_embodiment"
 RLT_CAMERA_KEYS = GROOT_RLT_CAMERA_NAMES
 RLT_ACTION_GROUPS = GROOT_RLT_PROCESSOR_GROUPS
+
+
+def rlt_action_group_names(action_dim: int) -> dict[str, tuple[str, ...]]:
+    """Return the canonical GR00T action groups for the 16D or 19D profile."""
+    if action_dim == 19:
+        groups = RLT_ACTION_GROUPS
+    elif action_dim == 16:
+        groups = ("arm_left", "arm_right")
+    else:
+        raise ValueError("RLT action dimension must be 16 or 19")
+    return {group: tuple(RLT_ACTION_GROUP_NAMES[group]) for group in groups}
 
 _PROCESSOR_BEHAVIOR_KEYS = (
     "use_percentiles",
@@ -146,23 +157,14 @@ def _sequence(value: Any, name: str) -> tuple[Any, ...]:
     return tuple(value)
 
 
-def rlt_action_group_names(action_dim: int = RLT_ACTION_DIM) -> dict[str, tuple[str, ...]]:
-    """Named SG2 groups; never truncate recorder columns by position."""
-    if action_dim not in (16, 19):
-        raise RLTProvenanceError("RLT action dimension must be 16 or 19")
-    return {
-        key: names for key, names in RLT_ACTION_GROUP_NAMES.items()
-        if action_dim == 19 or key != "odometry"
-    }
-
-
 def rlt_action_codec_contract(action_dim: int = RLT_ACTION_DIM) -> dict[str, Any]:
     """Return the complete named recorder-to-MLP action mapping."""
 
-    groups = rlt_action_group_names(action_dim)
-    names = tuple(name for values in groups.values() for name in values)
-    selected = tuple(SG2_RECORDER_ACTION_NAMES.index(name) for name in names)
-    dropped = tuple(i for i in range(len(SG2_RECORDER_ACTION_NAMES)) if i not in selected)
+    group_names = rlt_action_group_names(action_dim)
+    output_names = tuple(name for names in group_names.values() for name in names)
+    selected_indices = tuple(SG2_RECORDER_ACTION_NAMES.index(name) for name in output_names)
+    dropped_indices = tuple(index for index in range(len(SG2_RECORDER_ACTION_NAMES))
+                            if index not in selected_indices)
     return {
         "schema": _CODEC_SCHEMA,
         "robot_type": SG2_ROBOT_TYPE,
@@ -173,14 +175,14 @@ def rlt_action_codec_contract(action_dim: int = RLT_ACTION_DIM) -> dict[str, Any
         },
         "mapping": {
             "operation": "select-by-name-then-concatenate",
-            "group_order": list(groups),
+            "group_order": list(group_names),
             "group_names": {
-                group: list(values) for group, values in groups.items()
+                group: list(names) for group, names in group_names.items()
             },
-            "selected_source_indices": list(selected),
-            "output_names": list(names),
-            "dropped_source_indices": list(dropped),
-            "dropped_names": [SG2_RECORDER_ACTION_NAMES[i] for i in dropped],
+            "selected_source_indices": list(selected_indices),
+            "output_names": list(output_names),
+            "dropped_source_indices": list(dropped_indices),
+            "dropped_names": [SG2_RECORDER_ACTION_NAMES[index] for index in dropped_indices],
             "output_dimension": action_dim,
         },
     }
@@ -221,15 +223,16 @@ def _validate_modality_config(processor: Mapping[str, Any]) -> Mapping[str, Any]
         raise RLTProvenanceError(
             f"RLT camera order must be {RLT_CAMERA_KEYS}, got {video_keys}"
         )
-    if state_keys != action_keys or action_keys not in (
-        RLT_ACTION_GROUPS, tuple(rlt_action_group_names(16))
-    ):
+    if state_keys not in {RLT_ACTION_GROUPS, ("arm_left", "arm_right")} or action_keys != state_keys:
         raise RLTProvenanceError(
-            "RLT state/action modality order must be arm_left, arm_right[, odometry]"
+            "RLT state/action modality order must be arm_left, arm_right "
+            "with optional trailing odometry, and must match in both modalities"
         )
-    horizon = 16 if action_keys == RLT_ACTION_GROUPS else 32
-    if action_offsets != tuple(range(horizon)):
-        raise RLTProvenanceError(f"RLT GR00T reference horizon must be indices 0..{horizon - 1}")
+    reference_horizon = 32 if len(state_keys) == 2 else GROOT_REFERENCE_ACTION_HORIZON
+    if action_offsets != tuple(range(reference_horizon)):
+        raise RLTProvenanceError(
+            f"RLT GR00T reference horizon must be indices 0..{reference_horizon - 1}"
+        )
     action_configs = _sequence(
         embodiment["action"].get("action_configs"), "RLT action action_configs"
     )
@@ -239,7 +242,7 @@ def _validate_modality_config(processor: Mapping[str, Any]) -> Mapping[str, Any]
         "format": "DEFAULT",
         "state_key": None,
     }
-    if len(action_configs) != len(action_keys) or any(
+    if len(action_configs) != len(state_keys) or any(
         value != expected_action_config for value in action_configs
     ):
         raise RLTProvenanceError(
@@ -260,7 +263,9 @@ def _validate_modality_config(processor: Mapping[str, Any]) -> Mapping[str, Any]
     return kwargs
 
 
-def _selected_statistics(statistics: Mapping[str, Any], action_dim: int = RLT_ACTION_DIM) -> dict[str, Any]:
+def _selected_statistics(
+    statistics: Mapping[str, Any], action_dim: int = RLT_ACTION_DIM,
+) -> dict[str, Any]:
     embodiment = _mapping(
         statistics.get(GROOT_EMBODIMENT),
         f"statistics.{GROOT_EMBODIMENT}",
@@ -269,9 +274,9 @@ def _selected_statistics(statistics: Mapping[str, Any], action_dim: int = RLT_AC
     for domain in ("state", "action"):
         source = _mapping(embodiment.get(domain), f"statistics.{domain}")
         groups: dict[str, Any] = {}
-        for group in rlt_action_group_names(action_dim):
+        for group, names in rlt_action_group_names(action_dim).items():
             values = _mapping(source.get(group), f"statistics.{domain}.{group}")
-            expected_width = len(RLT_ACTION_GROUP_NAMES[group])
+            expected_width = len(names)
             normalized: dict[str, Any] = {}
             for statistic in _STATISTIC_KEYS:
                 vector = _sequence(
@@ -380,7 +385,7 @@ def build_groot_rlt_provenance(
     embodiment_ids = _mapping(assets["embodiment_id.json"], "embodiment_id.json")
     kwargs = _validate_modality_config(processor)
     action_modality = kwargs["modality_configs"][GROOT_EMBODIMENT]["action"]
-    action_dim = sum(len(RLT_ACTION_GROUP_NAMES[key]) for key in action_modality["modality_keys"])
+    action_dim = sum(len(RLT_ACTION_GROUP_NAMES[group]) for group in action_modality["modality_keys"])
     reference_horizon = len(action_modality["delta_indices"])
     selected_statistics = _selected_statistics(statistics, action_dim)
     embodiment_id = embodiment_ids.get(GROOT_EMBODIMENT)
@@ -524,6 +529,7 @@ __all__ = [
     "canonical_sha256",
     "rlt_action_codec_contract",
     "rlt_action_codec_id",
+    "rlt_action_group_names",
     "validate_stage1_encoder_provenance",
     "validate_stage2_bundle_provenance",
 ]
