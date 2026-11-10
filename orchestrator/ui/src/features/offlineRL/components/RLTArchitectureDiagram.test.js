@@ -17,9 +17,9 @@ describe('RLTArchitectureDiagram', () => {
     expect(screen.queryByText('Flow-Matching DiT')).not.toBeInTheDocument();
     expect(screen.queryByText('Reference action · 16 × 19')).not.toBeInTheDocument();
     expect(screen.getByLabelText('RL Token Encoder to Action MLP')).toBeInTheDocument();
-    expect(screen.getByLabelText('Action MLP to 10 by 19 action chunk'))
+    expect(screen.getByLabelText('Action MLP to 10 by D action chunk'))
       .toBeInTheDocument();
-    expect(screen.getByText('10 × 19 action chunk')).toBeInTheDocument();
+    expect(screen.getByText('10 × D action chunk')).toBeInTheDocument();
     expect(screen.getByTestId('rlt-action-policy-diagram')).toBeInTheDocument();
     expect(screen.getByTestId('rlt-action-policy-diagram'))
       .toHaveAttribute('data-loop-policy-update-source', 'top-center');

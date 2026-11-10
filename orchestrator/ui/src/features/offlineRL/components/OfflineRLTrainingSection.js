@@ -270,13 +270,16 @@ const formatEta = (value) => {
   return `${remainingSeconds}s`;
 };
 
-const WorkflowChoiceGroup = ({ label, children }) => (
-  <div>
+const WorkflowChoiceGroup = ({ label, children, centered = false }) => (
+  <div className={centered ? 'text-center' : undefined}>
     <div className="mb-1 text-[12px] font-semibold uppercase tracking-[0.12em] text-[#696256]">
       {label}
     </div>
     <div
-      className="flex items-center gap-1 rounded-lg border border-[#d9d2c5] bg-[#f1ede4] p-0.5"
+      className={clsx(
+        'flex items-center gap-1 rounded-lg border border-[#d9d2c5] bg-[#f1ede4] p-0.5',
+        centered && 'justify-center [&>button]:flex-1 [&>button]:text-center'
+      )}
       role="group"
       aria-label={label}
     >
@@ -813,6 +816,7 @@ function TrainingReadinessChecklist({ checks }) {
 }
 
 function WorkflowTrainingView({
+  grootOnly,
   trainingMethod,
   onTrainingMethodChange,
   grootImitationObjective,
@@ -1338,9 +1342,49 @@ function WorkflowTrainingView({
       )}
       data-testid="offline-rl-workflow-training"
     >
+      {grootOnly ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#d9d2c5] bg-[#faf8f3] px-3 py-2.5">
+          <div
+            role="group"
+            aria-label="Policy model"
+            className="min-w-[100px] text-center"
+          >
+            <div className="mb-1 text-[12px] font-semibold uppercase tracking-[0.12em] text-[#696256]">
+              Policy model
+            </div>
+            <div className="flex h-9 items-center justify-center rounded-lg border border-[#cdd8cc] bg-[#e7eee5] px-4 text-[14px] font-semibold text-[#4c7055]">
+              GR00T
+            </div>
+          </div>
+          <div className="min-w-[240px] flex-1">
+            <WorkflowChoiceGroup label="Training stage" centered>
+              <button
+                type="button"
+                aria-label="RL Token Training"
+                aria-pressed={isImitationLearning}
+                disabled={selectionDisabled}
+                onClick={() => onTrainingMethodChange('imitation')}
+                className={isImitationLearning ? activeChoiceClass : inactiveChoiceClass}
+              >
+                1 · RL Token
+              </button>
+              <button
+                type="button"
+                aria-label="Reinforcement Learning"
+                aria-pressed={isReinforcementLearning}
+                disabled={selectionDisabled}
+                onClick={() => onTrainingMethodChange('reinforcement')}
+                className={isReinforcementLearning ? activeChoiceClass : inactiveChoiceClass}
+              >
+                2 · RL (RLT)
+              </button>
+            </WorkflowChoiceGroup>
+          </div>
+        </div>
+      ) : (
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <WorkflowChoiceGroup label="Policy model">
-          <button
+        <WorkflowChoiceGroup label="Policy model" centered>
+          {!grootOnly && (<button
             type="button"
             aria-pressed={selectedPolicyModel === 'act'}
             disabled={selectionDisabled}
@@ -1348,8 +1392,8 @@ function WorkflowTrainingView({
             className={selectedPolicyModel === 'act' ? activeChoiceClass : inactiveChoiceClass}
           >
             ACT
-          </button>
-          <button
+          </button>)}
+          {!grootOnly && (<button
             type="button"
             disabled={selectionDisabled}
             aria-pressed={selectedPolicyModel === 'multi_task_dit'}
@@ -1359,7 +1403,7 @@ function WorkflowTrainingView({
               : inactiveChoiceClass}
           >
             Diffusion Transformer
-          </button>
+          </button>)}
           <button
             type="button"
             disabled={selectionDisabled}
@@ -1371,7 +1415,7 @@ function WorkflowTrainingView({
           >
             GR00T
           </button>
-          <button
+          {!grootOnly && (<button
             type="button"
             disabled={selectionDisabled}
             aria-pressed={selectedPolicyModel === 'pi05'}
@@ -1381,22 +1425,22 @@ function WorkflowTrainingView({
               : inactiveChoiceClass}
           >
             Pi0.5
-          </button>
+          </button>)}
         </WorkflowChoiceGroup>
 
         <div className="flex flex-wrap items-start justify-end gap-2">
           <WorkflowChoiceGroup label="Training method">
             <button
               type="button"
-              aria-label="Imitation Learning"
+              aria-label={grootOnly ? 'RL Token Training' : 'Imitation Learning'}
               aria-pressed={isImitationLearning}
               disabled={selectionDisabled}
               onClick={() => onTrainingMethodChange('imitation')}
               className={isImitationLearning ? activeChoiceClass : inactiveChoiceClass}
             >
-              IL
+              {grootOnly ? 'RL Token' : 'IL'}
             </button>
-            <button
+            {!grootOnly && (<button
               type="button"
               aria-label="Critic Warm-up"
               aria-pressed={isCriticWarmup}
@@ -1412,7 +1456,7 @@ function WorkflowTrainingView({
                   : 'Select ACT or Diffusion Transformer to run critic warm-up')}
             >
               Critic
-            </button>
+            </button>)}
             <button
               type="button"
               aria-label="Reinforcement Learning"
@@ -1425,9 +1469,9 @@ function WorkflowTrainingView({
             </button>
           </WorkflowChoiceGroup>
 
-          {isImitationLearning && selectedPolicyModel === 'groot' && (
+          {!grootOnly && isImitationLearning && selectedPolicyModel === 'groot' && (
             <WorkflowChoiceGroup label="GR00T IL objective">
-              <button
+              {!grootOnly && (<button
                 type="button"
                 aria-pressed={grootImitationObjective === 'action'}
                 disabled={selectionDisabled}
@@ -1437,7 +1481,7 @@ function WorkflowTrainingView({
                   : inactiveChoiceClass}
               >
                 Action IL
-              </button>
+              </button>)}
               <button
                 type="button"
                 aria-pressed={grootImitationObjective === 'rl_token'}
@@ -1454,7 +1498,7 @@ function WorkflowTrainingView({
 
           <div className="flex flex-col gap-2">
             <WorkflowChoiceGroup label="RL algorithm">
-              <button
+              {!grootOnly && (<button
                 type="button"
                 disabled={!td3Available}
                 aria-pressed={isReinforcementLearning && algorithm === 'td3'}
@@ -1464,8 +1508,8 @@ function WorkflowTrainingView({
                   : (!td3Available ? disabledChoiceClass : inactiveChoiceClass)}
               >
                 TD3
-              </button>
-              <button
+              </button>)}
+              {!grootOnly && (<button
                 type="button"
                 disabled={!flowSdePpoAvailable}
                 aria-pressed={isReinforcementLearning && algorithm === 'flow_sde_ppo'}
@@ -1479,7 +1523,7 @@ function WorkflowTrainingView({
                 <span className="ml-1 rounded-full bg-white/25 px-1.5 py-0.5 text-[12px]">
                   Flow-SDE
                 </span>
-              </button>
+              </button>)}
               <button
                 type="button"
                 disabled={rltSelectionDisabled}
@@ -1492,7 +1536,7 @@ function WorkflowTrainingView({
               >
                 RLT
               </button>
-              <button
+              {!grootOnly && (<button
                 type="button"
                 disabled
                 aria-pressed="false"
@@ -1500,12 +1544,13 @@ function WorkflowTrainingView({
                 className={disabledChoiceClass}
               >
                 SAC
-              </button>
+              </button>)}
             </WorkflowChoiceGroup>
 
           </div>
         </div>
       </div>
+      )}
 
       <div
         className="mt-2 grid min-h-0 flex-1 items-stretch gap-2 overflow-y-auto overscroll-contain pr-1"
@@ -1952,6 +1997,7 @@ function WorkflowTrainingView({
 }
 
 export default function OfflineRLTrainingSection({
+  grootOnly = true,
   isActive = true,
   inferencePhase = InferencePhase.READY,
   onRunningChange,
@@ -1971,7 +2017,9 @@ export default function OfflineRLTrainingSection({
   const inferenceTaskInfo = useSelector(selectInferenceTaskInfo, shallowEqual);
   const datasetSelections = useSelector(selectOfflineRLDatasetSelections, shallowEqual);
   const actCheckpoint = inferenceTaskInfo.policyPath || '';
-  const inferencePolicyModel = resolveTrainingPolicyModel(inferenceTaskInfo);
+  const inferencePolicyModel = grootOnly
+    ? 'groot'
+    : resolveTrainingPolicyModel(inferenceTaskInfo);
   const inferenceModelKey = [
     String(inferenceTaskInfo.serviceType || '').trim(),
     String(inferenceTaskInfo.policyType || '').trim(),
@@ -1980,11 +2028,11 @@ export default function OfflineRLTrainingSection({
   const conversionStatus = useSelector(
     (state) => state.editDataset?.conversionStatus?.status || 'idle'
   );
-  const [trainingMethod, setTrainingMethod] = useState('reinforcement');
+  const [trainingMethod, setTrainingMethod] = useState(grootOnly ? 'imitation' : 'reinforcement');
   const [selectedPolicyModel, setSelectedPolicyModel] = useState(
     () => inferencePolicyModel || 'act'
   );
-  const [grootImitationObjective, setGrootImitationObjective] = useState('action');
+  const [grootImitationObjective, setGrootImitationObjective] = useState(grootOnly ? 'rl_token' : 'action');
   const [algorithm, setAlgorithm] = useState(
     () => reconcileAlgorithmForPolicy('', inferencePolicyModel || 'act')
   );
@@ -2010,7 +2058,7 @@ export default function OfflineRLTrainingSection({
   const [rltStage2Steps, setRltStage2Steps] = useState('10000');
   const [rltReplayBundlePath, setRltReplayBundlePath] = useState('');
   const [rltTrainingPhase, setRltTrainingPhase] = useState('actor_warmup');
-  const [rltActorWarmupDataScope, setRltActorWarmupDataScope] = useState('all');
+  const [rltActorWarmupDataScope, setRltActorWarmupDataScope] = useState('success_only');
   const [rltInitializationMode, setRltInitializationMode] = useState('new');
   const [rltStage2BatchSize, setRltStage2BatchSize] = useState('1');
   const [rltStage2SaveFreq, setRltStage2SaveFreq] = useState('1000');
@@ -2689,6 +2737,7 @@ export default function OfflineRLTrainingSection({
   ]);
 
   const handleTrainingMethodChange = (nextMethod) => {
+    if (grootOnly && !['imitation', 'reinforcement'].includes(nextMethod)) return;
     if (selectionLocked || nextMethod === trainingMethod) return;
     resetStatusChannel();
     if (nextMethod === 'reinforcement') {
@@ -2701,6 +2750,7 @@ export default function OfflineRLTrainingSection({
   };
 
   const handlePolicyModelChange = (nextPolicyModel) => {
+    if (grootOnly && nextPolicyModel !== 'groot') return;
     if (
       selectionLocked ||
       nextPolicyModel === selectedPolicyModel
@@ -2716,6 +2766,7 @@ export default function OfflineRLTrainingSection({
   };
 
   const handleGrootImitationObjectiveChange = (nextObjective) => {
+    if (grootOnly && nextObjective !== 'rl_token') return;
     if (
       selectionLocked ||
       trainingMethod !== 'imitation' ||
@@ -3825,6 +3876,7 @@ export default function OfflineRLTrainingSection({
   return (
     <>
       <WorkflowTrainingView
+        grootOnly={grootOnly}
         trainingMethod={trainingMethod}
         onTrainingMethodChange={handleTrainingMethodChange}
         grootImitationObjective={grootImitationObjective}
@@ -3881,7 +3933,10 @@ export default function OfflineRLTrainingSection({
         onStopRltReplayPreparation={handleStopRltReplayPreparation}
         rltTrainingPhase={rltTrainingPhase}
         rltActorWarmupDataScope={rltActorWarmupDataScope}
-        setRltTrainingPhase={setRltTrainingPhase}
+        setRltTrainingPhase={(phase) => {
+          setRltTrainingPhase(phase);
+          setRltActorWarmupDataScope(phase === 'actor_warmup' ? 'success_only' : 'all');
+        }}
         setRltActorWarmupDataScope={setRltActorWarmupDataScope}
         rltPhaseError={rltPhaseError}
         rltDataValidation={{ ...rltDataValidation, disabled: !rltDataValidationEnabled }}

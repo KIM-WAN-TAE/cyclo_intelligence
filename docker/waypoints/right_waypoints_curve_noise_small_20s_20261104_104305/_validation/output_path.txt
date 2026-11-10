@@ -1,0 +1,1 @@
+/home/robotis/cyclo_intelligence/docker/waypoints/right_waypoints_curve_noise_small_20s_20261104_104305

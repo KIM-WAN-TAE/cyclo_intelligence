@@ -334,32 +334,17 @@ describe('InferenceControlPanel deploy safety', () => {
     });
   });
 
-  test('places RL recording actions in a separate block below inference controls', () => {
-    renderPanel({
-      inferenceMode: 'robot',
-      inferencePhase: InferencePhase.INFERENCING,
-      taskOverrides: {
-        recordInferenceMode: true,
-        recordingFolder: '/workspace/rosbag2/Task_playground_MCAP',
-      },
-    });
-
-    const inferenceControls = screen.getByRole('group', {
-      name: /^inference controls$/i,
-    });
-    const recordingControls = screen.getByRole('group', {
-      name: /^rl recording controls$/i,
-    });
-
-    expect(inferenceControls).not.toContainElement(screen.getByRole('button', {
-      name: /record inference rollout/i,
-    }));
-    expect(inferenceControls.compareDocumentPosition(recordingControls))
-      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  test('keeps the official inference toolbar free of Playground recording controls', () => {
+    renderPanel({ inferenceMode: 'robot', inferencePhase: InferencePhase.INFERENCING, taskOverrides: { recordInferenceMode: true, recordingFolder: '/workspace/rosbag2/Task_playground_MCAP' } });
+    expect(screen.getByRole('button', { name: 'Pause inference (model stays loaded)' })).toBeVisible();
+    expect(screen.queryByRole('group', { name: /rl recording controls/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Action policy routing' })).not.toBeInTheDocument();
   });
 
   test('can hide recording controls when they are rendered by the workspace', () => {
     renderPanel({
+      variant: 'offlineRL',
+      showRecordingControls: false,
       inferenceMode: 'robot',
       inferencePhase: InferencePhase.INFERENCING,
       taskOverrides: { recordInferenceMode: true },
@@ -539,6 +524,8 @@ describe('InferenceControlPanel deploy safety', () => {
 
   test('hot-switches between preloaded GR00T and RLT actions without stopping', async () => {
     const { store, sendRecordCommand } = renderPanel({
+      variant: 'offlineRL',
+      showRecordingControls: false,
       inferenceMode: 'simulation',
       inferencePhase: InferencePhase.INFERENCING,
       taskOverrides: {
@@ -597,6 +584,8 @@ describe('InferenceControlPanel deploy safety', () => {
 
   test('labels the preloaded TT-RTC routes as VLA and MLP actions', async () => {
     const { store, sendRecordCommand } = renderPanel({
+      variant: 'offlineRL',
+      showRecordingControls: false,
       inferenceMode: 'simulation',
       inferencePhase: InferencePhase.INFERENCING,
       taskOverrides: {
@@ -672,6 +661,8 @@ describe('InferenceControlPanel deploy safety', () => {
 
   test('asks for explicit confirmation before an unapproved Real Robot RLT switch', async () => {
     const { sendRecordCommand } = renderPanel({
+      variant: 'offlineRL',
+      showRecordingControls: false,
       inferenceMode: 'robot',
       inferencePhase: InferencePhase.INFERENCING,
       taskOverrides: {
@@ -704,6 +695,8 @@ describe('InferenceControlPanel deploy safety', () => {
 
   test('approves and applies an unapproved Real Robot RLT switch', async () => {
     const { store, sendRecordCommand } = renderPanel({
+      variant: 'offlineRL',
+      showRecordingControls: false,
       inferenceMode: 'robot',
       inferencePhase: InferencePhase.INFERENCING,
       taskOverrides: {
@@ -731,6 +724,8 @@ describe('InferenceControlPanel deploy safety', () => {
 
   test('allows Real Robot RLT hot-switch after explicit opt-in', async () => {
     const { store, sendRecordCommand } = renderPanel({
+      variant: 'offlineRL',
+      showRecordingControls: false,
       inferenceMode: 'robot',
       inferencePhase: InferencePhase.INFERENCING,
       taskOverrides: {

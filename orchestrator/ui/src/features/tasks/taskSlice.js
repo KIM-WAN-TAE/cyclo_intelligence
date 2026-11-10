@@ -468,6 +468,7 @@ const initialState = {
   joystickMode: '',
   // Per-topic live monitor snapshot from rosbag_recorder (1 Hz while recording).
   recordingMonitor: {
+    arbiter: null,      // Fresh command-source state, used to distinguish idle commands.
     topics: [],         // [{name, rateHz, baselineHz, secondsSinceLast, status}]
     cameraTopics: [],   // [{name, cameraName, rateHz, baselineHz, secondsSinceLast, status}]
     totalReceived: 0,

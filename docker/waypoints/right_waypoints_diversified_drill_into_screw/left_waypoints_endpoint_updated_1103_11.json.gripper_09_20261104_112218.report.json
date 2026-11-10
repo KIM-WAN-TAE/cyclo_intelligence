@@ -1,0 +1,19 @@
+{
+  "file": "/home/robotis/cyclo_intelligence/docker/waypoints/right_waypoints_diversified_drill_into_screw/left_waypoints_endpoint_updated_1103_11.json",
+  "backup": "/home/robotis/cyclo_intelligence/docker/waypoints/right_waypoints_diversified_drill_into_screw/left_waypoints_endpoint_updated_1103_11.json.before_gripper_09_20261104_112218.bak",
+  "source_sha256": "6b646f0c9bd7444d9bd8d3fa57412af68973cbc49fd776b7b1fe4e0456232f1e",
+  "output_sha256": "649b1da62043e84332df30d5be03bf71857591c054a3463204d180e2f3c085dd",
+  "grasp_waypoint": 119,
+  "old_grasp_rad": 0.874369,
+  "new_grasp_rad": 0.9,
+  "modified_range": [
+    90,
+    352
+  ],
+  "modified_count": 263,
+  "arm_joints_and_poses_unchanged": true,
+  "timing_and_dwells_unchanged": true,
+  "gripper_fields_consistent": true,
+  "maximum_adjacent_gripper_step_rad": 0.03115753086419759,
+  "robot_motion_executed": false
+}

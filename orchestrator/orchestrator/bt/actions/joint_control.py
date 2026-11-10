@@ -30,6 +30,8 @@ The node supports two XML styles:
   so no FFW topic or joint-name defaults live in this action anymore.
 """
 
+import json
+import math
 import threading
 import time
 from typing import Optional
@@ -193,7 +195,9 @@ class JointControl(BaseAction):
     ):
         super().__init__(node, name='JointControl')
 
-        self.position_threshold = position_threshold
+        self.position_threshold = float(position_threshold)
+        if not math.isfinite(self.position_threshold) or self.position_threshold <= 0:
+            raise ValueError("JointControl position threshold must be positive and finite")
         self.topic_config = topic_config or {}
         self._missing_joint_names = set()
 
@@ -239,6 +243,8 @@ class JointControl(BaseAction):
                 _duration_for_group(ch['group'])
                 for ch in self._channels
             )
+        if not math.isfinite(self.duration) or not 0 < self.duration <= 60:
+            raise ValueError("JointControl duration must be in (0, 60] seconds")
         self._timeout_ticks = max(
             _timeout_for_group(ch['group'])
             for ch in self._channels
@@ -268,6 +274,20 @@ class JointControl(BaseAction):
         self._stop_event = threading.Event()
         self._thread = None
         self._result = None
+        self._arbiter_clients = {}
+        self._arbiter_owned = False
+        self._state_received_at = {}
+        self._routed_arms = [ch for ch in self._channels
+                             if ch['topic'].startswith('/intervention/policy/arm_')]
+        if self._routed_arms:
+            # The arbiter validates an ordered pair, including a hold command
+            # for an arm omitted by a single-arm BT action.
+            selected = {ch['group'] for ch in self._routed_arms}
+            for group in ('arm_left', 'arm_right'):
+                if group not in selected:
+                    hold = self._make_channel(group, None, None, None, qos_profile)
+                    hold['hold_current'] = True
+                    self._routed_arms.append(hold)
         self._control_rate = CONTROL_RATE_HZ  # noqa: F405
 
     # -- Construction helpers ------------------------------------------------
@@ -412,6 +432,8 @@ class JointControl(BaseAction):
         else:
             target_positions = [0.0] * len(resolved_joint_names)
 
+        if not all(math.isfinite(value) for value in target_positions):
+            raise ValueError("JointControl positions must be finite")
         if len(target_positions) != len(resolved_joint_names):
             raise ValueError(
                 f"JointControl: group '{group}' has "
@@ -458,6 +480,7 @@ class JointControl(BaseAction):
     def _joint_state_callback(self, topic_name, msg):
         if topic_name in self._joint_states:
             self._joint_states[topic_name] = msg
+            self._state_received_at[topic_name] = time.monotonic()
 
     # -- Control loop ---------------------------------------------------------
 
@@ -466,7 +489,8 @@ class JointControl(BaseAction):
         traj.joint_names = list(channel['joint_names'])
         point = JointTrajectoryPoint()
         point.positions = list(channel['positions'])
-        point.time_from_start.sec = int(self.duration)
+        point.time_from_start.sec, point.time_from_start.nanosec = divmod(
+            round(self.duration * 1_000_000_000), 1_000_000_000)
         traj.points.append(point)
         channel['pub'].publish(traj)
 
@@ -494,15 +518,103 @@ class JointControl(BaseAction):
                 return False
         return True
 
+    def _arbiter_call(self, action):
+        from std_srvs.srv import Trigger
+        client = self._arbiter_clients.get(action)
+        if client is None:
+            client = self.node.create_client(Trigger, '/command_source_arbiter/' + action)
+            self._arbiter_clients[action] = client
+        if not client.wait_for_service(timeout_sec=1.0):
+            raise RuntimeError('BT arm arbiter service unavailable: ' + action)
+        future = client.call_async(Trigger.Request())
+        deadline = time.monotonic() + 2.0
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(.01)
+        response = future.result() if future.done() else None
+        if response is None or not response.success:
+            raise RuntimeError('BT arm arbiter rejected ' + action + ': ' +
+                               (response.message if response else 'timeout'))
+        return response.message
+
+    def _prepare_arbiter(self):
+        status = json.loads(self._arbiter_call('get_status'))
+        if status.get('mode') != 'NONE' or status.get('fault'):
+            raise RuntimeError('BT arm control requires an idle, fault-free arbiter')
+        # Do not mix a BT trajectory with a running inference publisher.
+        for channel in self._routed_arms:
+            peers = self.node.get_publishers_info_by_topic(channel['topic'])
+            if any(p.node_name != self.node.get_name() or
+                   p.node_namespace != self.node.get_namespace() for p in peers):
+                raise RuntimeError('Another policy publisher owns ' + channel['topic'])
+        deadline = time.monotonic() + 3.0
+        names = {name for ch in self._routed_arms for name in ch['joint_names']}
+        while not self._stop_event.is_set():
+            positions = self._name_to_position()
+            now = time.monotonic()
+            fresh_names = {name for topic, msg in self._joint_states.items()
+                           if msg is not None and now - self._state_received_at.get(topic, 0) < .5
+                           for name in msg.name}
+            if names <= positions.keys() and names <= fresh_names:
+                break
+            if now >= deadline:
+                raise RuntimeError('BT arm control requires fresh feedback for both arms')
+            time.sleep(.01)
+        if self._stop_event.is_set():
+            raise RuntimeError('BT arm control cancelled')
+        for ch in self._routed_arms:
+            if ch.get('hold_current'):
+                ch['positions'] = [positions[name] for name in ch['joint_names']]
+        # Cache the pair while NONE; selection forwards it only after validation.
+        for ch in self._routed_arms:
+            self._publish_channel(ch)
+        deadline = time.monotonic() + .5
+        while time.monotonic() < deadline:
+            status = json.loads(self._arbiter_call('get_status'))
+            if status.get('mode') != 'NONE' or status.get('fault'):
+                raise RuntimeError('BT arm ownership changed before selection')
+            policy = status.get('sources', {}).get('policy', {})
+            accepted = policy.get('positions', {})
+            if policy.get('ready') and all(
+                    accepted.get(ch['group'].removeprefix('arm_')) == ch['positions']
+                    for ch in self._routed_arms):
+                self._arbiter_call('select_policy')
+                self._arbiter_owned = True
+                return
+            time.sleep(.01)
+        raise RuntimeError('BT arm pair was not accepted by arbiter')
+
     def _control_loop(self):
+        try:
+            if self._routed_arms:
+                self._prepare_arbiter()
+            self._control_loop_body()
+        except Exception as exc:
+            self.log_error(f'JointControl failed: {exc}')
+            with self._lock:
+                self._result = False
+        finally:
+            if self._arbiter_owned:
+                try:
+                    status = json.loads(self._arbiter_call('get_status'))
+                    if status.get('mode') == 'POLICY':
+                        self._arbiter_call('select_none')
+                except Exception as exc:
+                    self.log_error(f'JointControl release failed: {exc}')
+                    with self._lock:
+                        self._result = False
+                self._arbiter_owned = False
+
+    def _control_loop_body(self):
         rate_sleep = RATE_SLEEP_SEC  # noqa: F405
 
         for ch in self._channels:
-            self._publish_channel(ch)
+            if ch not in self._routed_arms:
+                self._publish_channel(ch)
         groups = ', '.join(ch['group'] for ch in self._channels)
         self.log_info(f'JointControl trajectory published [{groups}]')
 
         timeout_count = 0
+        last_ownership_check = 0.0
         while (
             not self._stop_event.is_set()
             and timeout_count < self._timeout_ticks
@@ -512,6 +624,11 @@ class JointControl(BaseAction):
                 timeout_count += 1
                 continue
 
+            if self._arbiter_owned and time.monotonic() - last_ownership_check >= .2:
+                status = json.loads(self._arbiter_call('get_status'))
+                last_ownership_check = time.monotonic()
+                if status.get('mode') != 'POLICY' or status.get('fault'):
+                    raise RuntimeError('BT arm control lost its arbiter lease')
             name_to_position = self._name_to_position()
             if all(
                 self._channel_reached(ch, name_to_position)
@@ -550,6 +667,9 @@ class JointControl(BaseAction):
             self.log_info(f'JointControl thread started [{groups}]')
             return NodeStatus.RUNNING
 
+        # Completion includes releasing arm ownership before the next BT node.
+        if self._thread.is_alive():
+            return NodeStatus.RUNNING
         with self._lock:
             result = self._result
         if result is None:

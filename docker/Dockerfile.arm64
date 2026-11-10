@@ -75,6 +75,7 @@ RUN apt-get update && apt-get install -y \
     ros-${ROS_DISTRO}-rmw-zenoh-cpp \
     ros-${ROS_DISTRO}-rosbridge-server \
     ros-${ROS_DISTRO}-web-video-server \
+    ros-${ROS_DISTRO}-control-msgs \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep Node/npm available in the runtime image too. Cyclo is a research

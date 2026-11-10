@@ -201,6 +201,10 @@ RUN pip install "eclipse-zenoh>=1.6.0,<1.7.0" rosbags>=0.11.0 GitPython>=3.1.18 
     && mkdir -p /zenoh_sdk /robot_client_sdk /action_chunk_processing_sdk /orchestrator_config \
                 /policy_runtime
 
+RUN printf 'scikit-build-core==0.9.10\n' > /tmp/ruckig-build-constraints.txt \
+    && CMAKE_BUILD_PARALLEL_LEVEL=2 PIP_CONSTRAINT=/tmp/ruckig-build-constraints.txt \
+       pip install --no-cache-dir ruckig==0.15.3
+
 # Re-apply dependency bounds after unpinned installs. Torch/TorchVision may
 # intentionally differ from GR00T's metadata on amd64, but the supporting
 # packages should still match N1.7 runtime/export requirements. Keep NumPy on

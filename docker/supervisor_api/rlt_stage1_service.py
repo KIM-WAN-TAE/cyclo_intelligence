@@ -44,7 +44,7 @@ except ModuleNotFoundError:  # Direct file loading in focused unit tests.
 
 RLT_STAGE1_DATASET_ROOTS = (Path("/workspace/lerobot"),)
 RLT_STAGE1_GROOT_ROOTS = (
-    Path("/workspace/model/groot"),
+    Path("/workspace/model"),
     Path("/workspace/checkpoint"),
 )
 RLT_STAGE1_OUTPUT_ROOT = Path("/workspace/checkpoint/rlt/stage1")

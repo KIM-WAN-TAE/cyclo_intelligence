@@ -17,18 +17,21 @@ import clsx from 'clsx';
 import { useSelector } from 'react-redux';
 import { MdRefresh } from 'react-icons/md';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
+import { classifyRecordingTopic, STATUS_IDLE } from '../utils/recordingMonitorWarnings';
 
 const STATUS_OK = 0;
 const STATUS_SLOW = 1;
 const STATUS_STALLED = 2;
 
 const statusColor = {
+  [STATUS_IDLE]: 'bg-gray-400',
   [STATUS_OK]: 'bg-green-500',
   [STATUS_SLOW]: 'bg-yellow-400',
   [STATUS_STALLED]: 'bg-red-500',
 };
 
 const statusLabel = {
+  [STATUS_IDLE]: 'Idle (no command expected)',
   [STATUS_OK]: 'OK',
   [STATUS_SLOW]: 'Slow',
   [STATUS_STALLED]: 'Stalled',
@@ -78,16 +81,18 @@ export default function RecordTopicMonitor({ showWhenEmpty = false }) {
   };
 
   const rows = [
-    ...(monitor?.topics || []).map((topic) => ({ ...topic, source: topic.source || 'rosbag' })),
+    ...(monitor?.topics || []).map((topic) => classifyRecordingTopic(
+      { ...topic, source: topic.source || 'rosbag' }, monitor)),
     ...(monitor?.cameraTopics || []),
   ];
 
   if (!rows.length && !showWhenEmpty) return null;
 
   const sorted = [...rows].sort((a, b) => b.status - a.status);
-  const problemCount = rows.filter((t) => t.status !== STATUS_OK).length;
+  const problemCount = rows.filter((t) => t.status > STATUS_OK).length;
+  const idleCount = rows.filter((t) => t.status === STATUS_IDLE).length;
   const worstStatus = rows.reduce((max, t) => Math.max(max, t.status), STATUS_OK);
-  const overallColor = rows.length
+  const overallColor = rows.length && idleCount !== rows.length
     ? statusColor[worstStatus] || 'bg-green-500'
     : 'bg-gray-300';
 
@@ -101,6 +106,8 @@ export default function RecordTopicMonitor({ showWhenEmpty = false }) {
             ? 'No topics'
             : problemCount > 0
             ? `${problemCount} issue(s)`
+            : idleCount > 0
+            ? `${rows.length - idleCount} OK · ${idleCount} idle`
             : `All ${rows.length} OK`}
         </span>
         <button

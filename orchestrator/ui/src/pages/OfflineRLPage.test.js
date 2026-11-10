@@ -1,5 +1,5 @@
 import { configureStore } from '@reduxjs/toolkit';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { Provider } from 'react-redux';
 import { InferencePhase, RecordPhase } from '../constants/taskPhases';
 import taskReducer, {
@@ -8,10 +8,18 @@ import taskReducer, {
   setInferenceTaskInfo,
 } from '../features/tasks/taskSlice';
 import OfflineRLPage from './OfflineRLPage';
+import { publishRLTStage2Bundle } from '../utils/offlineRlApi';
+import toast from 'react-hot-toast';
+
+jest.mock('../utils/offlineRlApi', () => ({
+  ...jest.requireActual('../utils/offlineRlApi'),
+  publishRLTStage2Bundle: jest.fn(),
+}));
 import { OFFLINE_RL_LINEAGE_STORAGE_KEY } from '../utils/offlineRlLineageState';
 
 jest.mock('react-hot-toast', () => ({
   success: jest.fn(),
+  error: jest.fn(),
 }));
 
 // Service/data synchronization has its own tests; this suite owns layout/deploy.
@@ -226,6 +234,11 @@ const openTrainingDrawer = () => {
 
 beforeEach(() => {
   window.sessionStorage.clear();
+  publishRLTStage2Bundle.mockReset();
+  publishRLTStage2Bundle.mockImplementation(async (request) => ({
+    bundle_path: `/workspace/checkpoint/rlt/stage2/rl_training/${request.name}`,
+    previous_bundle_path: request.previous_bundle_path,
+  }));
 });
 
 test('renders the TD3 and ACT workflow in pipeline order', () => {
@@ -765,7 +778,7 @@ test('deploys a completed model into the shared inference Model path', () => {
   expect(screen.getByRole('button', { name: 'Discard Policy' })).not.toBeDisabled();
 });
 
-test('deploys an RLT bundle without replacing the GR00T policy or TensorRT settings', () => {
+test('deploys an RLT bundle without replacing the GR00T policy or TensorRT settings', async () => {
   const { testStore } = renderPage();
   openTrainingDrawer();
 
@@ -786,7 +799,7 @@ test('deploys an RLT bundle without replacing the GR00T policy or TensorRT setti
   fireEvent.click(screen.getByRole('button', { name: 'Mark RLT training complete' }));
   const deployButton = screen.getByRole('button', { name: 'Deploy RLT Bundle' });
   expect(deployButton).not.toBeDisabled();
-  fireEvent.click(deployButton);
+  await act(async () => { fireEvent.click(deployButton); });
 
   expect(testStore.getState().tasks.inferenceTaskInfo).toMatchObject({
     policyPath: '/workspace/model/groot/showroom',
@@ -795,7 +808,7 @@ test('deploys an RLT bundle without replacing the GR00T policy or TensorRT setti
     accelerationMode: 'tensorrt_dit',
     accelerationEnginePath: '/workspace/model/groot/showroom/engines/dit.plan',
     rltEnabled: true,
-    rltBundlePath: '/workspace/checkpoint/rlt/stage2/round_0001',
+    rltBundlePath: '/workspace/checkpoint/rlt/stage2/rl_training/latest',
     rltRobotOverride: false,
     actionPolicyMode: 'base',
   });
@@ -803,7 +816,7 @@ test('deploys an RLT bundle without replacing the GR00T policy or TensorRT setti
   expect(screen.getByRole('button', { name: 'Discard RLT Bundle' })).not.toBeDisabled();
 });
 
-test('discards a deployed RLT bundle and restores the previous RLT runtime state', () => {
+test('discards a deployed RLT bundle and restores the previous RLT runtime state', async () => {
   const { testStore } = renderPage();
   openTrainingDrawer();
 
@@ -822,7 +835,7 @@ test('discards a deployed RLT bundle and restores the previous RLT runtime state
   });
 
   fireEvent.click(screen.getByRole('button', { name: 'Mark RLT training complete' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' }));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' })); });
   fireEvent.click(screen.getByRole('button', { name: 'Discard RLT Bundle' }));
 
   expect(testStore.getState().tasks.inferenceTaskInfo).toMatchObject({
@@ -840,7 +853,7 @@ test('discards a deployed RLT bundle and restores the previous RLT runtime state
   expect(screen.getByRole('button', { name: 'Deploy RLT Bundle' })).not.toBeDisabled();
 });
 
-test('does not discard an RLT bundle after the user selects another bundle manually', () => {
+test('does not discard an RLT bundle after the user selects another bundle manually', async () => {
   const { testStore } = renderPage();
   openTrainingDrawer();
 
@@ -854,7 +867,7 @@ test('does not discard an RLT bundle after the user selects another bundle manua
     }));
   });
   fireEvent.click(screen.getByRole('button', { name: 'Mark RLT training complete' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' }));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' })); });
 
   act(() => {
     testStore.dispatch(setInferenceTaskInfo({
@@ -1142,4 +1155,46 @@ test('uses white bordered workflow surfaces without shrinking the environment', 
   expect(screen.getByTestId('offline-rl-deployment'))
     .toHaveClass('border', 'bg-[#fbfaf6]');
   expect(environmentCanvas).toHaveClass('w-full', 'flex-1');
+});
+
+
+test('custom RLT deployment name is sent to the server and its path is selected', async () => {
+  const { testStore } = renderPage();
+  openTrainingDrawer();
+  act(() => testStore.dispatch(setInferenceTaskInfo({ policyPath: '/workspace/model/groot/showroom', serviceType: 'groot', policyType: 'n17' })));
+  fireEvent.click(screen.getByRole('button', { name: 'Mark RLT training complete' }));
+  const input = screen.getByRole('textbox', { name: 'RLT deployment name' });
+  expect(input).toHaveValue('latest');
+  fireEvent.change(input, { target: { value: '../bad' } });
+  expect(screen.getByRole('button', { name: 'Deploy RLT Bundle' })).toBeDisabled();
+  fireEvent.change(input, { target: { value: 'screw' } });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' })); });
+  expect(publishRLTStage2Bundle).toHaveBeenCalledWith(expect.objectContaining({ name: 'screw', bundle_path: '/workspace/checkpoint/rlt/stage2/round_0001' }));
+  expect(testStore.getState().tasks.inferenceTaskInfo.rltBundlePath).toBe('/workspace/checkpoint/rlt/stage2/rl_training/screw');
+});
+
+test('failed RLT publication leaves the selected bundle unchanged', async () => {
+  const { testStore } = renderPage();
+  openTrainingDrawer();
+  act(() => testStore.dispatch(setInferenceTaskInfo({ policyPath: '/workspace/model/groot/showroom', serviceType: 'groot', policyType: 'n17', rltBundlePath: '/old' })));
+  fireEvent.click(screen.getByRole('button', { name: 'Mark RLT training complete' }));
+  publishRLTStage2Bundle.mockRejectedValueOnce(new Error('copy failed'));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' })); });
+  expect(testStore.getState().tasks.inferenceTaskInfo.rltBundlePath).toBe('/old');
+  expect(toast.error).toHaveBeenCalledWith('copy failed');
+  expect(screen.getByRole('button', { name: 'Deploy RLT Bundle' })).toBeEnabled();
+});
+
+test('a manual selection during publication is not overwritten by the response', async () => {
+  const { testStore } = renderPage();
+  openTrainingDrawer();
+  act(() => testStore.dispatch(setInferenceTaskInfo({ policyPath: '/workspace/model/groot/showroom', serviceType: 'groot', policyType: 'n17', rltBundlePath: '/old' })));
+  fireEvent.click(screen.getByRole('button', { name: 'Mark RLT training complete' }));
+  let finish;
+  publishRLTStage2Bundle.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  fireEvent.click(screen.getByRole('button', { name: 'Deploy RLT Bundle' }));
+  expect(screen.getByRole('button', { name: 'Deploy RLT Bundle' })).toBeDisabled();
+  act(() => testStore.dispatch(setInferenceTaskInfo({ rltBundlePath: '/manual' })));
+  await act(async () => finish({ bundle_path: '/workspace/checkpoint/rlt/stage2/rl_training/latest' }));
+  await waitFor(() => expect(testStore.getState().tasks.inferenceTaskInfo.rltBundlePath).toBe('/manual'));
 });

@@ -1,0 +1,109 @@
+{
+  "passed": true,
+  "variant": 0,
+  "total_s": 19.999999999333333,
+  "waypoint_count": 493,
+  "samples": 2014,
+  "max_step_rad": 0.0313858367627223,
+  "peak_velocity_radps": [
+    1.3486890526535797,
+    1.328153536306007,
+    1.0626059243402768,
+    1.5787830053834222,
+    2.480005559666814,
+    2.2760602656031232,
+    1.942529584255467,
+    3.1385836762728547
+  ],
+  "max_vertical_xy_error_mm": 0.0016872884907641083,
+  "max_vertical_orientation_error_deg": 0.00016993602862839673,
+  "changed_speed_waypoints": [
+    9,
+    16,
+    115,
+    151,
+    162,
+    273,
+    292,
+    336,
+    383,
+    479
+  ],
+  "geometry_matches_zero_noise_baseline": true,
+  "straight_stored_segments": [
+    {
+      "start": 90,
+      "end": 186,
+      "max_error_mm": 7.752608463960194e-14
+    },
+    {
+      "start": 186,
+      "end": 241,
+      "max_error_mm": 0.0
+    },
+    {
+      "start": 241,
+      "end": 247,
+      "max_error_mm": 0.0
+    },
+    {
+      "start": 247,
+      "end": 253,
+      "max_error_mm": 0.0
+    },
+    {
+      "start": 253,
+      "end": 311,
+      "max_error_mm": 0.0
+    },
+    {
+      "start": 311,
+      "end": 407,
+      "max_error_mm": 7.475430492126248e-14
+    }
+  ],
+  "all_waypoint_targets_verified": true,
+  "global_z_parallel_verified": true,
+  "identical_stored_insertion_points": true,
+  "isolated_ros_domain": 221,
+  "publish_enabled": false,
+  "direct_action_enabled": false,
+  "robot_motion_executed": false,
+  "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+  "core_insertion_joint_time_difference_from_variants": 0.0,
+  "extended_straight_xyz_difference_from_variants_mm": 5.360881238924975e-06,
+  "extended_straight_rpy_difference_from_variants_deg": 1.65121257009642e-06,
+  "planned_straight_segments": [
+    {
+      "start": 90,
+      "end": 186,
+      "max_error_mm": 0.0005580284463866515
+    },
+    {
+      "start": 186,
+      "end": 241,
+      "max_error_mm": 0.000491358867128993
+    },
+    {
+      "start": 241,
+      "end": 247,
+      "max_error_mm": 0.0016872884907096154
+    },
+    {
+      "start": 247,
+      "end": 253,
+      "max_error_mm": 0.0016872884907641083
+    },
+    {
+      "start": 253,
+      "end": 311,
+      "max_error_mm": 0.00024826725426099793
+    },
+    {
+      "start": 311,
+      "end": 407,
+      "max_error_mm": 0.0008304342721188961
+    }
+  ],
+  "output_sha256": "66b1d74802d25b19ca20caf1eda31fda23dae26ca62c5aaad747f41ca08c947d"
+}

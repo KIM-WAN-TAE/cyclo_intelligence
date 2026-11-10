@@ -97,6 +97,14 @@ export async function startRLTStage2Training(request) {
   return postJson(`${RLT_STAGE2_API_BASE}/start`, request, 'RLT Stage 2 start');
 }
 
+export async function resolveRLTStage2Bundle(bundlePath) {
+  return postJson(`${RLT_STAGE2_API_BASE}/resolve`, { bundle_path: bundlePath }, 'RLT bundle selection');
+}
+
+export async function publishRLTStage2Bundle(request) {
+  return postJson(`${RLT_STAGE2_API_BASE}/publish`, request, 'RLT deployment');
+}
+
 export async function validateRLTStage2Data(request) {
   return postJson(`${RLT_STAGE2_API_BASE}/validate-data`, request, 'Dataset validation');
 }

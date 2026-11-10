@@ -43,7 +43,7 @@ class InterventionActionRequest(BaseModel):
 
 
 class PoseMoveRequest(BaseModel):
-    model: Literal["f2"] = "f2"
+    model: Literal["f2", "sg2"]
     left_arm: list[float]
     right_arm: list[float]
     head: list[float]

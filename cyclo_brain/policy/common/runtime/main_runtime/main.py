@@ -13,6 +13,7 @@ loop. Heavy policy imports and sensor reads stay isolated in the Engine process.
 from __future__ import annotations
 
 import os
+import logging
 import sys
 import threading
 import time
@@ -35,7 +36,7 @@ from robot_client.messages import (  # noqa: E402
     INFERENCE_COMMAND_RESPONSE_DEF,
 )
 
-from .control_loop import ControlLoop  # noqa: E402
+from .control_loop import ControlLoop, logger as control_logger  # noqa: E402
 from .inference_requester import (  # noqa: E402
     DEFAULT_LOAD_POLICY_TIMEOUT_S,
     InferenceRequester,
@@ -193,6 +194,16 @@ class MainRuntime:
 
 
 def main() -> None:  # pragma: no cover - container entrypoint.
+    # The SDK defaults to WARNING, which otherwise hides refill timing and
+    # starvation counters. Configure only this low-rate diagnostic logger.
+    if not control_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+        ))
+        control_logger.addHandler(handler)
+        control_logger.setLevel(logging.INFO)
+        control_logger.propagate = False
     backend = os.environ.get("POLICY_BACKEND", "").strip()
     if not backend:
         raise RuntimeError("POLICY_BACKEND env var is required")

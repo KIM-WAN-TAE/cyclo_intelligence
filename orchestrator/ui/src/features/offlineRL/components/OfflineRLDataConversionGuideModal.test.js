@@ -31,7 +31,7 @@ describe('OfflineRLDataConversionGuideModal', () => {
       'automatically reserves the next monotonically increasing output folder'
     );
     expect(screen.getByText('Conversion outputs').closest('article'))
-      .toHaveTextContent('LeRobot v3.0 output can be selected for training');
+      .toHaveTextContent('LeRobot v2.1 and v3.0 outputs can be selected for training');
     expect(screen.getByText('Verified cleanup').closest('article'))
       .toHaveTextContent('removed only after every selected LeRobot output passes verification');
     expect(screen.getByText('Episode inspection').closest('article'))

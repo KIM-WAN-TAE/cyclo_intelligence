@@ -31,6 +31,7 @@ export default function FileBrowserModal({
   allowFileSelect = true,
   targetFileName = null,
   targetFolderName = null,
+  requireTargetForSelection = false,
   targetFileLabel = null,
   homePath = null,
   defaultPath = null,
@@ -213,6 +214,7 @@ export default function FileBrowserModal({
               title=""
               targetFileName={targetFileName}
               targetFolderName={targetFolderName}
+              requireTargetForSelection={requireTargetForSelection}
               onDirectorySelect={handleFileSelect}
               targetFileLabel={targetFileLabel}
               homePath={homePath}

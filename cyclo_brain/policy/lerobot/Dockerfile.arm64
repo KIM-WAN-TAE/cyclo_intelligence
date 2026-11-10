@@ -58,6 +58,10 @@ RUN pip install --no-cache-dir "eclipse-zenoh>=1.6.0,<1.7.0" "rosbags>=0.11.0" "
     && mkdir -p /zenoh_sdk /robot_client_sdk /action_chunk_processing_sdk /orchestrator_config \
                 /policy_runtime /app
 
+RUN printf 'scikit-build-core==0.9.10\n' > /tmp/ruckig-build-constraints.txt \
+    && CMAKE_BUILD_PARALLEL_LEVEL=2 PIP_CONSTRAINT=/tmp/ruckig-build-constraints.txt \
+       pip install --no-cache-dir ruckig==0.15.3
+
 # s6 unit files come from cyclo_brain/policy/common/. Generic across all
 # policy backends.
 COPY common/s6-services/ /etc/s6-overlay/s6-rc.d/

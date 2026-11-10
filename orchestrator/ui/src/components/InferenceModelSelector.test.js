@@ -50,3 +50,17 @@ describe('InferenceModelSelector RLT compatibility', () => {
     );
   });
 });
+
+
+test('official catalog matches upstream model choices without changing the selection on mount', () => {
+  const initialTasks = taskReducer(undefined, { type: '@@INIT' });
+  const info = { ...initialTasks.inferenceTaskInfo, serviceType: 'groot', policyType: 'n17', actionRequestMode: 'tt_rtc' };
+  const store = configureStore({ reducer: { tasks: taskReducer }, preloadedState: { tasks: { ...initialTasks, inferenceTaskInfo: info } } });
+  render(<Provider store={store}><InferenceModelSelector official /></Provider>);
+  expect(screen.getByRole('combobox')).toHaveValue('groot:n17');
+  for (const name of ['ACT', 'Diffusion', 'MolmoAct2', 'VLA-JEPA', 'FastWAM', 'N1.7']) expect(screen.getByRole('option', { name })).toBeInTheDocument();
+  expect(screen.queryByRole('option', { name: 'Diffusion Transformer (Flow)' })).not.toBeInTheDocument();
+  expect(store.getState().tasks.inferenceTaskInfo.actionRequestMode).toBe('tt_rtc');
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'lerobot:molmoact2' } });
+  expect(store.getState().tasks.inferenceTaskInfo.policyType).toBe('molmoact2');
+});

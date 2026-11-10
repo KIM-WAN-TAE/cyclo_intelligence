@@ -68,13 +68,14 @@ orchestrator:
 
       # ────────────────────────────────────────────────────────────────
       # Action — every modality the policy commands. Each entry's topic
-      # is BOTH the inference command target (Process B publishes here)
-      # AND the rosbag record target. joint_names is the dimension
+      # is the inference target. record_topic overrides the recording target
+      # for arbitrated arms so datasets contain executed commands. joint_names is the dimension
       # layout for that slice of the action vector.
       # ────────────────────────────────────────────────────────────────
       action:
         arm_left:
-          topic: /leader/joint_trajectory_command_broadcaster_left/joint_trajectory
+          topic: /intervention/policy/arm_left
+          record_topic: /command_source_arbiter/executed/arm_left
           msg_type: trajectory_msgs/msg/JointTrajectory
           joint_names:
             - arm_l_joint1
@@ -86,7 +87,8 @@ orchestrator:
             - arm_l_joint7
             - gripper_l_joint1
         arm_right:
-          topic: /leader/joint_trajectory_command_broadcaster_right/joint_trajectory
+          topic: /intervention/policy/arm_right
+          record_topic: /command_source_arbiter/executed/arm_right
           msg_type: trajectory_msgs/msg/JointTrajectory
           joint_names:
             - arm_r_joint1
@@ -124,6 +126,7 @@ orchestrator:
       recording:
         extra_topics:
           - /tf
+          - /leader/intervention_mode
           - /zed/zed_node/left/camera_info
           - /zed/zed_node/right/camera_info
           - /camera_left/camera_left/color/camera_info

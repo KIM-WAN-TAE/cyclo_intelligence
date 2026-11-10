@@ -384,3 +384,16 @@ def test_action_policy_switch_rejects_rlt_without_preloaded_bundle():
     assert result.success is False
     assert 'no RLT bundle was preloaded' in result.message
     client.inference_command.assert_not_called()
+
+
+def test_sg2_requires_arbiter_for_robot_inference_only():
+    node = _node()
+    for robot_type in ('f2', 'ffw_sg2_rev1'):
+        node.robot_type = robot_type
+        assert node._requires_command_arbiter()
+        task = _task_info()
+        assert node._requires_command_arbiter(task)
+        task.inference_mode = 'simulation'
+        assert not node._requires_command_arbiter(task)
+    node.robot_type = 'ffw_bg2_rev4'
+    assert not node._requires_command_arbiter()

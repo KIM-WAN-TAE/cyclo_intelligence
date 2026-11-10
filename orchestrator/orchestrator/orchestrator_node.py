@@ -1289,7 +1289,7 @@ class OrchestratorNode(Node):
         return result
 
     def _requires_command_arbiter(self, task_info=None) -> bool:
-        if str(getattr(self, 'robot_type', '') or '').strip().lower() != 'f2':
+        if str(getattr(self, 'robot_type', '') or '').strip().lower() not in {'f2', 'ffw_sg2_rev1'}:
             return False
         if task_info is None:
             return True

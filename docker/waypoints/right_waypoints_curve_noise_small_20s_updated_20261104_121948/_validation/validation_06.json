@@ -1,0 +1,88 @@
+{
+  "passed": true,
+  "variant": 6,
+  "waypoints": 493,
+  "samples": 2014,
+  "total_s": 20.00000000000065,
+  "total_error_s": 6.501466032204917e-13,
+  "peak_joint_velocity_radps": [
+    1.3486890526535797,
+    1.328153536306007,
+    1.0626059243402768,
+    1.5787830053834222,
+    2.480005559666814,
+    2.2760602656031232,
+    1.942529584255467,
+    3.1385836762728547
+  ],
+  "urdf_velocity_limits_radps": [
+    4.8,
+    4.8,
+    4.8,
+    4.8,
+    4.8,
+    4.8,
+    4.8,
+    6.5
+  ],
+  "max_command_step_rad": 0.0313858367627223,
+  "max_insertion_xy_error_mm": 0.0016872884907641083,
+  "max_insertion_orientation_error_deg": 0.00016993602862947225,
+  "dwell_checks": [
+    {
+      "waypoint": 8,
+      "dwell_s": 1.0,
+      "samples": 99
+    },
+    {
+      "waypoint": 186,
+      "dwell_s": 0.5,
+      "samples": 49
+    },
+    {
+      "waypoint": 247,
+      "dwell_s": 1.5,
+      "samples": 149
+    },
+    {
+      "waypoint": 311,
+      "dwell_s": 0.5,
+      "samples": 49
+    }
+  ],
+  "max_position_deviation_mm": 0.7333333333333298,
+  "corner_offset_mm": [
+    -0.6974414452831127,
+    -0.22661246254162803,
+    0.0
+  ],
+  "fixed_insertion_targets_verified": true,
+  "all_targets_verified": true,
+  "isolated_ros_domain": 221,
+  "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+  "publish_enabled": false,
+  "direct_action_enabled": false,
+  "robot_motion_executed": false,
+  "collision_check_performed": false,
+  "timing_result": {
+    "success": true,
+    "duration_s": 0.03353658536585366,
+    "updated": 492,
+    "excluded": 0,
+    "max_error_s": 5.528043300895291e-14,
+    "reference": "live_joint_state",
+    "verified": true,
+    "total_s": 20.00000000000065,
+    "target_total_s": 20.0,
+    "total_error_s": 6.501466032204917e-13,
+    "alignment_s": 0.13999999999999999,
+    "execution_total_s": 20.14000000000065,
+    "fixed_s": 3.5,
+    "mode": "scheduled",
+    "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+  },
+  "output_sha256": "f2328c0af750cbc74d10e1b12729b0d3e5404038305953c86dc88eda6057d6d8",
+  "global_z_parallel_verified": true,
+  "global_straight_xy_variation_m": 0.0,
+  "global_planned_xy_error_mm": 0.0016872884907641083
+}

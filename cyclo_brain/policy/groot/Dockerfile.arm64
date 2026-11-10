@@ -113,7 +113,8 @@ RUN uv sync --project /gr00t/scripts/deployment/orin --frozen --no-install-proje
 
 # nvidia-cudss-cu12 is needed by Jetson PyTorch at runtime. Install it with
 # --no-deps so uv does not pull CUDA libraries that conflict with JetPack.
-RUN uv pip install --python /gr00t/.venv/bin/python --no-cache --no-deps nvidia-cudss-cu12
+# Jetson torch 2.10 requires libcudss.so.0; cuDSS 1.x only ships libcudss.so.1.
+RUN uv pip install --python /gr00t/.venv/bin/python --no-cache --no-deps nvidia-cudss-cu12==0.7.1.6
 
 # Expose JetPack system Python packages such as TensorRT to the venv.
 RUN echo "/usr/lib/python3.10/dist-packages" \
@@ -148,6 +149,11 @@ RUN uv pip install --python /gr00t/.venv/bin/python --no-cache \
     pyyaml \
     && mkdir -p /zenoh_sdk /robot_client_sdk /action_chunk_processing_sdk \
                 /orchestrator_config /policy_runtime
+
+# Pin the build backend for Ruckig's legacy cmake.targets metadata on ARM.
+RUN printf 'scikit-build-core==0.9.10\n' > /tmp/ruckig-build-constraints.txt \
+    && CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install --python /gr00t/.venv/bin/python --no-cache \
+       --build-constraints /tmp/ruckig-build-constraints.txt ruckig==0.15.3
 
 # Cyclo two-process runtime. Compose also bind-mounts these directories during
 # development, but copying them keeps the image runnable by itself.

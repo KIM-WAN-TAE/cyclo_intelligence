@@ -447,6 +447,9 @@ test('renders a converted v2.1 dataset with transactional episode deletion enabl
     name: 'Include Task_test_lerobot_v21 v2.1 in training',
   });
   expect(checkbox).not.toBeDisabled();
+  expect(checkbox).toBeChecked();
+  fireEvent.click(checkbox);
+  expect(selectOfflineRLDatasetSelections(store.getState())).toEqual([]);
   fireEvent.click(checkbox);
   expect(selectOfflineRLDatasetSelections(store.getState())).toEqual(
     expect.arrayContaining([
@@ -681,8 +684,9 @@ test('keeps checked v3 roots when a new conversion is added to dataset_paths', a
   const epoch1Checkboxes = await screen.findAllByLabelText(
     /Include data_epoch_0001 v(?:2\.1|3\.0) in training/
   );
-  const epoch1V30Checkbox = epoch1Checkboxes.find((checkbox) => !checkbox.disabled);
-  const epoch1V21Checkbox = epoch1Checkboxes.find((checkbox) => checkbox.disabled);
+  const epoch1V30Checkbox = epoch1Checkboxes.find((checkbox) => checkbox.getAttribute('aria-label').includes('v3.0'));
+  const epoch1V21Checkbox = epoch1Checkboxes.find((checkbox) => checkbox.getAttribute('aria-label').includes('v2.1'));
+  expect(epoch1V21Checkbox).not.toBeDisabled();
   expect(epoch1V30Checkbox).toBeChecked();
   expect(epoch1V30Checkbox.parentElement.parentElement)
     .toHaveClass('h-11', 'text-[14px]', 'bg-[#e6eee5]');

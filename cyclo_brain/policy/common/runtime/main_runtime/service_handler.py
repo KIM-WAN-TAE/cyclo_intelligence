@@ -102,6 +102,7 @@ class ServiceHandler:
             getattr(response, "rtc_min_delay_steps", 0) or 0
         )
         self._control_loop.configure(
+            model_path=request.model_path,
             robot_type=request.robot_type,
             task_instruction=self._session.task_instruction,
             action_keys=action_keys,

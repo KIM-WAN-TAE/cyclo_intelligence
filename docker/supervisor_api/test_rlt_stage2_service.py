@@ -28,6 +28,49 @@ sys.modules[SPEC.name] = service
 SPEC.loader.exec_module(service)
 
 
+@pytest.fixture
+def workspace_checkpoint_roots(tmp_path, monkeypatch):
+    # Preserve the production allowlist layout under an isolated workspace.
+    roots = tuple(tmp_path / path.relative_to("/workspace")
+                  for path in service.RLT_STAGE2_GROOT_ROOTS)
+    for path in roots:
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(service, "RLT_STAGE2_GROOT_ROOTS", roots)
+    return tmp_path
+
+
+@pytest.mark.parametrize("relative", [
+    "model/Dongkkka/Grootn17_Drill_Into_Dynamixel_VT_5K",
+    "model/groot/task",
+    "checkpoint/groot/task",
+])
+def test_resolves_supported_groot_model_locations(workspace_checkpoint_roots, relative):
+    checkpoint = _write_groot(workspace_checkpoint_roots / relative)
+    assert service._resolve_groot_checkpoint(str(checkpoint)) == checkpoint
+
+
+@pytest.mark.parametrize("relative", ["outside/task", "model-other/task"])
+def test_rejects_checkpoint_outside_allowed_roots(workspace_checkpoint_roots, relative):
+    checkpoint = _write_groot(workspace_checkpoint_roots / relative)
+    with pytest.raises(HTTPException, match="must be under"):
+        service._resolve_groot_checkpoint(str(checkpoint))
+
+
+def test_namespaced_model_still_rejects_symlinks(workspace_checkpoint_roots):
+    root = workspace_checkpoint_roots
+    checkpoint = _write_groot(root / "outside/task")
+    (root / "model/Dongkkka").symlink_to(checkpoint, target_is_directory=True)
+    with pytest.raises(HTTPException, match="symbolic links"):
+        service._resolve_groot_checkpoint(str(root / "model/Dongkkka"))
+
+
+def test_namespaced_model_still_requires_groot_config(workspace_checkpoint_roots):
+    checkpoint = _write_groot(workspace_checkpoint_roots / "model/owner/not-groot")
+    (checkpoint / "config.json").write_text('{"model_type": "act"}')
+    with pytest.raises(HTTPException, match="not a GR00T"):
+        service._resolve_groot_checkpoint(str(checkpoint))
+
+
 def test_success_only_scope_is_rejected_outside_actor_warmup():
     with pytest.raises(ValueError, match="only for Actor warmup"):
         service.RLTStage2StartRequest(
@@ -464,6 +507,8 @@ def test_routes_are_dedicated_to_stage2(roots):
     supervisor = _supervisor()
     assert {route.path for route in supervisor.router.routes} == {
         "/rlt-stage2/start",
+        "/rlt-stage2/publish",
+        "/rlt-stage2/resolve",
         "/rlt-stage2/start-iterative",
         "/rlt-stage2/status",
         "/rlt-stage2/stop",
@@ -514,18 +559,13 @@ def test_restart_recovers_newest_verified_completed_stage2(roots):
         ("rl", "rl_training"),
     ],
 )
-def test_output_path_identifies_dataset_weight_type_and_kst(
+def test_output_path_uses_hidden_phase_run(
     roots,
     monkeypatch,
     training_phase,
     weight_label,
 ):
     dataset_root, *_, stage2_root, _ = roots
-    monkeypatch.setattr(
-        service,
-        "_kst_run_timestamp",
-        lambda: "20260923070102",
-    )
     dataset = dataset_root / "data_epoch_0001" / "task_lerobot_v30"
 
     output = service._output_path(
@@ -535,11 +575,9 @@ def test_output_path_identifies_dataset_weight_type_and_kst(
         training_phase,
     )
 
-    assert output == stage2_root / (
-        "data-data_epoch_0001--task_lerobot_v30__"
-        f"rlt_stage2_{weight_label}_weights__"
-        "steps_0000100_aaaaaaaaaaaa_KST_20260923070102"
-    )
+    folder = service._STAGE2_PHASE_FOLDERS[training_phase]
+    assert output == stage2_root / folder / ".runs" / "steps_0000100_aaaaaaaaaaaa"
+
 
 
 def test_output_path_rejects_unknown_weight_type(roots):
@@ -1278,3 +1316,134 @@ def test_stop_falls_back_to_compose_process_signal(tmp_path):
     supervisor._job = job
     supervisor.stop(service.RLTStage2StopRequest(job_id=job.job_id))
     assert process.signals == [signal.SIGINT]
+
+
+@pytest.mark.parametrize("phase,folder", [("actor_warmup", "actor"), ("critic_warmup", "critic"), ("rl", "rl_training")])
+def test_named_publication_is_single_selectable_bundle_and_recovers(roots, phase, folder):
+    *_, root, _ = roots
+    first = _write_stage2_bundle(root / folder / ".runs" / "steps_0000100_aaaaaaaaaaaa")
+    _rewrite_bundle_manifest(first, lambda m: m["phase_state"].update(training_phase=phase))
+    destination = service._publish_stage2_bundle(first)
+    assert destination == root / folder / "latest"
+    assert service._resolve_resume_bundle(str(destination)) == destination
+    second = _write_stage2_bundle(root / folder / ".runs" / "steps_0000100_bbbbbbbbbbbb")
+    _rewrite_bundle_manifest(second, lambda m: m["phase_state"].update(training_phase=phase, revision=2))
+    assert service._publish_stage2_bundle(second) == destination
+    assert json.loads((destination / "manifest.json").read_text())["phase_state"]["revision"] == 2
+    renamed = service._publish_stage2_bundle(second, "screw_v2")
+    assert renamed.name == "screw_v2"
+    assert not destination.exists()
+    assert [p.name for p in (root / folder).iterdir() if not p.name.startswith(".")] == ["screw_v2"]
+    assert service._publish_stage2_bundle(first) == renamed  # keep the user name on the next round
+    assert _supervisor().status().output_dir == str(renamed)
+    assert first.is_dir() and second.is_dir()
+
+
+def test_failed_publication_keeps_previous_weights(roots, monkeypatch):
+    *_, root, _ = roots
+    first = _write_stage2_bundle(root / "rl_training/.runs/first")
+    published = service._publish_stage2_bundle(first)
+    original = (published / "manifest.json").read_bytes()
+    broken = _write_stage2_bundle(root / "rl_training/.runs/broken")
+    (broken / "artifacts/rlt_actor.pt").write_bytes(b"tampered")
+    with pytest.raises(HTTPException):
+        service._publish_stage2_bundle(broken)
+    assert (published / "manifest.json").read_bytes() == original
+    good = _write_stage2_bundle(root / "rl_training/.runs/good")
+    def fail_exchange(*args):
+        raise OSError("exchange failed")
+    monkeypatch.setattr(service, "_exchange_directories", fail_exchange)
+    with pytest.raises(OSError, match="exchange failed"):
+        service._publish_stage2_bundle(good)
+    assert service._resolve_resume_bundle(str(published)) == published
+    assert not list(published.parent.glob(".publish-*"))
+
+
+def test_publish_preserves_discard_snapshot_and_rejects_running_job(roots):
+    *_, root, _ = roots
+    first = _write_stage2_bundle(root / "rl_training/.runs/first")
+    selected = service._publish_stage2_bundle(first)
+    second = _write_stage2_bundle(root / "rl_training/.runs/second")
+    _rewrite_bundle_manifest(second, lambda m: m["phase_state"].update(revision=2))
+    supervisor = _supervisor()
+    request = service.RLTStage2PublishRequest(bundle_path=str(second), name="screw", previous_bundle_path=str(selected))
+    result = supervisor.publish(request)
+    assert supervisor.status().output_dir == result["bundle_path"]
+    previous = Path(result["previous_bundle_path"])
+    assert previous.parent.name == ".history"
+    assert "revision" not in json.loads((previous / "manifest.json").read_text())["phase_state"]
+    assert service._resolve_resume_bundle(result["bundle_path"]).name == "screw"
+    supervisor._job = _job(root)
+    with pytest.raises(HTTPException, match="Wait for RLT"):
+        supervisor.publish(request)
+
+
+@pytest.mark.parametrize("name", ["../escape", ".hidden", "a/b", "", "a" * 65, "한글"])
+def test_invalid_deployment_names_are_rejected(name):
+    with pytest.raises(ValueError):
+        service.RLTStage2PublishRequest(bundle_path="/workspace/checkpoint/rlt/stage2/run", name=name)
+
+
+def test_phase_directory_symlinks_are_rejected(roots, tmp_path):
+    *_, root, _ = roots
+    source = _write_stage2_bundle(root / "legacy")
+    (root / "rl_training").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(HTTPException, match="symlink"):
+        service._publish_stage2_bundle(source)
+
+
+def test_legacy_saved_selection_resolves_after_migration(roots):
+    *_, root, _ = roots
+    old = root / "steps_0000100_aaaaaaaaaaaa"
+    archived = _write_stage2_bundle(root / ".legacy" / old.name)
+    published = service._publish_stage2_bundle(archived)
+    assert service._resolve_resume_bundle(str(old)) == archived
+    result = _supervisor().resolve_bundle(service.RLTStage2PublishRequest(bundle_path=str(old)))
+    assert result["bundle_path"] == str(published)
+
+
+def test_nested_picker_marks_only_complete_bundle_selectable(roots):
+    spec = importlib.util.spec_from_file_location("rlt_test_browser", SERVICE_PATH.parents[2] / "orchestrator/orchestrator/internal/file_browser/file_browse_utils.py")
+    browser = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(browser)
+    *_, root, _ = roots
+    run = _write_stage2_bundle(root / "actor/.runs/first")
+    _rewrite_bundle_manifest(run, lambda m: m["phase_state"].update(training_phase="actor_warmup"))
+    service._publish_stage2_bundle(run)
+    util = browser.FileBrowseUtils()
+    required = dict(target_files={"manifest.json"}, target_folders={"artifacts", "training_state", "replay_cache"})
+    groups = util._get_directories_with_target_check(str(root), **required)
+    assert [(i["name"], i["has_target_file"]) for i in groups] == [("actor", False)]
+    choices = util._get_directories_with_target_check(str(root / "actor"), **required)
+    assert [(i["name"], i["has_target_file"]) for i in choices] == [("latest", True)]
+
+
+def test_migration_archives_failed_runs_and_keeps_only_latest_complete(roots):
+    *_, root, _ = roots
+    complete = _write_stage2_bundle(root / "steps_0000100_aaaaaaaaaaaa")
+    _rewrite_bundle_manifest(complete, lambda m: m["phase_state"].update(training_phase="actor_warmup"))
+    failed = root / "steps_0000100_bbbbbbbbbbbb"
+    failed.mkdir()
+    partial = root / "steps_0000100_cccccccccccc"
+    (partial / "training_state").mkdir(parents=True)
+    result = service.migrate_legacy_stage2_layout()
+    assert len(result) == 3
+    assert sorted(p.name for p in root.iterdir() if not p.name.startswith(".")) == ["actor", "critic", "rl_training"]
+    assert service._resolve_resume_bundle(str(complete)).parent.name == ".legacy"
+    assert _supervisor().status().output_dir == str(root / "actor/latest")
+    assert service.migrate_legacy_stage2_layout() == {}
+
+
+def test_monitor_publishes_completed_hidden_run(roots):
+    *_, root, _ = roots
+    output = _write_stage2_bundle(root / "rl_training/.runs/steps_0000100_aaaaaaaaaaaa")
+    payload = {"event": "stage2_training_result", "status": "completed",
+               "actor_artifact": str(output / "artifacts/rlt_actor.pt"),
+               "encoder_artifact": str(output / "artifacts/rl_token_encoder.pt"),
+               "checkpoint": str(output / "training_state/rlt_stage2.pt"),
+               "bundle_manifest": str(output / "manifest.json")}
+    job = _job(root, output_dir=str(output), process=FakeProcess(stdout=[json.dumps(payload)]))
+    _supervisor()._monitor(job)
+    assert job.status == "completed"
+    assert service._resolve_resume_bundle(str(root / "rl_training/latest")).is_dir()
+    assert job.output_dir == str(output)  # candidate identity changes on every new run

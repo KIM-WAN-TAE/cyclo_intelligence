@@ -31,6 +31,7 @@ import RobotLabIcon from './RobotLabIcon';
 import { InferencePhase, RecordPhase } from '../../../constants/taskPhases';
 import PageType from '../../../constants/pageType';
 import {
+  publishRLTStage2Bundle,
   getFlowSDEPPOPolicyRolloutStatus,
   getFlowSDEPPOUpdateStatus,
   getFlowSDEPPOValueWarmupStatus,
@@ -201,6 +202,16 @@ export default function RLWorkflowLayout({ isActive = true }) {
     rlEpoch: 0,
     lineageMode: 'unchanged',
   });
+  const [deploymentNames, setDeploymentNames] = useState({ actor: 'latest', critic: 'latest', rl_training: 'latest' });
+  const [isPublishing, setIsPublishing] = useState(false);
+  const candidateFolder = deploymentState.rltBundlePath.match(/\/stage2\/(actor|critic|rl_training)\//)?.[1]
+    || (deploymentState.rltBundlePath.includes('actor_warmup') ? 'actor'
+      : deploymentState.rltBundlePath.includes('critic_warmup') ? 'critic' : 'rl_training');
+  const deploymentName = deploymentNames[candidateFolder];
+  const validDeploymentName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(deploymentName);
+  const deploymentContext = `${deploymentState.rltBundlePath}|${selectedPolicyPath}|${selectedRltBundlePath}|${inferencePhase}`;
+  const latestDeploymentContext = useRef(deploymentContext);
+  latestDeploymentContext.current = deploymentContext;
   const [activeDeployment, setActiveDeployment] = useState({
     artifactKind: '',
     modelPath: '',
@@ -234,12 +245,12 @@ export default function RLWorkflowLayout({ isActive = true }) {
     });
   }, [rlLineage.policyEpoch]);
 
-  const handleDeployPolicy = useCallback(() => {
+  const handleDeployPolicy = useCallback(async () => {
     const isRltBundle = deploymentState.artifactKind === 'rlt_bundle';
     const candidatePath = isRltBundle
       ? deploymentState.rltBundlePath
       : deploymentState.modelPath;
-    if (!deploymentState.ready || !candidatePath) return;
+    if (!deploymentState.ready || !candidatePath || isPublishing) return;
     if (
       isRltBundle &&
       (
@@ -249,12 +260,39 @@ export default function RLWorkflowLayout({ isActive = true }) {
         selectedPolicyType !== deploymentState.policyType
       )
     ) return;
+    let publishedBundlePath = deploymentState.rltBundlePath;
+    let previousBundlePath = selectedRltBundlePath;
+    if (isRltBundle) {
+      if (!validDeploymentName) return;
+      setIsPublishing(true);
+      try {
+        const result = await publishRLTStage2Bundle({
+          bundle_path: candidatePath,
+          name: deploymentName,
+          previous_bundle_path: selectedRltBundlePath,
+        });
+        if (!result.bundle_path) throw new Error('Deployment did not return a bundle path');
+        if (latestDeploymentContext.current !== deploymentContext) {
+          toast.error('Bundle saved. Selection changed during deployment; select the saved bundle again.');
+          return;
+        }
+        publishedBundlePath = result.bundle_path;
+        previousBundlePath = result.previous_bundle_path || selectedRltBundlePath;
+      } catch (error) {
+        toast.error(error.message || 'RLT deployment failed');
+        return;
+      } finally {
+        setIsPublishing(false);
+      }
+    }
     setActiveDeployment({
       artifactKind: deploymentState.artifactKind,
       modelPath: deploymentState.modelPath,
-      rltBundlePath: deploymentState.rltBundlePath,
+      rltBundlePath: publishedBundlePath,
       serviceType: deploymentState.serviceType,
       policyType: deploymentState.policyType,
+      sourceBundlePath: candidatePath,
+      deploymentName,
       previousLineage: rlLineage,
       previousTaskInfo: {
         policyPath: selectedPolicyPath,
@@ -263,7 +301,7 @@ export default function RLWorkflowLayout({ isActive = true }) {
         accelerationMode: selectedAccelerationMode,
         accelerationEnginePath: selectedAccelerationEnginePath,
         rltEnabled: selectedRltEnabled,
-        rltBundlePath: selectedRltBundlePath,
+        rltBundlePath: previousBundlePath,
         rltRobotOverride: selectedRltRobotOverride,
         actionPolicyMode: selectedActionPolicyMode,
       },
@@ -272,7 +310,7 @@ export default function RLWorkflowLayout({ isActive = true }) {
       serviceType: deploymentState.serviceType,
       policyType: deploymentState.policyType,
       rltEnabled: true,
-      rltBundlePath: deploymentState.rltBundlePath,
+      rltBundlePath: publishedBundlePath,
       rltRobotOverride: false,
       actionPolicyMode: 'base',
     } : {
@@ -296,6 +334,10 @@ export default function RLWorkflowLayout({ isActive = true }) {
       : 'Trained policy selected for inference');
   }, [
     deploymentState,
+    deploymentName,
+    validDeploymentName,
+    isPublishing,
+    deploymentContext,
     dispatch,
     rlLineage,
     selectedAccelerationEnginePath,
@@ -396,7 +438,12 @@ export default function RLWorkflowLayout({ isActive = true }) {
       ? (
         deploymentState.rltBundlePath &&
         selectedRltEnabled &&
-        selectedRltBundlePath === deploymentState.rltBundlePath &&
+        ((selectedRltBundlePath === deploymentState.rltBundlePath &&
+          selectedRltBundlePath.split('/').pop() === deploymentName) || (
+          activeDeployment.sourceBundlePath === deploymentState.rltBundlePath &&
+          activeDeployment.deploymentName === deploymentName &&
+          selectedRltBundlePath === activeDeployment.rltBundlePath
+        )) &&
         selectedPolicyPath === deploymentState.modelPath &&
         selectedServiceType === deploymentState.serviceType &&
         selectedPolicyType === deploymentState.policyType
@@ -476,6 +523,8 @@ export default function RLWorkflowLayout({ isActive = true }) {
   }, []);
 
   const deployDisabled = (
+    isPublishing ||
+    (deploymentState.artifactKind === 'rlt_bundle' && !validDeploymentName) ||
     !isActive ||
     !deploymentState.ready ||
     inferencePhase !== InferencePhase.READY ||
@@ -492,6 +541,7 @@ export default function RLWorkflowLayout({ isActive = true }) {
     deployedCandidateSelected
   );
   const discardDisabled = (
+    isPublishing ||
     !isActive ||
     inferencePhase !== InferencePhase.READY ||
     !activeDeploymentSelected
@@ -936,7 +986,26 @@ export default function RLWorkflowLayout({ isActive = true }) {
                       </div>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {isRltBundleCandidate && (
+                      <label className="text-xs text-[#6f685d]">
+                        {candidateFolder} / Deployment name
+                        <input
+                          aria-label="RLT deployment name"
+                          value={deploymentName}
+                          disabled={isPublishing}
+                          maxLength={64}
+                          onChange={(event) => setDeploymentNames((names) => ({ ...names, [candidateFolder]: event.target.value }))}
+                          className="ml-2 rounded border border-[#d9d2c5] bg-white px-2 py-1.5 text-sm"
+                          aria-invalid={!validDeploymentName}
+                          aria-describedby="rlt-deployment-name-help"
+                        />
+                        <span id="rlt-deployment-name-help" className="mt-1 block">
+                          {validDeploymentName ? 'One current bundle per phase. Redeploying updates this name.'
+                            : 'Use 1–64 letters, numbers, underscores or hyphens.'}
+                        </span>
+                      </label>
+                    )}
                     <button
                       type="button"
                       onClick={handleDiscardPolicy}

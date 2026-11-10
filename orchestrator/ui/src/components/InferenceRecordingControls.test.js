@@ -1492,7 +1492,7 @@ describe('InferenceRecordingControls', () => {
 
     await waitFor(() => {
       expect(sendOperatorPose).toHaveBeenCalledWith({
-        model: 'f2',
+        model: 'sg2',
         left_arm: [0, 0, 0, -1, 0, 0, 0, 0],
         right_arm: [0, 0, 0, -1, 0, 0, 0, 0],
         head: [0, 0],

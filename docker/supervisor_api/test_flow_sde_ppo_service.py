@@ -457,7 +457,7 @@ def test_policy_checkpoint_rejects_artifact_unreadable_by_training_uid(roots):
     policy_root, _, _ = roots
     checkpoint = _write_policy(policy_root / "checkpoint")
     weights = checkpoint / "model.safetensors"
-    weights.chmod(0o600)
+    weights.chmod(0o000)
 
     with pytest.raises(HTTPException, match="not readable by the LeRobot training user"):
         service._resolve_policy_checkpoint(str(checkpoint))

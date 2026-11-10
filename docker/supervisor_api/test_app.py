@@ -505,14 +505,58 @@ def test_host_workspace_dir_prefers_actual_mount_over_legacy_env(monkeypatch):
         app._HOST_WORKSPACE_DIR_CACHE = None
 
 
-def test_resolve_groot_trt_paths_defaults_engine_inside_model():
+@pytest.mark.parametrize("model_path", [
+    "/workspace/model/groot/example",
+    "/workspace/model/Dongkkka/Grootn17_Drill_Into_Dynamixel_VT_5K",
+])
+def test_resolve_groot_trt_paths_defaults_engine_inside_model(model_path):
     model, engine = _resolve_groot_trt_paths(
-        "/workspace/model/groot/example",
+        model_path,
         "",
     )
 
-    assert model == "/workspace/model/groot/example"
-    assert engine == "/workspace/model/groot/example/dit_model_bf16.trt"
+    assert model == model_path
+    assert engine == model_path + "/dit_model_bf16.trt"
+
+
+def test_tt_rtc_status_accepts_manually_installed_checkpoint(monkeypatch, tmp_path):
+    root = tmp_path / "workspace" / "model"
+    model = root / "Dongkkka" / "Grootn17_Drill_Into_Dynamixel_VT_5K"
+    model.mkdir(parents=True)
+    engine = model / "dit_model_bf16_ttrtc.trt"
+    engine.write_bytes(b"engine")
+    monkeypatch.setattr(app, "_GROOT_MODEL_ROOT", str(root))
+
+    status = asyncio.run(app.groot_trt_status(
+        model_path=str(model), action_request_mode="tt_rtc",
+    ))
+
+    assert status.status == "ready"
+    assert status.engine_path == str(engine)
+
+
+@pytest.mark.parametrize("model", [
+    "/workspace/model-other/example",
+    "/workspace/model/../outside/example",
+    "/tmp/example",
+    "relative/example",
+])
+def test_trt_model_paths_stay_inside_workspace_model_root(model):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        _resolve_groot_trt_paths(model, action_request_mode="tt_rtc")
+    assert error.value.status_code == 400
+
+
+def test_trt_engine_cannot_escape_selected_model():
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        _resolve_groot_trt_paths(
+            "/workspace/model/Dongkkka/example", "../another/engine.trt", "tt_rtc",
+        )
+    assert error.value.status_code == 400
 
 
 def test_trt_status_reports_ready_engine(tmp_path):

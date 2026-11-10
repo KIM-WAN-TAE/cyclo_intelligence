@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -144,8 +145,9 @@ def test_f2_state_and_action_dimensions_match_layout():
     assert action_dim == 22
 
 
-def test_f2_arm_actions_route_through_command_source_arbiter():
-    section = robot_schema.load_robot_section("f2")
+@pytest.mark.parametrize("robot_type", ["f2", "ffw_sg2_rev1"])
+def test_arm_actions_route_through_command_source_arbiter(robot_type):
+    section = robot_schema.load_robot_section(robot_type)
     actions = robot_schema.get_action_groups(section)
 
     assert actions["arm_left"]["topic"] == "/intervention/policy/arm_left"

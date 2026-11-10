@@ -2,6 +2,8 @@ import { configureStore } from '@reduxjs/toolkit';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Provider } from 'react-redux';
 import InferencePanel from './InferencePanel';
+import { resolveRLTStage2Bundle } from '../utils/offlineRlApi';
+jest.mock('../utils/offlineRlApi', () => ({ resolveRLTStage2Bundle: jest.fn() }));
 import { InferencePhase, RecordPhase } from '../constants/taskPhases';
 import taskReducer from '../features/tasks/taskSlice';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
@@ -20,7 +22,7 @@ jest.mock('./FileBrowserModal', () => function MockFileBrowserModal(props) {
   const isRltBundle = props.title === 'Select RLT bundle folder';
   return (
     <>
-      <span data-testid="file-browser-modal" data-title={props.title} />
+      <span data-testid="file-browser-modal" data-title={props.title} data-target-files={JSON.stringify(props.targetFileName)} data-target-folders={JSON.stringify(props.targetFolderName)} />
       {props.isOpen && (
         <button
           type="button"
@@ -70,7 +72,7 @@ const renderPanel = ({
   initialPoseSync = false,
   initialPoseSyncDurationS = 5.0,
   taskInstruction = ['Pick up the object'],
-  panelProps = {},
+  panelProps = { variant: 'offlineRL' },
 } = {}) => {
   const sendRecordCommand = jest.fn().mockResolvedValue({
     success: true,
@@ -336,7 +338,7 @@ describe('InferencePanel RL Recording', () => {
     })).not.toBeInTheDocument();
   });
 
-  test('configures RLT preload and explicit Real Robot opt-in for GR00T N1.7', () => {
+  test('configures RLT preload without the removed robot override or async update UI', () => {
     const { store } = renderPanel({
       serviceType: 'groot',
       policyType: 'n17',
@@ -352,15 +354,13 @@ describe('InferencePanel RL Recording', () => {
     const bundleBrowser = screen.getByRole('button', {
       name: 'Browse RLT Bundle Path',
     });
-    const robotOverride = screen.getByRole('checkbox', {
-      name: 'Allow RLT on Real Robot',
-    });
+    expect(screen.queryByRole('checkbox', { name: 'Allow RLT on Real Robot' })).not.toBeInTheDocument();
+    expect(screen.queryByText('MLP Policy Update')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Async RL' })).not.toBeInTheDocument();
 
     expect(rltToggle).not.toBeChecked();
     expect(bundlePath).toBeDisabled();
     expect(bundleBrowser).toBeDisabled();
-    expect(robotOverride).not.toBeChecked();
-    expect(robotOverride).toBeDisabled();
 
     fireEvent.click(rltToggle);
 
@@ -369,7 +369,6 @@ describe('InferencePanel RL Recording', () => {
       .toBe('tensorrt_dit');
     expect(bundlePath).toBeEnabled();
     expect(bundleBrowser).toBeEnabled();
-    expect(robotOverride).toBeEnabled();
     expect(screen.getByRole('checkbox', { name: 'Enable TensorRT' }))
       .toBeEnabled();
     expect(screen.getByRole('checkbox', { name: 'Enable TensorRT' }))
@@ -383,8 +382,6 @@ describe('InferencePanel RL Recording', () => {
       '/workspace/checkpoint/rlt/showroom_groot_bundle'
     );
 
-    fireEvent.click(robotOverride);
-    expect(store.getState().tasks.inferenceTaskInfo.rltRobotOverride).toBe(true);
 
     fireEvent.click(rltToggle);
     expect(store.getState().tasks.inferenceTaskInfo.rltEnabled).toBe(false);
@@ -419,8 +416,8 @@ describe('InferencePanel RL Recording', () => {
     expect(screen.getByRole('textbox', { name: 'RLT Bundle Path' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Browse RLT Bundle Path' }))
       .toBeDisabled();
-    expect(screen.getByRole('checkbox', { name: 'Allow RLT on Real Robot' }))
-      .toBeDisabled();
+    expect(screen.queryByRole('checkbox', { name: 'Allow RLT on Real Robot' }))
+      .not.toBeInTheDocument();
   });
 
   test('places Pi instruction inside Deploy Target without TensorRT', () => {
@@ -544,4 +541,32 @@ describe('InferencePanel Initial Pose Sync', () => {
       name: 'Initial Pose Sync minimum duration',
     })).toBeDisabled();
   });
+});
+
+
+describe('Official inference presentation', () => {
+  test('shows upstream settings and preserves the configured TT-RTC state', () => {
+    const { store } = renderPanel({ serviceType: 'groot', policyType: 'n17', actionRequestMode: 'tt_rtc', panelProps: {} });
+    expect(screen.getByText('Task Information')).toBeVisible();
+    expect(screen.getByLabelText('Dataset FPS')).toBeDisabled();
+    expect(screen.getByLabelText('Control Hz')).toBeEnabled();
+    expect(screen.getByText('TT-RTC')).toBeVisible();
+    expect(screen.queryByText('RL Recording')).not.toBeInTheDocument();
+    expect(screen.queryByText('MLP Policy Update')).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'Enable RLT' })).not.toBeInTheDocument();
+    expect(store.getState().tasks.inferenceTaskInfo.actionRequestMode).toBe('tt_rtc');
+  });
+});
+
+
+test('migrates a saved legacy RLT path and restricts the picker to completed bundles', async () => {
+  const legacy = '/workspace/checkpoint/rlt/stage2/steps_0010000_173c3d33c1ce';
+  const target = '/workspace/checkpoint/rlt/stage2/actor/latest';
+  resolveRLTStage2Bundle.mockResolvedValueOnce({ bundle_path: target });
+  const { store } = renderPanel({ serviceType: 'groot', policyType: 'n17', rltEnabled: true, rltBundlePath: legacy, panelProps: { variant: 'offlineRL' } });
+  await waitFor(() => expect(store.getState().tasks.inferenceTaskInfo.rltBundlePath).toBe(target));
+  expect(resolveRLTStage2Bundle).toHaveBeenCalledWith(legacy);
+  const picker = screen.getAllByTestId('file-browser-modal').find((element) => element.dataset.title === 'Select RLT bundle folder');
+  expect(JSON.parse(picker.dataset.targetFiles)).toEqual(['manifest.json']);
+  expect(JSON.parse(picker.dataset.targetFolders)).toEqual(['artifacts', 'training_state', 'replay_cache']);
 });

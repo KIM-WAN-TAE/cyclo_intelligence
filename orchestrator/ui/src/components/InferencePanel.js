@@ -33,7 +33,7 @@ import FileBrowserModal from './FileBrowserModal';
 import InferenceModelSelector from './InferenceModelSelector';
 import PolicyBackendControl from './PolicyBackendControl';
 import TrtEngineControl from './TrtEngineControl';
-import RltPolicyUpdateControl from './RltPolicyUpdateControl';
+import OfficialInferenceSettings from './OfficialInferenceSettings';
 import Tooltip from './Tooltip';
 import { InferencePhase } from '../constants/taskPhases';
 import { DEFAULT_PATHS } from '../constants/paths';
@@ -64,6 +64,11 @@ import {
   getInferenceRecordingFolderName,
   getRecordingDatasetFolderInfo,
 } from '../utils/inferenceRecordingFolder';
+
+import { resolveRLTStage2Bundle } from '../utils/offlineRlApi';
+
+const RLT_BUNDLE_FILES = ['manifest.json'];
+const RLT_BUNDLE_FOLDERS = ['artifacts', 'training_state', 'replay_cache'];
 
 const AUTO_SYNC_DELAY_MS = 700;
 
@@ -129,7 +134,7 @@ const InferencePanel = ({
   const syncGenerationRef = useRef(0);
   const syncTimerRef = useRef(null);
 
-  const { sendRecordCommand, callService } = useRosServiceCaller();
+  const { sendRecordCommand } = useRosServiceCaller();
 
   useEffect(() => {
     if (!isRobotMode && info.recordInferenceMode) {
@@ -329,6 +334,8 @@ const InferencePanel = ({
     dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
   }, [dispatch, info.rltRobotOverride, isEditable, isRltCapableModel]);
 
+  // Retained for integrations; the physical-RLT checkbox is no longer displayed.
+  // eslint-disable-next-line no-unused-vars
   const handleRltRobotOverrideChange = useCallback((enabled) => {
     if (!isEditable || !isRltCapableModel || !info.rltEnabled) return;
     dispatch(setInferenceTaskInfo({
@@ -337,6 +344,19 @@ const InferencePanel = ({
     }));
     dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
   }, [dispatch, info.rltEnabled, isEditable, isRltCapableModel]);
+
+  useEffect(() => {
+    const path = String(info.rltBundlePath || '');
+    if (!isEditable || !/\/rlt\/stage2\/(?:data-|steps_)[^/]+$/.test(path)) return undefined;
+    let active = true;
+    resolveRLTStage2Bundle(path).then((result) => {
+      if (active && result.bundle_path && result.bundle_path !== path) {
+        dispatch(setInferenceTaskInfo({ rltBundlePath: result.bundle_path }));
+        dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
+      }
+    }).catch((error) => { if (active) toast.error(`RLT bundle selection: ${error.message}`); });
+    return () => { active = false; };
+  }, [dispatch, info.rltBundlePath, isEditable]);
 
   const handleRltBundleSelect = useCallback((item) => {
     if (!isEditable || !isRltCapableModel || !info.rltEnabled) return;
@@ -570,11 +590,7 @@ const InferencePanel = ({
           {isUpdatingInstruction ? 'Updating…' : 'Update Task Instruction'}
         </button>
       </div>
-      {isRltCapableModel && (
-        <RltPolicyUpdateControl callService={callService}
-          available={Boolean(info.rltEnabled)}
-          bundlePath={info.rltBundlePath || ''} />
-      )}
+
     </div>
   ) : null;
 
@@ -688,55 +704,16 @@ const InferencePanel = ({
         </div>
       </div>
 
-      <div className={clsx('flex', 'items-start', 'mb-2.5')}>
-        <div className={clsx(classLabel, 'flex items-center gap-1 pt-0.5')}>
-          <Tooltip
-            content="Explicit safety opt-in. Enable only after the RLT bundle has been validated for this physical robot."
-            position="bottom"
-          >
-            <MdInfoOutline
-              className="cursor-help text-[#a46f56] hover:text-[#86563f]"
-              size={14}
-            />
-          </Tooltip>
-          <span>Real Robot RLT</span>
-        </div>
-        <label className="flex min-w-0 flex-1 items-start gap-2 text-sm">
-          <input
-            type="checkbox"
-            className={clsx('mt-0.5 h-4 w-4 shrink-0 accent-[#a86b52]', {
-              'cursor-not-allowed opacity-50': !isEditable || !info.rltEnabled,
-              'cursor-pointer': isEditable && info.rltEnabled,
-            })}
-            checked={Boolean(info.rltRobotOverride)}
-            onChange={(event) => handleRltRobotOverrideChange(
-              event.target.checked
-            )}
-            disabled={!isEditable || !info.rltEnabled}
-            aria-label="Allow RLT on Real Robot"
-          />
-          <span className={clsx(
-            'text-[10px] leading-relaxed',
-            isOfflineRL ? 'text-[#8a604c]' : 'text-amber-700'
-          )}>
-            Allow the preloaded RLT actor to control a physical robot. Keep off
-            until this bundle is deployment-qualified.
-          </span>
-        </label>
-      </div>
 
-      <div className={clsx(
-        'rounded-lg border px-2.5 py-2 text-[10px] leading-relaxed',
-        isOfflineRL
-          ? 'border-[#dbcdb9] bg-[#f4eee4] text-[#806f5c]'
-          : 'border-amber-200 bg-amber-50 text-amber-700'
-      )}>
-        {actionRequestMode === 'tt_rtc'
-          ? 'The bundle is preloaded at Start. Switch between the TT-RTC VLA and MLP continuations while inference is running. TensorRT requires the TT-RTC engine.'
-          : 'The bundle is preloaded at Start. Switch between GR00T and RLT actions while inference is running. DiT TensorRT can remain enabled.'}
-      </div>
+
     </div>
   ) : null;
+
+  if (!isOfflineRL && !embedded) {
+    return <OfficialInferenceSettings {...{
+      classInfoPanel, classLabel, classTaskInstructionTextarea, classPolicyPathTextarea, classTextInput, deployButtonClass, actionModeButtonClass, info, isEditable, showInstruction, isRobotMode, isModeSwitchLocked, handleDeployModeChange, handleChange, handleUpdateInstruction, canUpdateInstruction, isInferencing, isUpdatingInstruction, setShowPolicyBrowser, isTensorRtEnabled, robotType, trtTaskInstruction, actionRequestMode, initialPoseSyncEnabled, showPolicyBrowser, handlePolicyFolderSelect, policyBrowserPath, handleActionRequestModeChange, supportsTensorRt
+    }} />;
+  }
 
   return (
     <div
@@ -1184,6 +1161,10 @@ const InferencePanel = ({
           onClose={() => setShowRltBundleBrowser(false)}
           onFileSelect={handleRltBundleSelect}
           title="Select RLT bundle folder"
+          targetFileName={RLT_BUNDLE_FILES}
+          targetFolderName={RLT_BUNDLE_FOLDERS}
+          targetFileLabel="Completed RLT bundle"
+          requireTargetForSelection
           selectButtonText="Use Bundle"
           allowDirectorySelect={true}
           allowFileSelect={false}

@@ -81,6 +81,7 @@ def test_operator_pose_lists_are_forwarded_to_controller(monkeypatch):
 
     monkeypatch.setattr(intervention.urllib.request, "urlopen", fake_urlopen)
     request = intervention.PoseMoveRequest(
+        model="f2",
         left_arm=[0.0] * 8,
         right_arm=[0.0] * 8,
         head=[0.0] * 2,
@@ -121,3 +122,14 @@ def test_controller_http_error_preserves_status_and_detail(monkeypatch):
 
     assert caught.value.status_code == 409
     assert caught.value.detail == "Inference must be paused"
+
+
+@pytest.mark.parametrize("model", ["f2", "sg2"])
+def test_pose_requires_an_explicit_supported_follower_model(model):
+    from pydantic import ValidationError
+    targets = dict(left_arm=[0.0] * 8, right_arm=[0.0] * 8,
+                   head=[0.0] * 2, lift=[0.0])
+    assert intervention.PoseMoveRequest(model=model, **targets).model == model
+    for invalid in ({}, {"model": "sh5"}, {"model": "ffw_sg2_rev1"}):
+        with pytest.raises(ValidationError):
+            intervention.PoseMoveRequest(**targets, **invalid)

@@ -49,10 +49,12 @@ from .rlt_stage2_dataset import (
     open_rlt_stage2_source,
 )
 
+from .rlt_tt_rtc_actor_replay import CACHE_SUBDIR, HOLD_CACHE_SUBDIR, TERMINAL_HOLD_POLICY
+
 
 _REPLAY_RELATIVE_PATHS = {
     "legacy": Path("rlt/replay_cache"),
-    "tt_rtc_actor": Path("rlt/tt_rtc_actor_v1/replay_cache"),
+    "tt_rtc_actor": Path("rlt") / HOLD_CACHE_SUBDIR / "replay_cache",
     "tt_rtc_rl": Path("rlt/tt_rtc_transition_v1/replay_cache"),
 }
 
@@ -227,6 +229,11 @@ def run(args: argparse.Namespace) -> int:
                         target,
                         expected_spec=spec,
                     )
+                    if (
+                        args.replay_mode == "tt_rtc_actor"
+                        and replay.metadata.get("terminal_hold_policy") != TERMINAL_HOLD_POLICY
+                    ):
+                        raise ValueError(f"Actor replay is missing successful terminal-hold windows: {target}")
                     recorded_roots = tuple(
                         Path(path).resolve()
                         for path in replay.metadata.get("dataset_roots", [])
@@ -280,7 +287,10 @@ def run(args: argparse.Namespace) -> int:
                         materialize_tt_rtc_actor_replay,
                     )
 
-                    actor_target = dataset / "rlt/tt_rtc_actor_v1/replay_cache"
+                    # Actor warmup needs terminal holds; Critic/RL retains the
+                    # unpadded action windows used for delayed transitions.
+                    actor_target = (target if args.replay_mode == "tt_rtc_actor"
+                                    else dataset / "rlt" / CACHE_SUBDIR / "replay_cache")
                     if actor_target.is_dir():
                         actor_replay = RLTStage2FeatureReplay.load(
                             actor_target,
@@ -302,6 +312,7 @@ def run(args: argparse.Namespace) -> int:
                                 feature_batch_size=1,
                                 reference_seed=args.seed,
                                 require_both_outcomes=False,
+                                terminal_hold=args.replay_mode == "tt_rtc_actor",
                                 progress_callback=progress,
                             )
                             actor_temporary.rename(actor_target)

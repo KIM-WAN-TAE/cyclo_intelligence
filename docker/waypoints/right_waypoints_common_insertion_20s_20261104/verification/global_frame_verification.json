@@ -1,0 +1,54 @@
+{
+  "global_frame": "odom",
+  "stored_coordinate_frame": "arm_base_link",
+  "verification_basis": "read-only live UI world_root_pose and URDF lift transform",
+  "world_z_in_arm_base": [
+    0.0,
+    0.0,
+    1.0
+  ],
+  "arm_base_z_in_world": [
+    0.0,
+    -0.0,
+    1.0
+  ],
+  "z_axes_parallel": true,
+  "world_from_arm_base_rotation": [
+    [
+      0.9999932039554401,
+      0.003686738793785092,
+      0.0
+    ],
+    [
+      -0.003686738793785092,
+      0.9999932039554401,
+      -0.0
+    ],
+    [
+      -0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "world_from_arm_base_translation": [
+    -0.020728128782604775,
+    5.282440811720523e-05,
+    1.2116
+  ],
+  "reference_world_xyz_m": [
+    0.39695642209006193,
+    3.932898818594109e-05,
+    0.9645334853204319
+  ],
+  "lift_position_m": -0.22000000000000003,
+  "note": "Current base and lift transform; world XY and Z offset change if the mobile base/lift is repositioned. Arm-base Z remains parallel to world Z for yaw-only base motion.",
+  "stored_straight_range_1based": [
+    221,
+    274
+  ],
+  "insertion_range_1based": [
+    241,
+    253
+  ],
+  "planned_xy_error_norm_invariant_under_world_yaw": true
+}

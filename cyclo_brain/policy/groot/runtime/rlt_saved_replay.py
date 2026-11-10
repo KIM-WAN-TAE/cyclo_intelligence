@@ -8,6 +8,9 @@ from .rlt_stage2_dataset import RLTStage2FeatureReplay
 
 
 def tt_replay_cache(root, training_phase):
+    hold = Path(root) / "rlt/tt_rtc_actor_hold_v1/replay_cache"
+    if training_phase == "actor_warmup" and (hold / "manifest.json").is_file():
+        return hold
     subdir = "tt_rtc_actor_v1" if training_phase == "actor_warmup" else "tt_rtc_transition_v1"
     return Path(root) / "rlt" / subdir / "replay_cache"
 
@@ -40,7 +43,8 @@ def load_saved_replay(
             role = parts[0].metadata.get("replay_role", "transition")
             subdir = {"transition": "", "tt_rtc_actor/v1": "tt_rtc_actor_v1",
                       "tt_rtc_transition/v1": "tt_rtc_transition_v1"}[role]
-            cache = root / "rlt" / subdir / "replay_cache"
+            cache = (tt_replay_cache(root, "actor_warmup") if role == "tt_rtc_actor/v1"
+                     else root / "rlt" / subdir / "replay_cache")
         else:
             preferred = tt_replay_cache(root, training_phase)
             candidates = [preferred, root / "rlt/tt_rtc_transition_v1/replay_cache",
@@ -65,7 +69,7 @@ def load_saved_replay(
     for part in parts[1:]:
         if part._TENSOR_NAMES != parts[0]._TENSOR_NAMES:
             raise ValueError("Cannot mix TT-RTC Actor replay and legacy transitions")
-        for key in ("reward_contract", "reference_extraction", "config", "action_codec", "replay_role", "prefix_length", "timing_contract"):
+        for key in ("reward_contract", "reference_extraction", "config", "action_codec", "replay_role", "prefix_length", "timing_contract", "terminal_hold_policy"):
             if part.metadata.get(key) != metadata.get(key):
                 raise ValueError(f"Cannot mix saved replay with different {key}")
     snapshots = [snapshot for p in parts for snapshot in p.metadata["dataset_snapshots"]]
@@ -79,7 +83,7 @@ def load_saved_replay(
         transition_count=sum(len(p) for p in parts),
         row_provenance=[r for p in parts for r in p.metadata.get("row_provenance", [])],
     )
-    for key in ("episode_count", "usable_episode_count", "success_episode_count", "failure_episode_count", "skipped_short_episode_count", "feature_frame_count", "terminal_return_count"):
+    for key in ("episode_count", "usable_episode_count", "success_episode_count", "failure_episode_count", "skipped_short_episode_count", "feature_frame_count", "terminal_return_count", "synthetic_hold_count"):
         metadata[key] = sum(p.metadata.get(key, 0) for p in parts)
     replay = RLTStage2FeatureReplay(spec, {
         k: torch.cat([p.tensors[k] for p in parts]) for k in parts[0]._TENSOR_NAMES

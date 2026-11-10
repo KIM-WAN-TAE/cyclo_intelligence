@@ -1,0 +1,182 @@
+{
+  "original_error": "등속 시간 배정에는 모든 지점의 JOINT 연속 통과 설정이 필요합니다.",
+  "changed_field": "path_refinement.enabled",
+  "before": false,
+  "after": true,
+  "full_import_passed": true,
+  "waypoint_count": 494,
+  "previews": [
+    {
+      "range": [
+        186,
+        241
+      ],
+      "passed": true,
+      "samples": 266,
+      "refinement": {
+        "stage": "success",
+        "attempt": 1,
+        "subdivisions": 1,
+        "segment_end_waypoint": 0,
+        "max_position_error_mm": 0.0886737753178,
+        "max_orientation_error_deg": 0.0128965588365,
+        "max_joint_error_rad": 0.000356179792633,
+        "smoothing_percent": 100,
+        "effective_smoothing_percent": 100,
+        "automatic_subdivisions": true,
+        "joint_subdivisions": null,
+        "joint_intermediate_points": null,
+        "segment_subdivisions": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "knot_count": 56,
+        "ik_searches": 0,
+        "ik_relaxed_solutions": 0,
+        "ik_min_margin_rad": -1,
+        "position_tolerance_mm": 1,
+        "orientation_tolerance_deg": 1,
+        "joint_tolerance_rad": 0.01,
+        "reason_code": "INFO",
+        "reason": "verified at 4x command density; original waypoints and dwell preserved; initial alignment excluded"
+      }
+    },
+    {
+      "range": [
+        1,
+        17
+      ],
+      "passed": true,
+      "samples": 1046,
+      "refinement": {
+        "stage": "success",
+        "attempt": 1,
+        "subdivisions": 1,
+        "segment_end_waypoint": 0,
+        "max_position_error_mm": 0.13119011345,
+        "max_orientation_error_deg": 0.00908772984228,
+        "max_joint_error_rad": 0.00034682090777,
+        "smoothing_percent": 100,
+        "effective_smoothing_percent": 100,
+        "automatic_subdivisions": true,
+        "joint_subdivisions": null,
+        "joint_intermediate_points": null,
+        "segment_subdivisions": [
+          1,
+          2,
+          3,
+          3,
+          3,
+          2,
+          11,
+          4,
+          3,
+          3,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "knot_count": 48,
+        "ik_searches": 0,
+        "ik_relaxed_solutions": 0,
+        "ik_min_margin_rad": -1,
+        "position_tolerance_mm": 1,
+        "orientation_tolerance_deg": 1,
+        "joint_tolerance_rad": 0.01,
+        "reason_code": "INFO",
+        "reason": "verified at 4x command density; original waypoints and dwell preserved; initial alignment excluded"
+      },
+      "exact_grasp_target_verified": true,
+      "nearest_grasp_sample_joint_error_rad": 6.981297737018721e-06,
+      "nearest_grasp_sample_time_offset_s": 0.0030645007204892494,
+      "line_errors": [
+        {
+          "range": [
+            1,
+            7
+          ],
+          "max_line_error_mm": 0.19297615976974575
+        },
+        {
+          "range": [
+            7,
+            8
+          ],
+          "max_line_error_mm": 0.0
+        },
+        {
+          "range": [
+            8,
+            17
+          ],
+          "max_line_error_mm": 0.41803863753053105
+        }
+      ]
+    }
+  ],
+  "planner_sha256": "9537c764f2ef94a2a82ddf3f9cf3fba6203aed3101ba13afbb5adba4a0f573cd",
+  "isolated_ros_domain": 221,
+  "publish_enabled": false,
+  "direct_action_enabled": false,
+  "robot_motion_executed": false,
+  "file": "/home/robotis/cyclo_intelligence/docker/waypoints/right_waypoints_diversified_drill_into_screw/right_waypoints_baseline.json",
+  "backup": "/home/robotis/cyclo_intelligence/docker/waypoints/right_waypoints_diversified_drill_into_screw/right_waypoints_baseline.json.before_import_fix_20261103_141804.bak",
+  "sha256_before": "8b0f0c94cdccfed67bdc9b32b67e6465538a1144b3280377758409afba2f54f1",
+  "sha256_after": "b03d04f1056298bf67d0d9ea09fa91397c991bbde56174253e377deba794d9db"
+}

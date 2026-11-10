@@ -1,0 +1,15 @@
+{
+  "matches_current_bringup_urdf": true,
+  "chain_joints": [
+    "arm_r_joint1",
+    "arm_r_joint2",
+    "arm_r_joint3",
+    "arm_r_joint4",
+    "arm_r_joint5",
+    "arm_r_joint6",
+    "arm_r_joint7",
+    "end_effector_r_joint"
+  ],
+  "reference": "robot_description from running ros2_control_node launch parameter file",
+  "read_only": true
+}

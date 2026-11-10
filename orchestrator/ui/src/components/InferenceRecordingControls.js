@@ -61,8 +61,12 @@ const emptyOperatorPose = () => ({
   duration: '8',
 });
 
-export const parseOperatorPoseInputs = (inputs) => {
-  const result = { model: 'f2' };
+export const parseOperatorPoseInputs = (inputs, robotType) => {
+  const model = { f2: 'f2', ffw_sg2_rev1: 'sg2' }[robotType];
+  if (!model) {
+    throw new Error('초기 위치 이동을 지원하는 F2 또는 SG2를 선택하십시오.');
+  }
+  const result = { model };
   OPERATOR_POSE_FIELDS.forEach(({ key, label, count }) => {
     let values;
     try {
@@ -73,7 +77,7 @@ export const parseOperatorPoseInputs = (inputs) => {
     if (
       !Array.isArray(values) ||
       values.length !== count ||
-      values.some((value) => !Number.isFinite(Number(value)))
+      values.some((value) => typeof value !== 'number' || !Number.isFinite(value))
     ) {
       throw new Error(`${label} 값은 숫자 ${count}개의 list여야 합니다.`);
     }
@@ -407,12 +411,14 @@ export default function InferenceRecordingControls({
   };
   const poseOperationRunning = Boolean(
     interventionState.operation?.running &&
-    interventionState.operation?.kind === 'F2 사용자 초기 위치 이동'
+    ['F2 사용자 초기 위치 이동', 'SG2 사용자 초기 위치 이동'].includes(
+      interventionState.operation?.kind
+    )
   );
   let operatorPosePayload = null;
   let operatorPoseInputError = '';
   try {
-    operatorPosePayload = parseOperatorPoseInputs(operatorPoseInputs);
+    operatorPosePayload = parseOperatorPoseInputs(operatorPoseInputs, robotType);
   } catch (error) {
     operatorPoseInputError = error?.message || '초기 위치 list를 확인하십시오.';
   }

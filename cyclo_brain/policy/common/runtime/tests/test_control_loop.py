@@ -75,6 +75,10 @@ class FakeRobot:
         self.handoff_requests = []
         self.action_keys = ["arm"]
 
+    def get_action_joint_limits(self, action_keys):
+        # Generic protocol fixtures do not model SG2 physical joints.
+        return []
+
     def publish_action(self, action, action_keys) -> None:
         self.commands.append((np.asarray(action).copy(), list(action_keys)))
 
@@ -144,6 +148,38 @@ class FakeRequester:
 
 
 class ControlLoopSafetyTests(unittest.TestCase):
+    def test_robot_command_precedes_optional_viewer_publication(self):
+        events = []
+        robot = FakeRobot()
+        robot.publish_action = lambda *args: events.append("robot")
+        robot.publish_action_preview = lambda *args: events.append("preview")
+        loop = self._make_loop(FakeProcessor(actions=[np.array([.1, .2])]), robot)
+        loop._publish_to_robot = True
+        loop.tick()
+        self.assertEqual(events, ["robot", "preview"])
+
+    def test_overrun_waits_before_next_command_and_shutdown_interrupts_wait(self):
+        loop = ControlLoop(requester=object())
+        clock = [0.0]
+        tick_times = []
+        waits = []
+        class Stop:
+            def is_set(self):
+                return len(tick_times) >= 2
+            def wait(self, seconds):
+                waits.append(seconds)
+                clock[0] += seconds
+        loop._shutdown = Stop()
+        def tick():
+            tick_times.append(clock[0])
+            clock[0] += .025 if len(tick_times) == 1 else .001
+        loop.tick = tick
+        loop._tick_period = lambda: .01
+        with patch("main_runtime.control_loop.time.monotonic", side_effect=lambda: clock[0]):
+            loop.run()
+        self.assertAlmostEqual(tick_times[1], .035)
+        self.assertTrue(all(delay > 0 for delay in waits))
+
     def _make_loop(self, processor: FakeProcessor, robot: FakeRobot) -> ControlLoop:
         loop = ControlLoop(requester=object())
         loop._running = True
@@ -179,43 +215,78 @@ class ControlLoopSafetyTests(unittest.TestCase):
         np.testing.assert_allclose(robot.commands[0][0], action)
         np.testing.assert_allclose(robot.previews[0][0], action)
 
-    def test_initial_vla_inference_latches_right_gripper_at_point_95(self) -> None:
-        threshold_action = np.zeros(16, dtype=np.float64)
-        threshold_action[15] = 0.7
-        following_action = np.zeros(16, dtype=np.float64)
-        following_action[15] = 0.1
-        processor = FakeProcessor(actions=[threshold_action, following_action])
+    def test_sg2_gripper_threshold_is_per_command_for_both_hands(self) -> None:
+        # Exercise final preview/command routing, not only the helper.
+        values = [0.69, 0.7, 0.8, 0.95, 1.1, 0.1]
+        for mode in ("base", "rlt"):
+            for publish in (False, True):
+                with self.subTest(mode=mode, publish=publish):
+                    actions = [np.full(16, value) for value in values]
+                    originals = [a.copy() for a in actions]
+                    robot = FakeRobot()
+                    loop = self._make_loop(FakeProcessor(actions=actions), robot)
+                    loop._robot_type = "ffw_sg2_rev1"
+                    loop._action_keys = ["arm_left", "arm_right"]
+                    loop._publish_to_robot = publish
+                    loop._active_action_policy_mode = mode
+                    loop._active_rlt_robot_override = mode == "rlt"
+                    for _ in values:
+                        loop.tick()
+                    expected_grippers = [0.69, 0.9, 0.9, 0.9, 0.9, 0.1]
+                    for index in (7, 15):
+                        np.testing.assert_allclose(
+                            [p[0][index] for p in robot.previews], expected_grippers)
+                    for original, action, (preview, _) in zip(
+                        originals, actions, robot.previews
+                    ):
+                        np.testing.assert_array_equal(action, original)
+                        arm_indices = [i for i in range(16) if i not in (7, 15)]
+                        np.testing.assert_array_equal(preview[arm_indices], original[arm_indices])
+                    self.assertEqual(len(robot.commands), len(values) if publish else 0)
+                    for command, preview in zip(robot.commands, robot.previews):
+                        np.testing.assert_array_equal(command[0], preview[0])
+
+    def test_sg2_threshold_after_tt_rtc_interpolation_preserves_prefix(self) -> None:
+        processor = TTActionTimeline(source_hz=15.0, control_hz=100.0)
+        chunk = np.full((32, 16), 0.2)
+        chunk[:, 7] = np.linspace(0.6, 1.0, 32)
+        chunk[:, 15] = np.linspace(1.0, 0.6, 32)
+        processor.push_actions(chunk)
+        reference = TTActionTimeline(source_hz=15.0, control_hz=100.0)
+        reference.push_actions(chunk)
         robot = FakeRobot()
         loop = self._make_loop(processor, robot)
-        loop._publish_to_robot = True
+        loop._robot_type = "ffw_sg2_rev1"
+        loop._action_keys = ["arm_left", "arm_right"]
+        loop._action_request_mode = "tt_rtc"
+        for _ in range(150):
+            raw = reference.pop_action()
+            loop.tick()
+            expected = raw.copy()
+            for i in (7, 15):
+                if expected[i] >= 0.7:
+                    expected[i] = 0.9
+            np.testing.assert_array_equal(robot.previews[-1][0], expected)
+            np.testing.assert_array_equal(processor.peek_actions(), reference.peek_actions())
+        self.assertEqual(robot.commands, [])
 
-        loop.tick()
-        loop.tick()
-
-        self.assertTrue(loop._vla_right_gripper_hold_active)
-        np.testing.assert_allclose(
-            [command[0][15] for command in robot.commands],
-            [0.95, 0.95],
-        )
-        np.testing.assert_allclose(
-            [preview[0][15] for preview in robot.previews],
-            [0.95, 0.95],
-        )
-
-    def test_rlt_inference_does_not_force_right_gripper_to_point_95(self) -> None:
-        action = np.zeros(16, dtype=np.float64)
-        action[15] = 0.7
-        processor = FakeProcessor(actions=[action])
-        robot = FakeRobot()
-        loop = self._make_loop(processor, robot)
-        loop._publish_to_robot = True
-        loop._active_action_policy_mode = "rlt"
-        loop._active_rlt_robot_override = True
-
-        loop.tick()
-
-        self.assertFalse(loop._vla_right_gripper_hold_active)
-        self.assertEqual(robot.commands[0][0][15], 0.7)
+    def test_sg2_threshold_respects_selected_action_layout(self) -> None:
+        for keys, size, indices in (
+            (["arm_right"], 8, [7]),
+            (["head", "arm_right", "arm_left", "lift"], 19, [9, 17]),
+            (["mobile", "arm_left"], 11, [10]),
+        ):
+            loop = ControlLoop(requester=object())
+            loop._robot_type = "ffw_sg2_rev1"
+            loop._action_keys = keys
+            original = np.full(size, 0.8)
+            expected = original.copy()
+            expected[indices] = 0.9
+            np.testing.assert_array_equal(
+                loop._apply_gripper_command_threshold_locked(original), expected)
+        loop._robot_type = "other_robot"
+        np.testing.assert_array_equal(
+            loop._apply_gripper_command_threshold_locked(original), original)
 
     def test_rlt_trace_records_the_final_command_passed_to_robot(self) -> None:
         class Trace:
@@ -1068,12 +1139,11 @@ class ControlLoopSafetyTests(unittest.TestCase):
                         if loop._should_request_actions(loop._processor):
                             break
                         loop._processor.pop_action()
-                    # MLP-to-VLA is a one-shot restart. The committed MLP
-                    # chunk drains completely, then VLA starts with d=0.
+                    # The next VLA request conditions on the MLP commands
+                    # still committed to execution, never the raw reference.
                     loop._active_action_policy_mode = "rlt"
                     loop._pending_action_policy_mode = "base"
-                    while loop._processor.buffer_size:
-                        loop._processor.pop_action()
+                    expected_prefix = loop._processor.peek_actions().copy()
                     loop.tick()
                     self.assertIsNotNone(loop._request_thread)
                     loop._request_thread.join(timeout=2.0)
@@ -1081,9 +1151,12 @@ class ControlLoopSafetyTests(unittest.TestCase):
                     self.assertEqual(requester.calls[-1][1], "base")
                     sent = requester.keyword_calls[-1]
                     delay = sent["rtc_delay_steps"]
-                    self.assertEqual(delay, 0)
-                    self.assertEqual(sent["rtc_prefix_action_list"], [])
-                    self.assertEqual(len(loop._robot.handoff_requests), 1)
+                    self.assertEqual(delay, 6)
+                    np.testing.assert_array_equal(
+                        np.asarray(sent["rtc_prefix_action_list"]).reshape(delay, 16),
+                        expected_prefix,
+                    )
+                    self.assertEqual(len(loop._robot.handoff_requests), 0)
                     self.assertGreater(loop._processor.buffer_size, 0)
                     self.assertEqual(loop._active_action_policy_mode, "base")
                 finally:
@@ -1230,9 +1303,6 @@ class ControlLoopSafetyTests(unittest.TestCase):
                         break
                     threading.Event().wait(0.001)
 
-                if target_mode == "base":
-                    while processor.buffer_size:
-                        processor.pop_action()
                 loop.tick()
                 self.assertIsNotNone(loop._request_thread)
                 loop._request_thread.join(timeout=1.0)
@@ -1258,13 +1328,18 @@ class ControlLoopSafetyTests(unittest.TestCase):
                     self.assertEqual(len(robot.previews), 1)
                 else:
                     sent = requester.keyword_calls[-1]
-                    self.assertEqual(sent["rtc_delay_steps"], 0)
-                    self.assertEqual(sent["rtc_prefix_action_list"], [])
-                    self.assertEqual(len(robot.handoff_requests), 1)
-                    self.assertGreater(processor.buffer_size, 0)
+                    self.assertEqual(sent["rtc_delay_steps"], 6)
+                    np.testing.assert_array_equal(
+                        np.asarray(sent["rtc_prefix_action_list"]).reshape(6, 19),
+                        prefix,
+                    )
+                    self.assertEqual(len(robot.handoff_requests), 0)
+                    np.testing.assert_array_equal(
+                        processor.peek_actions(), response_chunk,
+                    )
                 self.assertEqual(robot.idles, [])
 
-    def test_tt_rtc_mlp_to_vla_holds_closed_right_gripper_at_point_95(
+    def test_tt_rtc_mlp_to_vla_preserves_model_gripper_values(
         self,
     ) -> None:
         prefix = np.zeros((6, 16), dtype=np.float64)
@@ -1291,8 +1366,7 @@ class ControlLoopSafetyTests(unittest.TestCase):
 
         self.assertTrue(committed, reason)
         np.testing.assert_allclose(processor.peek_actions()[:6, 15], 0.7)
-        np.testing.assert_allclose(processor.peek_actions()[6:, 15], 0.95)
-        self.assertTrue(loop._vla_right_gripper_hold_active)
+        np.testing.assert_allclose(processor.peek_actions()[6:, 15], 0.2)
 
         while processor.peek_actions().shape[0]:
             processor.pop_action()
@@ -1307,9 +1381,9 @@ class ControlLoopSafetyTests(unittest.TestCase):
         )
 
         self.assertTrue(committed, reason)
-        np.testing.assert_allclose(processor.peek_actions()[:, 15], 0.95)
+        np.testing.assert_allclose(processor.peek_actions()[:, 15], 0.1)
 
-    def test_tt_rtc_mlp_to_vla_does_not_hold_open_right_gripper(self) -> None:
+    def test_tt_rtc_mlp_to_vla_preserves_open_gripper_values(self) -> None:
         prefix = np.zeros((6, 16), dtype=np.float64)
         prefix[:, 15] = 0.69
         postfix = np.ones((10, 16), dtype=np.float64) * 0.2
@@ -1334,7 +1408,6 @@ class ControlLoopSafetyTests(unittest.TestCase):
 
         self.assertTrue(committed, reason)
         np.testing.assert_allclose(processor.peek_actions()[6:, 15], 0.2)
-        self.assertFalse(loop._vla_right_gripper_hold_active)
 
     def test_tt_rtc_repeated_dual_rate_refills_preserve_each_action(self) -> None:
         # Exercise both wire formats, startup, and route changes against the

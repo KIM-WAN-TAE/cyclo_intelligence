@@ -763,6 +763,12 @@ class RecordingService:
         operate on a half-started recording. Roll back everything we may have
         touched and let the caller return a failed START response.
         """
+        # A rejected START did not acquire this recording. It may belong to
+        # another live service instance; never stop its writers or remove its
+        # directory (notably on "Already recording").
+        if not rosbag_started:
+            return
+
         try:
             self._stop_episode_writers()
         except Exception as exc:  # pragma: no cover - defensive
@@ -774,7 +780,8 @@ class RecordingService:
                 self._rosbag.stop_and_delete_rosbag()
             except Exception as exc:  # noqa: BLE001
                 self._node.get_logger().warning(
-                    f'Failed-start rosbag cleanup raised: {exc!r}')
+                    f'Failed-start rosbag cleanup raised: {exc!r}; preserving episode files')
+                return
 
         if episode_dir.exists():
             try:

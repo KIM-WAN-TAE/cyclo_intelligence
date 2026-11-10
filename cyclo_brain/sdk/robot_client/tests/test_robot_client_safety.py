@@ -6,8 +6,10 @@ import importlib.util
 import sys
 import threading
 import time
+import tempfile
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -147,7 +149,203 @@ def _observation_client():
     return client
 
 
+class CameraSubscriptionTest(unittest.TestCase):
+    def test_camera_selection_preserves_joint_feedback(self):
+        config = {
+            "cameras": {
+                name: {"topic": f"/{name}", "msg_type": "sensor_msgs/msg/CompressedImage"}
+                for name in ("head", "wrist")
+            },
+            "joint_groups": {"arm": {"topic": "/joints", "msg_type": "sensor_msgs/msg/JointState"}},
+            "sensors": {},
+        }
+        for selection, expected in ((None, ["head", "wrist"]), ([], []), (["head"], ["head"])):
+            with self.subTest(selection=selection):
+                subscriptions = {}
+                def subscribe(topic, msg_type, callback):
+                    subscriptions[topic] = callback
+                    return types.SimpleNamespace(close=lambda: None)
+                with patch.object(robot_client_module, "_build_runtime_config", return_value=dict(config)), \
+                     patch.object(robot_client_module.robot_schema, "get_urdf_path", return_value=None, create=True), \
+                     patch.object(robot_client_module, "ROS2Subscriber", side_effect=subscribe):
+                    client = RobotClient("test", camera_names=selection)
+                try:
+                    self.assertEqual(client.camera_names, expected)
+                    self.assertEqual(set(subscriptions), {"/joints", *(f"/{name}" for name in expected)})
+                    subscriptions["/joints"](types.SimpleNamespace(
+                        name=["joint_1"], position=[0.25], velocity=[], effort=[]))
+                    np.testing.assert_array_equal(client.get_joint_positions("arm"), [0.25])
+                    self.assertEqual(client._all_ready(), not expected)
+                finally:
+                    client.close()
+
+    def test_unknown_camera_fails_before_subscribing(self):
+        with patch.object(robot_client_module, "ROS2Subscriber") as subscribe:
+            with self.assertRaisesRegex(ValueError, "Unknown camera names"):
+                RobotClient("test", camera_names=["missing"])
+            subscribe.assert_not_called()
+
+
+class DeferredImageDecodingTest(unittest.TestCase):
+    def setUp(self):
+        self.client = _observation_client()
+        self.client._config = {"cameras": {"head": {}}, "joint_groups": {}, "sensors": {}}
+        self.client._defer_image_decoding = True
+        self.client._compressed_images = {}
+        self.client._image_decode_lock = threading.Lock()
+        self.color_patch = patch.object(robot_client_module.cv2, "IMREAD_COLOR", 1, create=True)
+        self.color_patch.start()
+        self.addCleanup(self.color_patch.stop)
+
+    def receive(self, value, timestamp):
+        with patch.object(robot_client_module.time, "time", return_value=timestamp):
+            self.client._update_image("head", types.SimpleNamespace(data=bytes([value])))
+
+    def test_fresh_snapshot_decodes_once_and_keeps_next_frame_pending(self):
+        self.receive(1, 100.0)
+        def decode(data, _):
+            self.receive(2, 100.01)
+            return data.copy()
+        with patch.object(robot_client_module.time, "time", return_value=100.02), \
+             patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=decode) as decoder:
+            snapshot = self.client.get_fresh_observation(.5, camera_names=["head"], format="bgr")
+        np.testing.assert_array_equal(snapshot["images"]["head"], [1])
+        self.assertEqual(decoder.call_count, 1)
+        self.assertIn("head", self.client._compressed_images)
+        snapshot["images"]["head"][0] = 99
+        np.testing.assert_array_equal(self.client._images["head"], [1])
+
+    def test_fresh_snapshot_fails_on_stale_and_corrupt_frames(self):
+        self.receive(1, 99.0)
+        with patch.object(robot_client_module.time, "time", return_value=100.0), \
+             patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=lambda data, _: data.copy()):
+            with self.assertRaisesRegex(RuntimeError, "stale camera"):
+                self.client.get_fresh_observation(.5, format="bgr")
+        self.receive(0, 100.0)
+        with patch.object(robot_client_module.cv2, "imdecode", create=True, return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Failed to decode"):
+                self.client.get_fresh_observation(.5, format="bgr")
+
+    def test_rgb_conversion_does_not_hold_callback_lock(self):
+        self.receive(1, 100.0)
+        def convert(image, _):
+            self.assertTrue(self.client._lock.acquire(blocking=False))
+            self.client._lock.release()
+            return image.copy()
+        with patch.object(robot_client_module.time, "time", return_value=100.01), \
+             patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=lambda data, _: data.copy()), \
+             patch.object(robot_client_module.cv2, "COLOR_BGR2RGB", 1, create=True), \
+             patch.object(robot_client_module.cv2, "cvtColor", create=True, side_effect=convert):
+            self.client.get_fresh_observation(.5)
+
+    def test_only_latest_frame_is_decoded_and_freshness_uses_receive_time(self):
+        with patch.object(robot_client_module.cv2, "imdecode", create=True,
+                          side_effect=lambda data, _: data.copy()) as decode:
+            self.receive(1, 10.0)
+            self.receive(2, 11.0)
+            decode.assert_not_called()
+            np.testing.assert_array_equal(self.client.get_image("head"), [2])
+            self.client.validate_observation_freshness(.5, now_s=11.1)
+            with self.assertRaisesRegex(RuntimeError, "stale camera"):
+                self.client.validate_observation_freshness(.5, now_s=12.0)
+            self.assertEqual(decode.call_count, 1)
+
+    def test_freshness_uses_time_after_callbacks_during_image_decode(self):
+        self.client._config["joint_groups"] = {"arm": {}}
+        self.client._config["sensors"] = {"odom": {}}
+        clock = [100.0]
+
+        def decode_with_sensor_updates(data, _):
+            # Reproduce the reported 8ms update while JPEG decoding releases
+            # the GIL. These are fresh observations, not future observations.
+            with self.client._lock:
+                self.client._joint_positions["arm"] = np.zeros(2)
+                self.client._joint_timestamps["arm"] = 100.008
+                self.client._sensors["odom"] = {}
+                self.client._sensor_timestamps["odom"] = 100.008
+            clock[0] = 100.010
+            return data.copy()
+
+        self.receive(1, 99.9)
+        with patch.object(robot_client_module.time, "time", side_effect=lambda: clock[0]), \
+             patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=decode_with_sensor_updates):
+            self.client.validate_observation_freshness(.5)
+        # Explicit reference times still detect truly future samples.
+        with self.assertRaisesRegex(RuntimeError, "future timestamp for joint:arm"):
+            self.client.validate_observation_freshness(.5, now_s=100.0)
+
+    def test_decode_time_is_included_in_camera_age(self):
+        self.receive(1, 99.6)
+        clock = [100.0]
+        def slow_decode(data, _):
+            clock[0] = 100.2
+            return data.copy()
+        with patch.object(robot_client_module.time, "time", side_effect=lambda: clock[0]), \
+             patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=slow_decode):
+            with self.assertRaisesRegex(RuntimeError, "stale camera:head"):
+                self.client.validate_observation_freshness(.5)
+
+    def test_corrupt_latest_frame_cannot_reuse_old_decoded_image(self):
+        with patch.object(robot_client_module.cv2, "imdecode", create=True, return_value=np.array([1])):
+            self.receive(1, 10.0)
+            self.client.get_image("head")
+        with patch.object(robot_client_module.cv2, "imdecode", create=True, return_value=None):
+            self.receive(0, 11.0)
+            with self.assertRaisesRegex(RuntimeError, "Failed to decode"):
+                self.client.validate_observation_freshness(.5, now_s=11.1)
+        self.assertIsNone(self.client.get_image("head"))
+        with self.assertRaisesRegex(RuntimeError, "missing camera"):
+            self.client.validate_observation_freshness(.5, now_s=11.1)
+
+    def test_observation_read_decodes_only_selected_policy_cameras(self):
+        self.receive(1, 10.0)
+        self.client._update_image("unused", types.SimpleNamespace(data=b"invalid"))
+        with patch.object(robot_client_module.cv2, "imdecode", create=True,
+                          side_effect=lambda data, _: data.copy()) as decode:
+            result = self.client.get_images(camera_names=["head"])
+        self.assertEqual(set(result), {"head"})
+        np.testing.assert_array_equal(result["head"], [1])
+        self.assertEqual(decode.call_count, 1)
+        self.assertIn("unused", self.client._compressed_images)
+
+    def test_new_frame_during_decode_keeps_snapshot_timestamp_and_is_not_lost(self):
+        self.receive(1, 10.0)
+        def decode_with_arrival(data, _):
+            self.receive(2, 11.0)
+            return data.copy()
+        with patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=decode_with_arrival):
+            np.testing.assert_array_equal(self.client.get_image("head"), [1])
+        self.assertEqual(self.client._image_timestamps["head"], 10.0)
+        with patch.object(robot_client_module.cv2, "imdecode", create=True, side_effect=lambda data, _: data.copy()):
+            np.testing.assert_array_equal(self.client.get_image("head"), [2])
+        self.assertEqual(self.client._image_timestamps["head"], 11.0)
+
+
 class PublishActionSafetyTest(unittest.TestCase):
+    def test_smoothing_feedback_is_fresh_ordered_and_never_published(self):
+        client = _command_client()
+        client._joint_positions_by_name = {'joint_1': .25, 'joint_2': -.5}
+        np.testing.assert_array_equal(
+            client.get_current_action_positions(['mobile', 'arm']), [0, 0, 0, .25, -.5])
+        client._joint_position_timestamps_by_name['joint_1'] -= 10
+        with self.assertRaisesRegex(RuntimeError, 'stale'):
+            client.get_current_action_positions(['arm'])
+        self.assertEqual(client._published, [])
+
+    def test_smoothing_limits_follow_urdf_and_selected_action_order(self):
+        client = _command_client()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'robot.urdf'
+            path.write_text('<robot><joint name="joint_1"><limit lower="-1" upper="2" velocity="3"/></joint>'
+                            '<joint name="joint_2"><limit lower="-2" upper="1" velocity="4"/></joint></robot>')
+            client._urdf_path = str(path)
+            result = client.get_action_joint_limits(['arm', 'mobile'])
+            self.assertEqual(len(result), 5)
+            self.assertEqual(result[0], dict(name='joint_1', lower=-1, upper=2, velocity=3))
+            self.assertEqual(result[1]['name'], 'joint_2')
+            self.assertEqual(result[2]['name'], '')
+        self.assertEqual(client._published, [])
+
     def test_policy_handoff_ramp_starts_at_feedback_and_respects_velocity(self):
         client = _command_client()
         client._joint_positions_by_name = {

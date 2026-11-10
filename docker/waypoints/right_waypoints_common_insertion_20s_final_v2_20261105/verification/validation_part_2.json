@@ -1,0 +1,122 @@
+{
+  "passed": true,
+  "reports": [
+    {
+      "file": "right_common_insertion_03_20s.json",
+      "passed": true,
+      "total_s": 19.999999999333333,
+      "waypoint_count": 493,
+      "samples": 2014,
+      "max_command_step_rad": 0.0313858367627223,
+      "peak_velocity_radps": [
+        1.3486890526535797,
+        1.328153536306007,
+        1.0626059243402768,
+        1.5787830053834222,
+        2.480005559666814,
+        2.2760602656031232,
+        1.942529584255467,
+        3.1385836762728547
+      ],
+      "max_vertical_xy_error_mm": 0.0016737070450284996,
+      "max_vertical_orientation_error_deg": 0.00016527380450059628,
+      "stored_vertical_xy_error_mm": 0.0,
+      "pregrasp_exact": true,
+      "return_exact": true,
+      "insertion_depth_mm": 20.0,
+      "all_waypoint_targets_verified": true,
+      "dwell_preserved": true,
+      "common_vertical_joint_trajectory_and_relative_time_verified": true,
+      "common_planned_range_1based": [
+        221,
+        274
+      ],
+      "baseline_straight_checks": [],
+      "isolated_ros_domain": 222,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "physical_robot_executed": false,
+      "collision_check_performed": false,
+      "output_sha256": "5a93f587149d5f0e9f576f40762f35c47daecb8b5cbf8bbdc1693c9b07da402a"
+    },
+    {
+      "file": "right_common_insertion_06_20s.json",
+      "passed": true,
+      "total_s": 19.999999999333333,
+      "waypoint_count": 493,
+      "samples": 2014,
+      "max_command_step_rad": 0.0313858367627223,
+      "peak_velocity_radps": [
+        1.3486890526535797,
+        1.328153536306007,
+        1.0626059243402768,
+        1.5787830053834222,
+        2.480005559666814,
+        2.2760602656031232,
+        1.942529584255467,
+        3.1385836762728547
+      ],
+      "max_vertical_xy_error_mm": 0.0016737070450284996,
+      "max_vertical_orientation_error_deg": 0.00016527380450059628,
+      "stored_vertical_xy_error_mm": 0.0,
+      "pregrasp_exact": true,
+      "return_exact": true,
+      "insertion_depth_mm": 20.0,
+      "all_waypoint_targets_verified": true,
+      "dwell_preserved": true,
+      "common_vertical_joint_trajectory_and_relative_time_verified": true,
+      "common_planned_range_1based": [
+        221,
+        274
+      ],
+      "baseline_straight_checks": [],
+      "isolated_ros_domain": 222,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "physical_robot_executed": false,
+      "collision_check_performed": false,
+      "output_sha256": "dc06f936cf833521135e3ee88f957a08c4481a0aa8c50dc2e41971ba673c1280"
+    },
+    {
+      "file": "right_common_insertion_09_20s.json",
+      "passed": true,
+      "total_s": 19.999999999333333,
+      "waypoint_count": 493,
+      "samples": 2014,
+      "max_command_step_rad": 0.0313858367627223,
+      "peak_velocity_radps": [
+        1.3486890526535797,
+        1.328153536306007,
+        1.0626059243402768,
+        1.5787830053834222,
+        2.480005559666814,
+        2.2760602656031232,
+        1.942529584255467,
+        3.1385836762728547
+      ],
+      "max_vertical_xy_error_mm": 0.0016737070450284996,
+      "max_vertical_orientation_error_deg": 0.00016527380450059628,
+      "stored_vertical_xy_error_mm": 0.0,
+      "pregrasp_exact": true,
+      "return_exact": true,
+      "insertion_depth_mm": 20.0,
+      "all_waypoint_targets_verified": true,
+      "dwell_preserved": true,
+      "common_vertical_joint_trajectory_and_relative_time_verified": true,
+      "common_planned_range_1based": [
+        221,
+        274
+      ],
+      "baseline_straight_checks": [],
+      "isolated_ros_domain": 222,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "physical_robot_executed": false,
+      "collision_check_performed": false,
+      "output_sha256": "b5bfdd2c404292559a01e1729a147787d8ddbd69afb430e2513ed806f1c98c72"
+    }
+  ]
+}

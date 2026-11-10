@@ -790,7 +790,66 @@ export default function InferenceControlPanel({
 
   return (
     <>
-      {isOfflineRLCombined ? (
+      {!isOfflineRL ? (
+      <div className={classBody}>
+        <span className="text-lg font-semibold text-gray-500 whitespace-nowrap px-1 shrink-0">Inference</span>
+        <div className="w-px h-2/3 bg-gray-300 shrink-0"></div>
+        {controlButtons.map(({ label, icon: Icon, color, enabled, handler, description, shortcut }) => {
+          const isDisabled = !enabled;
+          return (
+            <Tooltip
+              key={label}
+              position="bottom"
+              content={
+                <div className="text-center">
+                  <div className="font-semibold">{description}</div>
+                  {!isDisabled && (
+                    <div className="text-sm mt-1 text-gray-300">
+                      <span className="font-mono bg-gray-700 px-1 rounded">{shortcut}</span>
+                    </div>
+                  )}
+                </div>
+              }
+              disabled={false}
+              className="relative h-full shrink-0"
+            >
+              <button
+                className={classBtn(label, isDisabled)}
+                onClick={() => !isDisabled && handler()}
+                onMouseEnter={() => !isDisabled && setHovered(label)}
+                onMouseLeave={() => { setHovered(null); setPressed(null); }}
+                onMouseDown={() => !isDisabled && setPressed(label)}
+                onMouseUp={() => setPressed(null)}
+                disabled={isDisabled}
+                aria-label={description}
+              >
+                <Icon
+                  style={{ fontSize: '1.1rem' }}
+                  color={isDisabled ? '#9ca3af' : color}
+                />
+                {label}
+              </button>
+            </Tooltip>
+          );
+        })}
+
+        {(guideMessage || showGuideSpinner) && (
+          <>
+            <div className="w-px h-2/3 bg-gray-400 shrink-0"></div>
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="text-gray-600 font-semibold text-lg whitespace-nowrap">
+                {guideMessage}
+              </span>
+              {showGuideSpinner && (
+                <span className="font-mono text-blue-500 text-sm">
+                  {spinnerFrames[spinnerIndex]}
+                </span>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+      ) : isOfflineRLCombined ? (
         <InferenceRecordingControls
           variant="workspace"
           inferenceActions={controlButtons.map(renderControlButton)}
@@ -863,7 +922,7 @@ export default function InferenceControlPanel({
         </div>
       )}
 
-      {showActionPolicySwitcher && (
+      {isOfflineRL && showActionPolicySwitcher && (
         <div
           className={clsx(
             'mt-2 flex items-center gap-2 rounded-xl border px-2 py-2',

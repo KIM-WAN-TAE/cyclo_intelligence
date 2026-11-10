@@ -85,6 +85,67 @@ class TTActorReplayTests(unittest.TestCase):
             self.assertTrue(loaded.actor_only)
             self.assertEqual(loaded.metadata['prefix_length'],6)
 
+    def test_prepare_cli_publishes_terminal_hold_replay_and_reuses_original_features(self):
+        from runtime import rlt_stage2_replay_cli as cli
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = _run(root, action_dim=16).learner.spec
+            source = Source(root / 'dataset')
+            extractor = Extractor()
+            labels = {(0, i): 'human' for i in range(source.length)}
+            features = dict(z_rl=torch.ones(8), proprio=torch.ones(16),
+                            reference_actions=torch.zeros(10, 16))
+            legacy = source.root / 'rlt' / rtc.CACHE_SUBDIR / 'replay_cache'
+            checkpoint = root / 'model'
+            checkpoint.mkdir()
+            encoder = root / 'encoder.pt'
+            encoder.write_bytes(b'encoder')
+            args = cli.build_parser().parse_args([
+                '--dataset-root', str(source.root), '--groot-checkpoint', str(checkpoint),
+                '--rl-token-encoder', str(encoder), '--job-id', 'test-actor',
+                '--replay-mode', 'tt_rtc_actor', '--device', 'cpu',
+            ])
+            modules = {
+                'gr00t.data.embodiment_tags': SimpleNamespace(
+                    EmbodimentTag=SimpleNamespace(NEW_EMBODIMENT='test')),
+                'gr00t.policy.gr00t_policy': SimpleNamespace(Gr00tPolicy=lambda **kwargs: object()),
+            }
+            with patch('runtime.rlt_data_validation._recorded_sources', return_value=(set(), labels)), \
+                    patch.object(rtc, 'extract_tt_rtc', return_value=features) as extract:
+                rtc.materialize_tt_rtc_actor_replay(
+                    [source], extractor=extractor, spec=spec, output_root=legacy)
+                self.assertEqual(extract.call_count, 3)
+                with patch.dict(sys.modules, modules), \
+                        patch.object(cli, 'build_groot_rlt_provenance'), \
+                        patch.object(cli, 'load_frozen_rl_token_encoder', return_value=SimpleNamespace(representation_contract={})), \
+                        patch.object(cli, 'validate_stage1_encoder_provenance'), \
+                        patch.object(cli, '_spec_from_encoder', return_value=spec), \
+                        patch.object(cli, 'GR00TRLTStage2Extractor', return_value=extractor), \
+                        patch.object(cli, 'open_rlt_stage2_source', return_value=source), \
+                        patch.object(rtc, 'configure_tt_rtc_policy'), \
+                        patch.object(cli.torch.cuda, 'is_available', return_value=False), \
+                        patch.object(cli, 'json_line') as event:
+                    self.assertEqual(cli.run(args), 0)
+                    target = source.root / 'rlt' / rtc.HOLD_CACHE_SUBDIR / 'replay_cache'
+                    self.assertEqual(event.call_args.args[0]['replay_paths'], [str(target)])
+                    replay = RLTStage2FeatureReplay.load(target)
+                    self.assertEqual(len(replay), source.length)
+                    self.assertEqual(replay.metadata['terminal_hold_policy'], rtc.TERMINAL_HOLD_POLICY)
+                    self.assertEqual(replay.metadata['feature_cache_hits'], 3)
+                    self.assertEqual(replay.metadata['synthetic_hold_count'], 15)
+                    self.assertEqual(extract.call_count, 18)
+                    self.assertEqual(len(RLTStage2FeatureReplay.load(legacy)), 3)
+                    with patch('runtime.rlt_data_validation.open_rlt_stage2_source', return_value=source):
+                        loaded = load_saved_replay(
+                            [source.root], spec=spec, output_root=root / 'loaded_hold',
+                            training_phase='actor_warmup')
+                    self.assertEqual(len(loaded), 18)
+                    self.assertEqual(loaded.metadata['terminal_hold_policy'], rtc.TERMINAL_HOLD_POLICY)
+                    self.assertEqual(loaded.metadata['synthetic_hold_count'], 15)
+                    # Repeating preparation must reuse the published result.
+                    self.assertEqual(cli.run(args), 0)
+                    self.assertEqual(extract.call_count, 18)
+
     def test_downsampled_frames_keep_original_action_source_alignment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);run=_run(root,action_dim=16)

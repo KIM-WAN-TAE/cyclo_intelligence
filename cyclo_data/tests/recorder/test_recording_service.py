@@ -795,3 +795,27 @@ def test_inference_set_task_info_refreshes_existing_manager_and_status():
     assert result.message == "inference task_info updated"
     assert updates == [request.task_info]
     assert published == [True]
+
+
+def test_rejected_start_preserves_other_recorders_files_and_writers(tmp_path):
+    service, _ = _service_with_logger()
+    episode_dir = tmp_path / 'active_episode'
+    episode_dir.mkdir()
+    bag = episode_dir / '0_0.mcap'
+    bag.write_bytes(b'existing recording')
+    service._stop_episode_writers = lambda: (_ for _ in ()).throw(AssertionError('not owned'))
+    service._rosbag = SimpleNamespace(stop_and_delete_rosbag=lambda: (_ for _ in ()).throw(AssertionError('not owned')))
+    service._cleanup_failed_start(episode_dir=episode_dir, data_manager=None, rosbag_started=False)
+    assert bag.read_bytes() == b'existing recording'
+
+
+def test_failed_stop_preserves_episode_files(tmp_path):
+    service, _ = _service_with_logger()
+    episode_dir = tmp_path / 'active_episode'
+    episode_dir.mkdir()
+    bag = episode_dir / '0_0.mcap'
+    bag.write_bytes(b'writer still open')
+    service._stop_episode_writers = lambda: None
+    service._rosbag = SimpleNamespace(stop_and_delete_rosbag=lambda: (_ for _ in ()).throw(RuntimeError('stop timeout')))
+    service._cleanup_failed_start(episode_dir=episode_dir, data_manager=None, rosbag_started=True)
+    assert bag.read_bytes() == b'writer still open'

@@ -6,48 +6,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  MdAccountTree,
   MdArrowBack,
   MdArrowForward,
   MdCheckCircle,
-  MdDataObject,
   MdInfoOutline,
   MdModelTraining,
-  MdOutlineDataset,
-  MdPlayArrow,
 } from 'react-icons/md';
 
 const GUIDE_TABS = [
-  {
-    id: 'quick-start',
-    label: 'Quick Start',
-    detail: 'End-to-end workflow',
-    icon: MdPlayArrow,
-  },
-  {
-    id: 'act',
-    label: 'ACT',
-    detail: 'IL · Critic · TD3',
-    icon: MdAccountTree,
-  },
-  {
-    id: 'diffusion',
-    label: 'Diffusion Policy',
-    detail: 'IL · Critic · Flow-SDE PPO',
-    icon: MdDataObject,
-  },
-  {
-    id: 'groot',
-    label: 'GR00T',
-    detail: 'RLT integration',
-    icon: MdModelTraining,
-  },
-  {
-    id: 'pi05',
-    label: 'Pi0.5',
-    detail: 'Architecture preview',
-    icon: MdOutlineDataset,
-  },
+  { id: 'groot', label: 'GR00T', detail: 'RL Token · RLT training', icon: MdModelTraining },
 ];
 
 const STATUS_STYLES = {
@@ -249,7 +216,7 @@ const MODEL_GUIDES = {
     steps: [
       'Select GR00T N1.7 and a compatible base policy path in Inference Settings.',
       'Select checked LeRobot v2.1 or v3.0 Data Epochs. The supervisor converts v2.1 into a cached v3-compatible training copy before starting any training workflow.',
-      'Choose IL → RL Token Training to create the Stage 1 encoder bound to the selected frozen GR00T checkpoint.',
+      'Choose RL Token Training to create the Stage 1 encoder bound to the selected frozen GR00T checkpoint.',
       'Choose RL → RLT. The first round starts New from the compatible Stage 1 encoder; later rounds Resume automatically from the current Inference bundle.',
       'After Stage 2 completes, deploy the candidate bundle and switch between VLA Action and RLT Action through the runtime action router.',
     ],
@@ -264,7 +231,7 @@ const MODEL_GUIDES = {
       'New Stage 2 requires a completed Stage 1 run manifest from the exact same GR00T checkpoint; legacy standalone encoder files are rejected.',
       'Completed Stage 2 bundles remain training-only until simulation and real-robot deployment qualification are recorded.',
       'RLinf GR00T PPO and Cyclo RLT are different algorithms and runtime contracts.',
-      'A GR00T-only RLT bundle is not automatically compatible with Pi0.5 or another base checkpoint.',
+      'An RLT bundle must match its frozen GR00T base checkpoint.',
     ],
     reference: {
       label: 'Physical Intelligence: Precise Manipulation with Efficient Online RL',
@@ -602,7 +569,7 @@ function ModelGuidePanel({ guide }) {
 }
 
 export default function OfflineRLTrainingGuideModal({ open, onBack }) {
-  const [activeTab, setActiveTab] = useState('quick-start');
+  const [activeTab, setActiveTab] = useState('groot');
   const backButtonRef = useRef(null);
   const dialogRef = useRef(null);
   const tabRefs = useRef([]);
@@ -610,7 +577,7 @@ export default function OfflineRLTrainingGuideModal({ open, onBack }) {
 
   useEffect(() => {
     if (!open) return undefined;
-    setActiveTab('quick-start');
+    setActiveTab('groot');
     previouslyFocusedRef.current = document.activeElement;
     backButtonRef.current?.focus();
     const previousOverflow = document.body.style.overflow;

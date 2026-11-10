@@ -7,8 +7,8 @@
 
 """Supervisor routes for GR00T RLT Stage 2 actor-critic training.
 
-Stage 2 always publishes a new, self-contained bundle.  ``new`` initializes
-the Action MLP and critics from a frozen GR00T checkpoint plus a completed
+Stage 2 trains in an immutable hidden run and publishes one named bundle per
+phase. ``new`` initializes the Action MLP and critics from a frozen GR00T checkpoint plus a completed
 Stage-1 RL-token encoder.  ``resume`` restores all trainable state from a
 completed Stage-2 bundle, but still writes the next round to a new directory.
 The input datasets and bundles are consequently never modified in place.
@@ -20,11 +20,12 @@ lines for progress and its terminal artifact paths.
 
 from __future__ import annotations
 
-import hashlib
+import ctypes
 import json
 import os
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import threading
@@ -32,7 +33,6 @@ import uuid
 import importlib.util
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -46,8 +46,9 @@ except ModuleNotFoundError:  # Direct file loading in focused unit tests.
 
 
 RLT_STAGE2_DATASET_ROOTS = (Path("/workspace/lerobot"),)
+# Match Stage 1 and inference: downloaded models may use owner/model folders.
 RLT_STAGE2_GROOT_ROOTS = (
-    Path("/workspace/model/groot"),
+    Path("/workspace/model"),
     Path("/workspace/checkpoint"),
 )
 RLT_STAGE2_ENCODER_ROOTS = (Path("/workspace/checkpoint/rlt/stage1"),)
@@ -103,13 +104,10 @@ _STAGE2_OUTPUT_PATTERN = re.compile(
     r"rlt_stage2_(?:actor_warmup|critic_warmup|rl_training)_weights__)?"
     r"steps_([0-9]+)_([0-9a-f]{12})(?:_(?:KST_)?([0-9]{14}))?"
 )
-_KST = timezone(timedelta(hours=9), name="KST")
-_DATASET_LABEL_MAX_LENGTH = 96
-_STAGE2_WEIGHT_LABELS = {
-    "actor_warmup": "actor_warmup",
-    "critic_warmup": "critic_warmup",
-    "rl": "rl_training",
+_STAGE2_PHASE_FOLDERS = {
+    "actor_warmup": "actor", "critic_warmup": "critic", "rl": "rl_training",
 }
+_PUBLICATION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _STAGE2_REFERENCE_ACTION_PROFILES = frozenset({(16, 19), (32, 16)})
 _STAGE2_SPEC_FIELDS_V1 = {
     "reference_contract_fingerprint",
@@ -176,6 +174,13 @@ class RLTStage2StartRequest(BaseModel):
 
 class RLTStage2StopRequest(BaseModel):
     job_id: str = Field(min_length=1, max_length=64)
+
+
+class RLTStage2PublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bundle_path: str = Field(min_length=1)
+    name: str = Field(default="latest", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    previous_bundle_path: str = ""
 
 
 class RLTStage2IterativeStartRequest(BaseModel):
@@ -653,6 +658,12 @@ def _saved_dataset_replay(dataset, phase):
 
 
 def _resolve_resume_bundle(raw_path: str) -> Path:
+    requested = Path(raw_path)
+    # Old saved UI selections remain resolvable after the one-time migration.
+    if (requested.parent == RLT_STAGE2_OUTPUT_ROOT
+        and _STAGE2_OUTPUT_PATTERN.fullmatch(requested.name)
+        and not requested.exists()):
+        raw_path = str(RLT_STAGE2_OUTPUT_ROOT / ".legacy" / requested.name)
     bundle = _resolve_existing_path(
         raw_path,
         roots=RLT_STAGE2_BUNDLE_ROOTS,
@@ -768,38 +779,6 @@ def _iterative_dataset_paths(
     return [str(path) for path in (*parent_datasets, *new_datasets)]
 
 
-def _kst_run_timestamp() -> str:
-    """Return a filesystem-safe timestamp in Korea Standard Time."""
-    return datetime.now(_KST).strftime("%Y%m%d%H%M%S")
-
-
-def _dataset_path_label(datasets: list[Path]) -> str:
-    """Encode the selected dataset paths into one bounded path component."""
-    labels: list[str] = []
-    for dataset in datasets:
-        relative = None
-        for root in RLT_STAGE2_DATASET_ROOTS:
-            try:
-                relative = dataset.relative_to(root.resolve(strict=False))
-                break
-            except (OSError, ValueError):
-                continue
-        parts = (relative or Path(dataset.name)).parts
-        raw_label = "--".join(parts)
-        label = re.sub(r"[^A-Za-z0-9._~-]+", "-", raw_label).strip("-._~")
-        labels.append(label or "dataset")
-
-    combined = "+".join(labels)
-    if len(combined) <= _DATASET_LABEL_MAX_LENGTH:
-        return combined
-    fingerprint = hashlib.sha256(
-        "\0".join(str(path) for path in datasets).encode("utf-8")
-    ).hexdigest()[:8]
-    suffix = f"--set-{len(datasets)}-{fingerprint}"
-    prefix = combined[: _DATASET_LABEL_MAX_LENGTH - len(suffix)].rstrip("-._+~")
-    return prefix + suffix
-
-
 def _output_path(
     job_id: str,
     steps: int,
@@ -814,14 +793,16 @@ def _output_path(
         raise HTTPException(500, "RLT Stage 2 output root is unavailable") from exc
     if root.is_symlink() or _has_symlink_component(root, root):
         raise HTTPException(500, "RLT Stage 2 output root must not be a symlink")
-    weight_label = _STAGE2_WEIGHT_LABELS.get(training_phase)
-    if weight_label is None:
+    if training_phase not in _STAGE2_PHASE_FOLDERS:
         raise HTTPException(400, "RLT Stage 2 training phase is invalid")
-    dataset_label = _dataset_path_label(datasets)
-    output = root / (
-        f"data-{dataset_label}__rlt_stage2_{weight_label}_weights__"
-        f"steps_{steps:07d}_{job_id[:12]}_KST_{_kst_run_timestamp()}"
-    )
+    # Work in an immutable, hidden run directory. Only verified results become
+    # visible in the picker, so failed/restarted jobs cannot replace a good model.
+    phase_root = root / _STAGE2_PHASE_FOLDERS[training_phase]
+    runs = phase_root / ".runs"
+    if _has_symlink_component(root, runs):
+        raise HTTPException(400, "RLT output directories must not be symlinks")
+    runs.mkdir(parents=True, exist_ok=True)
+    output = runs / f"steps_{steps:07d}_{job_id[:12]}"
     if output.exists() or output.is_symlink():
         raise HTTPException(409, f"RLT Stage 2 output already exists: {output}")
     try:
@@ -829,6 +810,130 @@ def _output_path(
     except (OSError, ValueError) as exc:
         raise HTTPException(500, "RLT Stage 2 output escapes its checkpoint root") from exc
     return output
+
+
+def _phase_directory(bundle: Path) -> Path:
+    manifest = _read_json(bundle / "manifest.json", label="RLT Stage 2 manifest")
+    phase = (manifest.get("phase_state") or {}).get("training_phase")
+    folder = _STAGE2_PHASE_FOLDERS.get(phase)
+    if folder is None:
+        raise HTTPException(400, "Bundle has no supported training phase")
+    root = RLT_STAGE2_OUTPUT_ROOT
+    destination = root / folder
+    if _has_symlink_component(root, destination):
+        raise HTTPException(400, "RLT phase directory must not be a symlink")
+    destination.mkdir(parents=True, exist_ok=True)
+    return destination
+
+
+def _snapshot_stage2_bundle(bundle: Path) -> Path:
+    if bundle.parent.name in {".runs", ".history"}:
+        return bundle
+    history = _phase_directory(bundle) / ".history"
+    if _has_symlink_component(RLT_STAGE2_OUTPUT_ROOT, history):
+        raise HTTPException(400, "RLT history directory must not be a symlink")
+    history.mkdir(exist_ok=True)
+    snapshot = history / uuid.uuid4().hex
+    shutil.copytree(bundle, snapshot, symlinks=True)
+    _resolve_resume_bundle(str(snapshot))
+    return snapshot
+
+
+def _exchange_directories(left: Path, right: Path) -> None:
+    """Linux atomic directory exchange: readers never see a missing latest."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _publish_stage2_bundle(bundle: Path, name: str | None = None) -> Path:
+    """Keep one named, verified selection per phase; retain hidden rollback data."""
+    bundle = _resolve_resume_bundle(str(bundle))
+    phase_root = _phase_directory(bundle)
+    index = phase_root / ".publication.json"
+    previous_name = ""
+    if index.exists():
+        previous_name = str(_read_json(index, label="RLT publication").get("name", ""))
+        if not _PUBLICATION_NAME.fullmatch(previous_name):
+            raise HTTPException(400, "Invalid saved RLT deployment name")
+    name = name if name is not None else (previous_name or "latest")
+    if not _PUBLICATION_NAME.fullmatch(name):
+        raise HTTPException(400, "Use 1–64 letters, numbers, underscores or hyphens for the deployment name")
+    destination = phase_root / name
+    if _has_symlink_component(RLT_STAGE2_OUTPUT_ROOT, destination):
+        raise HTTPException(400, "RLT deployment must not be a symlink")
+    if destination.exists():
+        existing = _resolve_resume_bundle(str(destination))
+        if _phase_directory(existing) != phase_root:
+            raise HTTPException(409, "Deployment name belongs to a different training phase")
+    if bundle != destination:
+        staging = phase_root / f".publish-{uuid.uuid4().hex}"
+        try:
+            shutil.copytree(bundle, staging, symlinks=True)
+            _resolve_resume_bundle(str(staging))
+            if destination.exists():
+                _exchange_directories(staging, destination)
+            else:
+                staging.rename(destination)
+        finally:
+            # After exchange this is the previous published copy; immutable runs
+            # and explicit Discard snapshots retain its original weights.
+            if staging.exists():
+                shutil.rmtree(staging)
+    temporary_index = phase_root / f".publication-{uuid.uuid4().hex}.json"
+    temporary_index.write_text(json.dumps({"name": name, "source": str(bundle)}), encoding="utf-8")
+    os.replace(temporary_index, index)
+    if previous_name and previous_name != name:
+        previous = phase_root / previous_name
+        if previous.exists():
+            history = phase_root / ".history"
+            if _has_symlink_component(RLT_STAGE2_OUTPUT_ROOT, history):
+                raise HTTPException(400, "RLT history directory must not be a symlink")
+            history.mkdir(exist_ok=True)
+            previous.rename(history / uuid.uuid4().hex)
+    return destination
+
+
+def migrate_legacy_stage2_layout() -> dict[str, str]:
+    """One-time, non-destructive migration of pre-layout run directories."""
+    root = RLT_STAGE2_OUTPUT_ROOT
+    if root.is_symlink() or not root.is_dir():
+        raise HTTPException(400, "RLT output root is missing or unsafe")
+    legacy = root / ".legacy"
+    if _has_symlink_component(root, legacy):
+        raise HTTPException(400, "RLT legacy directory must not be a symlink")
+    candidates = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()
+                  and _STAGE2_OUTPUT_PATTERN.fullmatch(p.name)]
+    newest = {}
+    for path in candidates:
+        try:
+            bundle = _resolve_resume_bundle(str(path))
+            phase = _phase_directory(bundle).name
+            mtime = (bundle / "manifest.json").stat().st_mtime_ns
+            if phase not in newest or mtime > newest[phase][0]:
+                newest[phase] = (mtime, bundle)
+        except HTTPException:
+            continue  # Partial/failed runs are archived, never offered for selection.
+    for folder in _STAGE2_PHASE_FOLDERS.values():
+        phase_root = root / folder
+        if _has_symlink_component(root, phase_root):
+            raise HTTPException(400, "RLT phase directory must not be a symlink")
+        phase_root.mkdir(exist_ok=True)
+        if folder in newest and not (phase_root / ".publication.json").exists():
+            _publish_stage2_bundle(newest[folder][1])
+    legacy.mkdir(exist_ok=True)
+    moved = {}
+    for path in candidates:
+        archived = legacy / path.name
+        if archived.exists():
+            raise HTTPException(409, f"Legacy archive already exists: {archived}")
+        path.rename(archived)
+        moved[str(path)] = str(archived)
+    return moved
 
 
 def _prepare_output(output: Path) -> None:
@@ -846,14 +951,19 @@ def _completed_stage2_status(bundle: Path) -> RLTStage2Status:
     root = RLT_STAGE2_OUTPUT_ROOT.resolve(strict=True)
     relative = resolved_bundle.relative_to(root)
     match = _STAGE2_OUTPUT_PATTERN.fullmatch(resolved_bundle.name)
-    if len(relative.parts) != 1 or match is None:
+    is_managed = (
+        len(relative.parts) in (2, 3)
+        and relative.parts[0] in _STAGE2_PHASE_FOLDERS.values()
+        and (len(relative.parts) == 2 or relative.parts[1] in {".runs", ".history"})
+    )
+    if not is_managed and (len(relative.parts) != 1 or match is None):
         raise HTTPException(400, "RLT Stage 2 output name is invalid")
     manifest_path = resolved_bundle / "manifest.json"
     manifest = _read_json(manifest_path, label="RLT Stage 2 manifest")
     training_round = manifest["training_round"]
     optimization = training_round["optimization"]
     steps = optimization["steps"]
-    if steps != int(match.group(1)):
+    if match is not None and steps != int(match.group(1)):
         raise HTTPException(400, "RLT Stage 2 output steps disagree with its manifest")
 
     # Dataset paths are status metadata only.  Restore them when the immutable
@@ -958,10 +1068,15 @@ def _discover_latest_completed_stage2() -> RLTStage2Status | None:
         return None
     try:
         candidates = []
-        for child in root.iterdir():
+        children = list(root.iterdir())
+        for folder in _STAGE2_PHASE_FOLDERS.values():
+            phase_root = root / folder
+            if phase_root.is_dir() and not phase_root.is_symlink():
+                children.extend(p for p in phase_root.iterdir() if not p.name.startswith("."))
+        for child in children:
             if child.is_symlink() or not child.is_dir():
                 continue
-            if _STAGE2_OUTPUT_PATTERN.fullmatch(child.name) is None:
+            if child.parent == root and _STAGE2_OUTPUT_PATTERN.fullmatch(child.name) is None:
                 continue
             manifest = child / "manifest.json"
             if manifest.is_symlink() or not manifest.is_file():
@@ -1023,6 +1138,8 @@ class RLTStage2Supervisor:
         self._starting = False
         self._data_validations: dict[str, dict] = {}
         self.router = APIRouter(prefix="/rlt-stage2", tags=["rlt-stage2"])
+        self.router.add_api_route("/resolve", self.resolve_bundle, methods=["POST"])
+        self.router.add_api_route("/publish", self.publish, methods=["POST"])
         self.router.add_api_route("/validate-data", self.validate_data, methods=["POST"])
         self.router.add_api_route("/validate-data/{validation_id}", self.data_validation_status, methods=["GET"])
         self.router.add_api_route(
@@ -1040,6 +1157,40 @@ class RLTStage2Supervisor:
         self.router.add_api_route(
             "/stop", self.stop, methods=["POST"], response_model=RLTStage2Status
         )
+
+    def resolve_bundle(self, request: RLTStage2PublishRequest) -> dict:
+        source = _resolve_resume_bundle(request.bundle_path)
+        phase_root = _phase_directory(source)
+        index = phase_root / ".publication.json"
+        if index.is_file():
+            name = _read_json(index, label="RLT publication").get("name", "")
+            if _PUBLICATION_NAME.fullmatch(name):
+                published = _resolve_resume_bundle(str(phase_root / name))
+                if (_read_json(source / "manifest.json", label="RLT bundle")["manifest_fingerprint"]
+                    == _read_json(published / "manifest.json", label="RLT bundle")["manifest_fingerprint"]):
+                    return {"bundle_path": str(published)}
+        return {"bundle_path": str(source)}
+
+    def publish(self, request: RLTStage2PublishRequest) -> dict:
+        with self._lock:
+            if self._starting or (self._job is not None and self._job.status == "running"):
+                raise HTTPException(409, "Wait for RLT training to finish before deploying")
+            conflict = self._conflict_message()
+            if conflict:
+                raise HTTPException(409, conflict)
+            source = _resolve_resume_bundle(request.bundle_path)
+            previous = request.previous_bundle_path
+            # Preserve Discard even when the same visible name is replaced.
+            if previous:
+                try:
+                    previous_path = _resolve_resume_bundle(previous)
+                    previous = str(_snapshot_stage2_bundle(previous_path))
+                except HTTPException:
+                    pass  # A stale manual selection must not block a valid deployment.
+            destination = _publish_stage2_bundle(source, request.name)
+            if self._job is None:
+                self._recovered_status = _completed_stage2_status(destination)
+            return {"bundle_path": str(destination), "previous_bundle_path": previous}
 
     @staticmethod
     def _container_name(job: _RLTStage2Job) -> str:
@@ -1449,6 +1600,12 @@ class RLTStage2Supervisor:
             if returncode == 0 and result_complete
             else ""
         )
+        if returncode == 0 and result_complete and not verification_error and not job.stop_requested:
+            if Path(job.output_dir).parent.name == ".runs":
+                try:
+                    _publish_stage2_bundle(Path(job.output_dir))
+                except (HTTPException, OSError) as exc:
+                    verification_error = f"could not publish latest result: {exc}"
         with self._lock:
             job.returncode = returncode
             expected_stop_codes = {0, -signal.SIGINT, 128 + signal.SIGINT}

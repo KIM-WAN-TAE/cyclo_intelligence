@@ -12,6 +12,31 @@ export ZENOH_CONFIG_OVERRIDE=${ZENOH_CONFIG_OVERRIDE:-transport/shared_memory/en
 export ZENOH_SHM_ENABLED=${ZENOH_SHM_ENABLED:-true}
 export ZENOH_TRANSPORT_SHM_ENABLED=${ZENOH_TRANSPORT_SHM_ENABLED:-true}
 
+# Small control vectors do not benefit from native worker pools. Keep spare
+# CPU time available for sensor callbacks and the 100 Hz command thread.
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+export OMP_WAIT_POLICY=${OMP_WAIT_POLICY:-PASSIVE}
+export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
+export OPENCV_FOR_THREADS_NUM=${OPENCV_FOR_THREADS_NUM:-1}
+
+# Optional left-arm deadband. Enable only for tasks that permit suppressing
+# sub-threshold left-arm adjustments; right arm and grippers bypass it.
+export CYCLO_LEFT_ARM_DEADBAND=${CYCLO_LEFT_ARM_DEADBAND:-false}
+export CYCLO_LEFT_ARM_DEADBAND_RAD=${CYCLO_LEFT_ARM_DEADBAND_RAD:-0.003}
+
+# Pose-gated hold applies only to Grootn17_Drill_Into_Dynamixel_VT_5K.
+# The module validates its TT-RTC/profile compatibility on LOAD.
+export CYCLO_LEFT_ARM_POSE_HOLD=${CYCLO_LEFT_ARM_POSE_HOLD:-true}
+export CYCLO_LEFT_HOLD_ENTRY_RAD=${CYCLO_LEFT_HOLD_ENTRY_RAD:-0.010}
+export CYCLO_LEFT_HOLD_EXIT_RAD=${CYCLO_LEFT_HOLD_EXIT_RAD:-0.025}
+export CYCLO_LEFT_HOLD_ARRIVAL_RAD=${CYCLO_LEFT_HOLD_ARRIVAL_RAD:-0.002}
+export CYCLO_LEFT_HOLD_ALIGNMENT_SPEED_RAD_S=${CYCLO_LEFT_HOLD_ALIGNMENT_SPEED_RAD_S:-0.03}
+export CYCLO_LEFT_HOLD_STABLE_SPAN_RAD=${CYCLO_LEFT_HOLD_STABLE_SPAN_RAD:-0.0035}
+export CYCLO_LEFT_HOLD_STABLE_S=${CYCLO_LEFT_HOLD_STABLE_S:-0.30}
+export CYCLO_LEFT_HOLD_EXIT_S=${CYCLO_LEFT_HOLD_EXIT_S:-0.20}
+export CYCLO_LEFT_HOLD_RELEASE_SPEED_RAD_S=${CYCLO_LEFT_HOLD_RELEASE_SPEED_RAD_S:-0.15}
+
+echo "[main-runtime] model-scoped left pose hold=${CYCLO_LEFT_ARM_POSE_HOLD}"
 echo "[main-runtime] ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
 echo "[main-runtime] RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
 echo "[main-runtime] ZENOH_CONFIG_OVERRIDE=${ZENOH_CONFIG_OVERRIDE}"

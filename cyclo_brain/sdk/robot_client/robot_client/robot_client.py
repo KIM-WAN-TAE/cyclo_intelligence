@@ -28,6 +28,7 @@ import time
 import threading
 import logging
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional, Union
 
@@ -179,13 +180,24 @@ class RobotClient:
         domain_id: Optional[int] = None,
         enable_command_publishers: bool = False,
         enable_preview_publisher: bool = False,
+        camera_names: Optional[list[str]] = None,
+        defer_image_decoding: bool = False,
     ):
+        self._closed = True  # Validation may fail before transport is initialized.
         section = robot_schema.load_robot_section(robot_type)
         # Phase 4: yaml is VLA-semantic (observation.images / state +
         # action.<modality>). _build_runtime_config translates that into
         # the cameras / joint_groups / sensors shape RobotClient and the
         # downstream inference engines have always consumed.
         self._config = _build_runtime_config(section)
+        # None retains all cameras for observation clients. Control-only
+        # clients pass [] to avoid decoding a second copy of every image.
+        if camera_names is not None:
+            cameras = self._config.get("cameras", {})
+            unknown = set(camera_names) - cameras.keys()
+            if unknown:
+                raise ValueError(f"Unknown camera names: {sorted(unknown)}")
+            self._config["cameras"] = {name: cameras[name] for name in camera_names}
 
         self._robot_type = robot_type
         self._sync_check = sync_check
@@ -195,12 +207,16 @@ class RobotClient:
         self._domain_id = domain_id
         self._enable_command_publishers = bool(enable_command_publishers)
         self._enable_preview_publisher = bool(enable_preview_publisher)
+        self._defer_image_decoding = bool(defer_image_decoding)
         self._action_groups = robot_schema.get_action_groups(section)
+        self._urdf_path = robot_schema.get_urdf_path(section)
 
         # Thread-safe data stores
         self._lock = threading.Lock()
         self._images: dict[str, np.ndarray] = {}
         self._image_timestamps: dict[str, float] = {}
+        self._compressed_images: dict[str, tuple[bytes, float]] = {}
+        self._image_decode_lock = threading.Lock()
         self._joint_positions: dict[str, np.ndarray] = {}
         self._joint_velocities: dict[str, np.ndarray] = {}
         self._joint_efforts: dict[str, np.ndarray] = {}
@@ -378,6 +394,13 @@ class RobotClient:
     def _update_image(self, cam_name: str, msg):
         """CompressedImage -> BGR numpy array."""
         try:
+            if self._defer_image_decoding:
+                # Keep only the latest immutable frame. Decode on observation
+                # reads, not on every camera callback during GPU inference.
+                frame = (bytes(msg.data), time.time())
+                with self._lock:
+                    self._compressed_images[cam_name] = frame
+                return
             data = msg.data
             if isinstance(data, (list, tuple)):
                 data = bytes(data)
@@ -389,6 +412,36 @@ class RobotClient:
                     self._image_timestamps[cam_name] = time.time()
         except Exception as e:
             logger.warning(f"Failed to decode image from {cam_name}: {e}")
+
+    def _decode_pending_images(self, camera_names=None):
+        """Decode a latest-frame snapshot, preserving its receive timestamp."""
+        if not getattr(self, "_defer_image_decoding", False):
+            return
+        # Readers serialize independently of callbacks: new frames can arrive
+        # during decoding without blocking joint feedback or replacing the
+        # timestamp of the frame actually decoded.
+        with self._image_decode_lock:
+            with self._lock:
+                names = list(self._compressed_images) if camera_names is None else camera_names
+                pending = {
+                    name: self._compressed_images.pop(name)
+                    for name in names if name in self._compressed_images
+                }
+            for name, (data, received_at) in pending.items():
+                try:
+                    img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if img is None:
+                        raise ValueError("invalid compressed image")
+                except Exception as error:
+                    # Never reuse an older valid image under a newer, invalid
+                    # frame's timestamp. Observation reads fail closed.
+                    with self._lock:
+                        self._images.pop(name, None)
+                        self._image_timestamps.pop(name, None)
+                    raise RuntimeError(f"Failed to decode image from {name}: {error}") from error
+                with self._lock:
+                    self._images[name] = img
+                    self._image_timestamps[name] = received_at
 
     def _update_joint(self, group_name: str, msg):
         """JointState -> np.ndarray(float32).
@@ -504,15 +557,23 @@ class RobotClient:
         self,
         resize: Optional[tuple[int, int]] = None,
         format: str = "bgr",
+        camera_names: Optional[list[str]] = None,
     ) -> dict[str, np.ndarray]:
         """Get all camera images.
 
         Args:
             resize: Optional (width, height) tuple. None = original size.
             format: "bgr" (default) or "rgb".
+            camera_names: Only read these cameras; None reads every camera.
         """
+        self._decode_pending_images(camera_names)
         with self._lock:
-            result = {k: v.copy() for k, v in self._images.items()}
+            result = {
+                k: v for k, v in self._images.items()
+                if camera_names is None or k in camera_names
+            }
+        if not resize and format != "rgb":
+            result = {k: v.copy() for k, v in result.items()}
         if resize:
             result = {k: cv2.resize(v, resize) for k, v in result.items()}
         if format == "rgb":
@@ -526,6 +587,7 @@ class RobotClient:
         format: str = "bgr",
     ) -> Optional[np.ndarray]:
         """Get single camera image."""
+        self._decode_pending_images([camera_name])
         with self._lock:
             img = self._images.get(camera_name)
             if img is None:
@@ -538,10 +600,12 @@ class RobotClient:
         return img
 
     def is_image_ready(self, camera_name: str) -> bool:
+        self._decode_pending_images([camera_name])
         with self._lock:
             return camera_name in self._images
 
     def get_image_timestamp(self, camera_name: str) -> Optional[float]:
+        self._decode_pending_images([camera_name])
         with self._lock:
             return self._image_timestamps.get(camera_name)
 
@@ -638,6 +702,46 @@ class RobotClient:
             RuntimeError: If a configured camera, joint group, or odometry
                 observation is missing, has an invalid timestamp, or is stale.
         """
+        self._decode_pending_images(camera_names)
+        with self._lock:
+            self._validate_observation_freshness_locked(
+                max_age_s, now_s=now_s, camera_names=camera_names,
+            )
+
+    def get_fresh_observation(
+        self, max_age_s: float, *, camera_names: Optional[list[str]] = None,
+        format: str = "rgb",
+    ) -> dict:
+        """Decode once and return the exact camera/joint snapshot validated.
+
+        Image callbacks replace arrays rather than mutate them. Keep references
+        under the state lock, then convert/copy outside it so joint callbacks
+        never wait for full-resolution image copies. A newer compressed frame
+        arriving during this read remains pending for the next observation.
+        """
+        if format not in {"rgb", "bgr"}:
+            raise ValueError("format must be 'rgb' or 'bgr'")
+        self._decode_pending_images(camera_names)
+        with self._lock:
+            self._validate_observation_freshness_locked(
+                max_age_s, camera_names=camera_names,
+            )
+            images = {
+                k: v for k, v in self._images.items()
+                if camera_names is None or k in camera_names
+            }
+            joints = {k: v.copy() for k, v in self._joint_positions.items()}
+        if format == "rgb":
+            images = {k: cv2.cvtColor(v, cv2.COLOR_BGR2RGB) for k, v in images.items()}
+        else:
+            images = {k: v.copy() for k, v in images.items()}
+        return {"images": images, "joint_positions": joints}
+
+    def _validate_observation_freshness_locked(
+        self, max_age_s: float, *, now_s: Optional[float] = None,
+        camera_names: Optional[list[str]] = None,
+    ) -> None:
+        """Validate the already-decoded state while the caller holds _lock."""
         try:
             max_age = float(max_age_s)
         except (TypeError, ValueError) as exc:
@@ -645,9 +749,8 @@ class RobotClient:
         if not np.isfinite(max_age) or max_age < 0.0:
             raise ValueError("max_age_s must be a finite non-negative number")
 
-        if now_s is None:
-            now = time.time()
-        else:
+        now = None
+        if now_s is not None:
             try:
                 now = float(now_s)
             except (TypeError, ValueError) as exc:
@@ -677,36 +780,40 @@ class RobotClient:
             elif age > max_age:
                 failures.append(f"stale {kind}:{name} ({age:.3f}s old)")
 
-        with self._lock:
-            for camera_name in (
-                self._config.get("cameras", {}) if camera_names is None else camera_names
-            ):
-                if camera_name not in self._images:
-                    failures.append(f"missing camera:{camera_name}")
-                    continue
-                check_timestamp(
-                    "camera",
-                    camera_name,
-                    self._image_timestamps.get(camera_name),
-                )
+        # Decode may release the GIL while callbacks store newer sensor
+        # samples. Choose the reference time only after decoding and under
+        # the same lock that freezes the timestamps being checked.
+        if now is None:
+            now = time.time()
+        for camera_name in (
+            self._config.get("cameras", {}) if camera_names is None else camera_names
+        ):
+            if camera_name not in self._images:
+                failures.append(f"missing camera:{camera_name}")
+                continue
+            check_timestamp(
+                "camera",
+                camera_name,
+                self._image_timestamps.get(camera_name),
+            )
 
-            for group_name in self._config.get("joint_groups", {}):
-                if group_name not in self._joint_positions:
-                    failures.append(f"missing joint:{group_name}")
-                    continue
-                check_timestamp(
-                    "joint",
-                    group_name,
-                    self._joint_timestamps.get(group_name),
-                )
+        for group_name in self._config.get("joint_groups", {}):
+            if group_name not in self._joint_positions:
+                failures.append(f"missing joint:{group_name}")
+                continue
+            check_timestamp(
+                "joint",
+                group_name,
+                self._joint_timestamps.get(group_name),
+            )
 
-            # Odometry is the state sensor used by the mobile action contract.
-            # Do not make unrelated optional sensors a real-robot gate here.
-            if "odom" in self._config.get("sensors", {}):
-                if "odom" not in self._sensors:
-                    failures.append("missing odom")
-                else:
-                    check_timestamp("sensor", "odom", self._sensor_timestamps.get("odom"))
+        # Odometry is the state sensor used by the mobile action contract.
+        # Do not make unrelated optional sensors a real-robot gate here.
+        if "odom" in self._config.get("sensors", {}):
+            if "odom" not in self._sensors:
+                failures.append("missing odom")
+            else:
+                check_timestamp("sensor", "odom", self._sensor_timestamps.get("odom"))
 
         if failures:
             detail = "; ".join(failures)
@@ -722,6 +829,37 @@ class RobotClient:
     @property
     def action_keys(self) -> list[str]:
         return list(self._action_keys)
+
+    def get_action_joint_limits(self, action_keys: list[str]) -> list[dict]:
+        """Return the selected flat action layout and URDF bounds, without publishing."""
+        joints = {joint.attrib['name']: joint for joint in ET.parse(self._urdf_path).getroot().findall('joint')}
+        result = []
+        for key in action_keys:
+            cfg = self._action_groups[self._resolve_action_key(key)]
+            if cfg['msg_type'] == 'geometry_msgs/msg/Twist':
+                result.extend([{'name': '', 'lower': -math.inf, 'upper': math.inf, 'velocity': math.inf}] * 3)
+                continue
+            for name in cfg['joint_names']:
+                joint = joints.get(name)
+                limit = joint.find('limit') if joint is not None else None
+                if limit is None:
+                    raise ValueError(f'URDF joint limit missing for {name}')
+                result.append({'name': name, 'lower': float(limit.get('lower', '-inf')),
+                               'upper': float(limit.get('upper', 'inf')),
+                               'velocity': float(limit.get('velocity', 'inf'))})
+        return result
+
+    def get_current_action_positions(self, action_keys: list[str]) -> np.ndarray:
+        """Fresh joint feedback in action order; velocity modalities are zeroed."""
+        segments = iter(self._build_current_position_segments(action_keys))
+        values = []
+        for key in action_keys:
+            cfg = self._action_groups[self._resolve_action_key(key)]
+            if cfg['msg_type'] == 'geometry_msgs/msg/Twist':
+                values.extend([0.0] * 3)
+            else:
+                values.extend(next(segments)[2])
+        return np.asarray(values, dtype=np.float64)
 
     def publish_action(self, action: np.ndarray, action_keys: Optional[list[str]] = None) -> None:
         """Publish one flat action vector to the robot command topics.
@@ -1291,6 +1429,7 @@ class RobotClient:
         return False
 
     def _all_ready(self) -> bool:
+        self._decode_pending_images()
         with self._lock:
             for cam in self._config.get("cameras", {}):
                 if cam not in self._images:
@@ -1317,6 +1456,7 @@ class RobotClient:
 
     def get_status(self) -> dict:
         """Get current status of all subscriptions."""
+        self._decode_pending_images()
         with self._lock:
             return {
                 "robot_type": self._robot_type,

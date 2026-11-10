@@ -136,6 +136,47 @@ class GR00TEngineFactoryTests(unittest.TestCase):
 
         self.assertIsInstance(engine, module.GR00TInference)
 
+    def test_base_inference_uses_installed_cuda_context(self):
+        spec = importlib.util.spec_from_file_location('groot_cuda_route_test', INFERENCE_ENGINE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        engine = module.create_engine()
+        calls = []
+
+        @contextmanager
+        def activate():
+            calls.append('enter')
+            try:
+                yield
+            finally:
+                calls.append('exit')
+
+        engine._cuda_execution = types.SimpleNamespace(activate=activate)
+        engine._get_action_chunk = lambda request: calls.append('infer') or {'success': True}
+        self.assertTrue(engine.get_action_chunk(object())['success'])
+        self.assertEqual(calls, ['enter', 'infer', 'exit'])
+
+    def test_rlt_keeps_its_own_inference_synchronization(self):
+        spec = importlib.util.spec_from_file_location('groot_rlt_cuda_route_test', INFERENCE_ENGINE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        engine = module.create_engine()
+        calls = []
+
+        def forbidden():
+            self.fail('RLT must not enter the base CUDA stream')
+
+        @contextmanager
+        def slot():
+            calls.append('slot')
+            yield
+
+        engine._cuda_execution = types.SimpleNamespace(activate=forbidden)
+        engine._rlt_adapter = types.SimpleNamespace(inference_slot=slot)
+        engine._get_action_chunk = lambda request: calls.append('infer') or {'success': True}
+        self.assertTrue(engine.get_action_chunk(object())['success'])
+        self.assertEqual(calls, ['slot', 'infer'])
+
     def test_policy_update_commands_check_bundle_and_leave_action_route_unchanged(self):
         spec = importlib.util.spec_from_file_location('groot_policy_update_test', INFERENCE_ENGINE)
         module = importlib.util.module_from_spec(spec)
@@ -652,6 +693,57 @@ class GR00TEngineFactoryTests(unittest.TestCase):
         self.assertIn("stale camera", result["message"])
         self.assertEqual(engine.robot.max_age_s, 0.5)
         self.assertEqual(engine.robot.camera_names, ["cam_left_head"])
+
+    def test_real_robot_uses_validated_snapshot_without_second_image_read(self):
+        spec = importlib.util.spec_from_file_location(
+            "groot_runtime_inference_engine_under_test", INFERENCE_ENGINE,
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        snapshots = []
+        class Robot:
+            def get_fresh_observation(self, max_age, **kwargs):
+                snapshots.append((max_age, kwargs))
+                return {"images": {"head": "validated"}, "joint_positions": {"arm": "validated"}}
+            def get_images(self, **kwargs):
+                raise AssertionError("must not decode another frame")
+            def get_joint_positions(self):
+                raise AssertionError("must use the validated joint snapshot")
+        engine = module.create_engine()
+        engine.robot = Robot()
+        engine.policy = types.SimpleNamespace(get_action=lambda observation: ({}, {}))
+        engine._loaded_publish_to_robot = True
+        engine.robot_info["camera_sources"] = {"head": "head"}
+        def preprocess(images, joints, task):
+            self.assertEqual(images, {"head": "validated"})
+            self.assertEqual(joints, {"arm": "validated"})
+            return {"observation": True}
+        engine.preprocess = preprocess
+        engine.postprocess_action = lambda action: {"success": True}
+        response = engine.get_action_chunk(types.SimpleNamespace(
+            task_instruction="pick", action_policy_mode="base", action_request_mode="async",
+        ))
+        self.assertTrue(response["success"], response)
+        self.assertEqual(snapshots, [(.5, {"camera_names": ["head"], "format": "rgb"})])
+
+    def test_robot_subscribes_only_to_cameras_resolved_for_the_model(self):
+        spec = importlib.util.spec_from_file_location(
+            "groot_runtime_inference_engine_under_test", INFERENCE_ENGINE,
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _install_stub("schema", load_robot_section=lambda robot: {},
+                      get_image_topics=lambda section: {"head": {}, "unused": {}})
+        calls = []
+        def robot(robot_type, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(_config={"cameras": {}}, joint_group_names=[])
+        module.RobotClient = robot
+        module.resolve_camera_feature_sources = lambda keys, available: {"rgb.head": "head"}
+        engine = module.create_engine()
+        engine.policy_info["video"] = ["rgb.head"]
+        engine.init_robot_info("test")
+        self.assertEqual(calls, [{"defer_image_decoding": True, "camera_names": ["head"]}])
 
     def test_tt_rtc_32x16_vla_preserves_prefix_and_output_dimensions(self):
         spec = importlib.util.spec_from_file_location(

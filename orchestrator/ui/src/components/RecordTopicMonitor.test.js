@@ -110,3 +110,27 @@ describe('RecordTopicMonitor', () => {
     expect(sendRecordCommand).toHaveBeenCalledWith('refresh_topics');
   });
 });
+
+
+test('shows idle commands separately from healthy continuous state', () => {
+  renderMonitor({
+    arbiter: { mode: 'NONE', fault: '', publisher_conflict: '', receivedAtMs: Date.now() },
+    topics: [
+      { name: '/command_source_arbiter/executed/arm_left', status: 2, rateHz: 0, secondsSinceLast: 129.9 },
+      { name: '/joint_states', status: 0, rateHz: 100, secondsSinceLast: 0 },
+    ], cameraTopics: [],
+  });
+  expect(screen.getByText('1 OK · 1 idle')).toBeInTheDocument();
+  expect(screen.getByTitle(/Idle \(no command expected\)/)).toBeInTheDocument();
+  expect(screen.queryByText(/issue\(s\)/)).not.toBeInTheDocument();
+});
+
+test('still shows stalled arm commands during active WAYPOINT control', () => {
+  renderMonitor({
+    arbiter: { mode: 'WAYPOINT', fault: '', publisher_conflict: '', receivedAtMs: Date.now() },
+    topics: [{ name: '/command_source_arbiter/executed/arm_left', status: 2, rateHz: 0, secondsSinceLast: 1.1 }],
+    cameraTopics: [],
+  });
+  expect(screen.getByText('1 issue(s)')).toBeInTheDocument();
+  expect(screen.getByTitle(/Stalled/)).toBeInTheDocument();
+});

@@ -345,6 +345,7 @@ class GR00TInference:
         self._loaded_rlt_bundle_path: str = ""
         self._loaded_publish_to_robot: bool = False
         self._tt_rtc_trt_ready = False
+        self._cuda_execution = None
         self._real_robot_sensor_max_age_s = _env_float(
             "GROOT_REAL_ROBOT_SENSOR_MAX_AGE_S",
             0.5,
@@ -487,6 +488,7 @@ class GR00TInference:
                     self.robot.close()
                     self.robot = None
                 self.policy = None
+                self._cuda_execution = None
                 self._rlt_adapter = None
                 self._loaded_model_path = None
                 self._loaded_acceleration_mode = ACCELERATION_PYTORCH
@@ -511,6 +513,17 @@ class GR00TInference:
             )
             if tt_rtc_capability is not None:
                 self._validate_loaded_tt_rtc_policy(tt_rtc_capability)
+
+            if _env_flag("CYCLO_GROOT_BACKBONE_OPTIMIZATIONS", True):
+                try:
+                    from runtime.qwen3_inference import optimize_qwen3_backbone
+                except ModuleNotFoundError:  # Repository-local test imports.
+                    from cyclo_brain.policy.groot.runtime.qwen3_inference import optimize_qwen3_backbone
+                if optimize_qwen3_backbone(self.policy):
+                    self.logger.info(
+                        "Qwen3 inference optimization enabled: no unused language logits; "
+                        "cached structural positions and vision attention lengths"
+                    )
 
             self.init_policy_info()
             self.init_robot_info(robot_type)
@@ -672,10 +685,15 @@ class GR00TInference:
                 raise RuntimeError(f"TRT engine is empty: {engine_path}")
 
             self._tt_rtc_trt_ready = False
+            self._cuda_execution = None
             if getattr(request, "action_request_mode", "") == TT_RTC_REQUEST_MODE:
                 from runtime.tt_rtc_trt import install_tt_rtc_dit
                 install_tt_rtc_dit(self.policy, engine_path)
                 self._tt_rtc_trt_ready = True
+                if _env_flag("CYCLO_GROOT_DEDICATED_CUDA_STREAM", True):
+                    from runtime.cuda_execution import InferenceStream
+                    self._cuda_execution = InferenceStream()
+                    self.logger.info("TT-RTC inference uses a dedicated CUDA stream")
             else:
                 replace_dit_with_tensorrt(self.policy, engine_path)
             self.logger.info("DiT accelerated with TensorRT: %s", engine_path)
@@ -926,14 +944,19 @@ class GR00TInference:
 
     def init_robot_info(self, robot_type: str) -> None:
         """Create RobotClient and resolve active cameras/joints from YAML."""
-        self.robot = RobotClient(robot_type)
-        cam_config = self.robot._config.get("cameras", {})
-        available_cameras = set(self.robot.camera_names)
-
+        from schema import get_image_topics, load_robot_section
+        available_cameras = get_image_topics(load_robot_section(robot_type))
         camera_sources = resolve_camera_feature_sources(
             self.policy_info["video"],
             available_cameras,
         )
+        # Avoid transport/deserialization work for cameras absent from this
+        # checkpoint, as well as avoiding their JPEG decode work.
+        self.robot = RobotClient(
+            robot_type, defer_image_decoding=True,
+            camera_names=list(camera_sources.values()) or None,
+        )
+        cam_config = self.robot._config.get("cameras", {})
 
         self.robot_info["cameras"] = list(camera_sources.keys())
         self.robot_info["camera_sources"] = camera_sources
@@ -1217,6 +1240,12 @@ class GR00TInference:
         if adapter is not None and hasattr(adapter, 'inference_slot'):
             with adapter.inference_slot():
                 return self._get_action_chunk(request)
+        # RLT owns its training/inference synchronization separately. Keep
+        # the complete base request on one stream, including tensor creation
+        # and CPU action decoding, so TRT never enqueues on the default stream.
+        if adapter is None and self._cuda_execution is not None:
+            with self._cuda_execution.activate():
+                return self._get_action_chunk(request)
         return self._get_action_chunk(request)
 
     def _get_action_chunk(self, request) -> dict:
@@ -1225,21 +1254,30 @@ class GR00TInference:
             return self.fail("Not in inference mode")
 
         try:
+            request_started = time.monotonic()
+            sensor_snapshot = None
             if self._loaded_publish_to_robot:
+                snapshot_reader = getattr(self.robot, "get_fresh_observation", None)
                 freshness_validator = getattr(
                     self.robot,
                     "validate_observation_freshness",
                     None,
                 )
-                if not callable(freshness_validator):
+                if not callable(snapshot_reader) and not callable(freshness_validator):
                     return self.fail(
                         "Real-robot inference refused: RobotClient does not "
                         "provide an observation freshness watchdog"
                     )
-                freshness_validator(
-                    self._real_robot_sensor_max_age_s,
-                    camera_names=list(self.robot_info.get("camera_sources", {}).values()) or None,
-                )
+                camera_names = list(self.robot_info.get("camera_sources", {}).values()) or None
+                if callable(snapshot_reader):
+                    sensor_snapshot = snapshot_reader(
+                        self._real_robot_sensor_max_age_s,
+                        camera_names=camera_names, format="rgb",
+                    )
+                else:
+                    freshness_validator(
+                        self._real_robot_sensor_max_age_s, camera_names=camera_names,
+                    )
 
             action_policy_mode = str(
                 getattr(request, "action_policy_mode", "base") or "base"
@@ -1281,8 +1319,15 @@ class GR00TInference:
             recording_id = self._rlt_trace.recording_id if self._rlt_trace else ''
             capture_context = bool(recording_id and action_policy_mode == 'rlt')
             observed_at_ns = time.time_ns()
-            images = self.robot.get_images(format="rgb")
-            joints = self.robot.get_joint_positions()
+            if sensor_snapshot is not None:
+                images = sensor_snapshot["images"]
+                joints = sensor_snapshot["joint_positions"]
+            else:
+                images = self.robot.get_images(
+                    format="rgb",
+                    camera_names=list(self.robot_info.get("camera_sources", {}).values()) or None,
+                )
+                joints = self.robot.get_joint_positions()
             observation_read_completed_ns = time.time_ns()
             task = request.task_instruction
 
@@ -1291,6 +1336,7 @@ class GR00TInference:
                 return observation
 
             t0 = time.monotonic()
+            observation_latency = t0 - request_started
             request_mode = "tt_rtc" if tt_request is not None else "standard"
             self.logger.info(
                 "Running GR00T inference (request=%s, action=%s)...",
@@ -1379,6 +1425,11 @@ class GR00TInference:
                     'action_keys': list(self.policy_info['action']),
                     'execution_verified': False,
                 }, arrays, recording_id=recording_id)
+            self.logger.info(
+                "GR00T request timing: observation=%.3fs model_and_output=%.3fs total=%.3fs",
+                observation_latency, time.monotonic() - t0,
+                time.monotonic() - request_started,
+            )
             return result
 
         except Exception as e:

@@ -34,6 +34,9 @@ from action_chunk_processing import ActionChunkProcessor  # noqa: E402
 from robot_client import RobotClient  # noqa: E402
 
 from .tt_rtc_timeline import TTActionTimeline
+from .arm_command_smoothing import ArmCommandSmoother, ArmSmoothingConfig, smoothing_enabled
+from .position_deadband import PositionDeadband, left_arm_deadband_enabled
+from .left_pose_hold import LeftPoseHold, HoldConfig, REFERENCE as LEFT_HOLD_REFERENCE, enabled_for_model
 from rlt_recording import create_rlt_trace_publisher
 
 
@@ -65,9 +68,8 @@ TT_RTC_HORIZON = 16
 TT_RTC_DELAY_STEPS = 6
 TT_RTC_ACTION_DIM = 19
 TT_RTC_RLT_CHUNK_SIZE = 10
-RIGHT_GRIPPER_ACTION_INDEX = 15
-MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD = 0.7
-MLP_TO_VLA_GRIPPER_HOLD_VALUE = 0.95
+GRIPPER_COMMAND_THRESHOLD = 0.7
+GRIPPER_COMMAND_VALUE = 0.9
 TT_RTC_PREFIX_MODE_ENV = "CYCLO_TT_RTC_PREFIX_MODE"
 TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX = "fixed_first_6"
 TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT = "fixed_first_8"
@@ -194,6 +196,11 @@ class ControlLoop:
         self._processor: Optional[ActionChunkProcessor] = None
         self._task_instruction = ""
         self._action_keys: list[str] = []
+        self._robot_type = ""
+        self._arm_smoother = None
+        self._arm_smoothing_last_time = None
+        self._left_arm_deadband = None
+        self._left_pose_hold = None
         self._publish_to_robot = False
         self._running = False
         self._initial_pose_sync_enabled = False
@@ -224,7 +231,6 @@ class ControlLoop:
         self._tt_rtc_max_delay_steps = TT_RTC_DELAY_STEPS
         self._tt_rtc_bootstrap_pending = True
         self._tt_rtc_rlt_vla_reference: Optional[np.ndarray] = None
-        self._vla_right_gripper_hold_active = False
 
     def configure(
         self,
@@ -242,6 +248,7 @@ class ControlLoop:
         initial_pose_sync: bool = False,
         initial_pose_sync_duration_s: float = 5.0,
         defer_initial_pose_sync_activation: bool = False,
+        model_path: str = "",
     ) -> None:
         minimum_duration_s = float(initial_pose_sync_duration_s)
         if (
@@ -320,6 +327,7 @@ class ControlLoop:
                 robot_type,
                 enable_command_publishers=True,
                 enable_preview_publisher=True,
+                camera_names=[],  # Images are consumed by the Engine process.
             )
             tt_rtc_enabled = (
                 self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC
@@ -338,8 +346,12 @@ class ControlLoop:
                     target_chunk_size=self._target_chunk_size,
                     alignment_mode=self._alignment_mode,
                 )
+            self._robot_type = robot_type
             self._task_instruction = task_instruction or ""
             self._action_keys = list(action_keys or self._robot.action_keys)
+            self._configure_arm_smoothing_locked()
+            self._configure_left_arm_deadband_locked()
+            self._configure_left_pose_hold_locked(model_path, rlt_enabled)
             self._publish_to_robot = bool(publish_to_robot)
             self._initial_pose_sync_enabled = bool(initial_pose_sync)
             self._initial_pose_sync_min_duration_s = minimum_duration_s
@@ -362,7 +374,6 @@ class ControlLoop:
             self._pending_rlt_robot_override = None
             self._tt_rtc_failure_reason = None
             self._tt_rtc_rlt_vla_reference = None
-            self._vla_right_gripper_hold_active = False
             self._reset_request_latency_locked()
             self._generation += 1
             logger.info(
@@ -382,6 +393,10 @@ class ControlLoop:
 
     def deconfigure(self) -> None:
         with self._lock:
+            self._arm_smoother = None
+            self._arm_smoothing_last_time = None
+            self._left_arm_deadband = None
+            self._left_pose_hold = None
             self._tt_rtc_bootstrap_pending = True
             if self._rlt_trace is not None:
                 self._record_rlt_event('buffer_cleared', reason='deconfigure')
@@ -413,7 +428,6 @@ class ControlLoop:
             self._pending_rlt_robot_override = None
             self._tt_rtc_failure_reason = None
             self._tt_rtc_rlt_vla_reference = None
-            self._vla_right_gripper_hold_active = False
             self._processor = None
             self._generation += 1
             if self._robot is not None:
@@ -523,6 +537,7 @@ class ControlLoop:
         robot = None
         action_keys: list[str] = []
         with self._lock:
+            self._reset_arm_smoothing_locked()
             self._record_rlt_event('buffer_cleared', reason='pause')
             should_hold = (
                 (
@@ -539,7 +554,6 @@ class ControlLoop:
             if self._processor is not None:
                 self._processor.clear()
             self._tt_rtc_rlt_vla_reference = None
-            self._vla_right_gripper_hold_active = False
             if self._publish_to_robot:
                 # Any later START/RESUME must bridge from fresh follower
                 # feedback.  Intervention may have moved the robot far away
@@ -605,10 +619,10 @@ class ControlLoop:
     ) -> tuple[bool, str]:
         """Switch policy routes without reloading the Engine.
 
-        A generation bump invalidates any old-mode async request already in
-        flight. TT-RTC VLA->MLP preserves the committed prefix; MLP->VLA
-        drains the current chunk and restarts from fresh observations with
-        prefix=0 once. Commit the route only after buffering its response.
+        TT-RTC switches in both directions preserve the committed execution
+        prefix. An in-flight refill may finish as a bridge before requesting
+        the new route. Commit the route only after buffering its response.
+        Other request modes invalidate old-mode requests and drain the queue.
         """
         try:
             target = normalize_action_policy_mode(action_policy_mode)
@@ -617,6 +631,8 @@ class ControlLoop:
 
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._mode_condition:
+            if self._left_pose_hold is not None and target != ACTION_POLICY_BASE:
+                return False, "left pose hold is only supported with the base policy"
             if not self._running or self._processor is None:
                 return False, "inference is not running"
             if self._initial_pose_sync_in_progress:
@@ -644,11 +660,7 @@ class ControlLoop:
             self._pending_action_policy_mode = target
             self._pending_rlt_robot_override = requested_robot_override
             self._action_policy_switch_error = None
-            if (self._action_request_mode != ACTION_REQUEST_MODE_TT_RTC
-                    or self._tt_rtc_base_restart_pending()):
-                # Discard an in-flight MLP refill when restarting VLA. The
-                # commands already committed to the queue still run to the end.
-                # VLA->MLP retains its existing prefix-preserving handoff.
+            if self._action_request_mode != ACTION_REQUEST_MODE_TT_RTC:
                 self._generation += 1
             self._mode_condition.notify_all()
             while (
@@ -672,7 +684,7 @@ class ControlLoop:
                 self._action_policy_switch_error = None
                 return False, message
             if self._pending_action_policy_mode == target:
-                if self._tt_rtc_base_restart_pending():
+                if self._tt_rtc_base_switch_pending():
                     message = "MLP->VLA switch timed out; inference paused"
                     self._latch_tt_rtc_failure_locked(message)
                     return False, message
@@ -692,6 +704,7 @@ class ControlLoop:
         if self._publish_to_robot == publish_to_robot:
             return
         self._publish_to_robot = publish_to_robot
+        self._reset_arm_smoothing_locked()
         if self._processor is not None:
             self._processor.clear()
         self._tt_rtc_rlt_vla_reference = None
@@ -733,11 +746,12 @@ class ControlLoop:
             period = self._tick_period()
             self.tick()
             next_t += period
-            sleep_s = next_t - time.monotonic()
-            if sleep_s > 0:
-                time.sleep(sleep_s)
-            else:
-                next_t = time.monotonic()
+            now = time.monotonic()
+            if next_t <= now:
+                # An overrun must not trigger an immediate second command.
+                # Keep queued source actions intact; resume normal cadence.
+                next_t = now + period
+            self._shutdown.wait(next_t - now)
 
     def shutdown(self) -> None:
         self._shutdown.set()
@@ -802,15 +816,26 @@ class ControlLoop:
 
             action = processor.pop_action()
             if action is not None:
-                action = self._apply_vla_right_gripper_command_hold_locked(action)
+                planned_action = np.asarray(action, dtype=np.float64).copy()
+                try:
+                    self._observe_left_pose_hold_locked(action)
+                    if self._left_arm_deadband is not None:
+                        action = self._left_arm_deadband.step(action)
+                    action = self._smooth_arm_command_locked(action)
+                except Exception as error:
+                    message = f"arm command conditioning failed; inference paused: {error}"
+                    logger.error(message)
+                    self._running = False
+                    processor.clear()
+                    self._generation += 1
+                    self._tt_rtc_failure_reason = message
+                    self._stream_handoff_pending = True
+                    self._reset_arm_smoothing_locked()
+                    self._mode_condition.notify_all()
+                    return
+                action = self._apply_gripper_command_threshold_locked(action)
                 command_started_ns = time.time_ns()
                 command_started_monotonic_ns = time.monotonic_ns()
-                preview = getattr(robot, "publish_action_preview", None)
-                if callable(preview):
-                    try:
-                        preview(action, action_keys)
-                    except Exception as e:
-                        logger.warning("failed to publish action preview: %s", e)
                 publish_success = False
                 publish_error = ""
                 if publish_to_robot:
@@ -820,9 +845,17 @@ class ControlLoop:
                     except Exception as e:
                         publish_error = f"{type(e).__name__}: {e}"
                         logger.error("failed to publish robot action: %s", e)
+                # Viewer transport must not delay this tick's robot command.
+                preview = getattr(robot, "publish_action_preview", None)
+                if callable(preview):
+                    try:
+                        preview(action, action_keys)
+                    except Exception as e:
+                        logger.warning("failed to publish action preview: %s", e)
                 self._record_rlt_event(
                     "action_commanded" if publish_to_robot else "action_previewed",
                     arrays={
+                        "planned_action": planned_action.reshape(1, -1),
                         "commanded_action": np.asarray(
                             action, dtype=np.float64
                         ).reshape(1, -1),
@@ -869,10 +902,6 @@ class ControlLoop:
                 should_request
                 and action_request_mode == ACTION_REQUEST_MODE_TT_RTC
             ):
-                if self._tt_rtc_base_restart_pending():
-                    # The queue is empty. Reuse the existing feedback-based,
-                    # velocity-bounded handoff for the first VLA chunk only.
-                    self._stream_handoff_pending = True
                 rtc_execution_prefix_actions = self._capture_tt_rtc_prefix(
                     processor
                 )
@@ -1036,10 +1065,7 @@ class ControlLoop:
         if action_request_mode == ACTION_REQUEST_MODE_TT_RTC:
             with self._lock:
                 tt_rtc_bootstrap = (
-                    (self._tt_rtc_bootstrap_pending or (
-                        self._tt_rtc_base_restart_pending()
-                        and action_policy_mode == ACTION_POLICY_BASE
-                    ))
+                    self._tt_rtc_bootstrap_pending
                     and rtc_delay_steps == 0
                     and self._processor is not None
                     and self._processor.buffer_size == 0
@@ -1519,13 +1545,6 @@ class ControlLoop:
                 )
             postfix = chunk
 
-        postfix = self._apply_vla_right_gripper_hold_locked(
-            postfix,
-            captured_prefix=captured_prefix,
-            action_policy_mode=action_policy_mode,
-            processor=processor,
-        )
-
         if (
             action_policy_mode == ACTION_POLICY_RLT
             and not self._stream_handoff_pending
@@ -1581,15 +1600,22 @@ class ControlLoop:
                 postfix, handoff_duration_s = (
                     self._prepend_policy_handoff_locked(postfix)
                 )
-                # Feedback-based ramps must not reopen the gripper already
-                # latched by the existing MLP->VLA hold policy.
-                if (action_policy_mode == ACTION_POLICY_BASE
-                        and self._vla_right_gripper_hold_active):
-                    postfix[:, RIGHT_GRIPPER_ACTION_INDEX] = MLP_TO_VLA_GRIPPER_HOLD_VALUE
                 handoff_applied = True
             except Exception as error:
                 return False, f"policy handoff rejected: {error}"
+        hold_candidate = None
+        hold_events = []
         try:
+            if self._left_pose_hold is not None and not handoff_applied:
+                if overlap_steps or action_policy_mode != ACTION_POLICY_BASE:
+                    return False, "left pose hold requires base TT-RTC without overlap"
+                anchor = (remaining_actions[-1] if len(remaining_actions)
+                          else getattr(processor, "last_action", None))
+                postfix, hold_candidate, hold_events = self._left_pose_hold.plan(
+                    postfix, anchor, time.monotonic(), TT_RTC_SOURCE_HZ,
+                    allow_entry=bool(np.all(np.abs(
+                        remaining_actions[:, self._left_pose_hold.indices]-LEFT_HOLD_REFERENCE
+                    ) <= self._left_pose_hold.config.entry_rad)) if len(remaining_actions) else True)
             if overlap_steps:
                 if handoff_applied:
                     return False, (
@@ -1628,6 +1654,17 @@ class ControlLoop:
             if handoff_applied:
                 self._stream_handoff_pending = True
             return False, f"policy handoff enqueue failed: {error}"
+        if hold_candidate is not None:
+            self._left_pose_hold = hold_candidate
+            for source_step, event in hold_events:
+                measured_error = (None if hold_candidate.last_feedback is None else
+                                  np.round(hold_candidate.last_feedback-LEFT_HOLD_REFERENCE, 6).tolist())
+                logger.info(
+                    "Left pose hold queued: event=%s postfix_step=%d remaining_prefix=%d "
+                    "command_left_rad=%s measured_error_rad=%s",
+                    event, source_step, len(remaining_actions),
+                    np.round(postfix[source_step, hold_candidate.indices], 7).tolist(),
+                    measured_error)
         if handoff_applied:
             logger.info(
                 "TT-RTC policy handoff ramp buffered: duration=%.3fs "
@@ -1639,10 +1676,10 @@ class ControlLoop:
             self._tt_rtc_rlt_vla_reference = vla_reference_chunk.copy()
         else:
             self._tt_rtc_rlt_vla_reference = None
-        logger.debug(
+        logger.info(
             "buffered TT-RTC postfix: policy=%s delay=%d source=%d "
             "produced=%d capture_to_enqueue=%.3fs consumed_prefix=%d "
-            "remaining_prefix=%d overlap=%d",
+            "remaining_prefix=%d overlap=%d timeline=%s",
             action_policy_mode,
             delay_steps,
             chunk.shape[0],
@@ -1651,93 +1688,170 @@ class ControlLoop:
             consumed_steps,
             remaining_actions.shape[0],
             overlap_steps,
+            getattr(processor, "timing_stats", {}),
         )
         return True, ""
 
-    def _apply_vla_right_gripper_hold_locked(
-        self,
-        postfix: np.ndarray,
-        *,
-        captured_prefix: np.ndarray,
-        action_policy_mode: str,
-        processor: ActionChunkProcessor,
-    ) -> np.ndarray:
-        """Keep a closed MLP gripper closed after switching back to VLA."""
+    def _configure_left_pose_hold_locked(self, model_path, rlt_enabled) -> None:
+        self._left_pose_hold = None
+        if not enabled_for_model(model_path):
+            return
+        if self._robot_type != "ffw_sg2_rev1" or "arm_left" not in self._action_keys:
+            raise ValueError("left pose hold requires SG2 left arm")
+        if (self._action_request_mode != ACTION_REQUEST_MODE_TT_RTC
+                or self._tt_rtc_temporal_overlap_steps
+                or self._arm_smoother is not None or self._left_arm_deadband is not None):
+            raise ValueError("left pose hold requires TT-RTC, no overlap or other arm filters")
+        if rlt_enabled:
+            # RLT's physical-action decoder owns its bundle's left-arm hold.
+            # Keep the base-only target-pose filter out of switchable sessions:
+            # applying both would alter the Actor's committed action prefix.
+            logger.info("Legacy left target-pose hold disabled for RLT session; "
+                        "the RLT bundle owns MLP left-arm behavior")
+            return
+        layout = self._robot.get_action_joint_limits(self._action_keys)
+        names = [item['name'] for item in layout]
+        wanted = [f"arm_l_joint{i}" for i in range(1, 8)]
+        if any(names.count(name) != 1 for name in wanted):
+            raise ValueError("left pose hold requires seven unique named left joints")
+        indices = [names.index(name) for name in wanted]
+        config = HoldConfig.from_environment()
+        if any(config.release_speed_rad_s > layout[i]['velocity'] for i in indices):
+            raise ValueError("left pose hold release speed exceeds URDF velocity")
+        self._left_pose_hold = LeftPoseHold(
+            indices, [layout[i]['lower'] for i in indices],
+            [layout[i]['upper'] for i in indices], config)
+        logger.info("Model-scoped left pose hold enabled: model=%s config=%s", model_path, config)
 
-        if (
-            action_policy_mode != ACTION_POLICY_BASE
-            or postfix.shape[1] <= RIGHT_GRIPPER_ACTION_INDEX
-        ):
-            return postfix
+    def _observe_left_pose_hold_locked(self, action) -> None:
+        hold = self._left_pose_hold
+        if hold is None:
+            return
+        now = time.monotonic()
+        if hold.last_observed is not None and 0 <= now-hold.last_observed < .05:
+            return
+        # The SDK reads cached joint feedback and rejects missing/stale states;
+        # this does not decode cameras or issue robot commands/services.
+        feedback = (self._robot.get_current_action_positions(self._action_keys)
+                    if self._publish_to_robot else action)
+        hold.observe(feedback, now)
 
-        switching_from_rlt = (
-            self._active_action_policy_mode == ACTION_POLICY_RLT
-            and self._pending_action_policy_mode == ACTION_POLICY_BASE
+    def _configure_left_arm_deadband_locked(self) -> None:
+        self._left_arm_deadband = None
+        if (self._robot_type != "ffw_sg2_rev1" or "arm_left" not in self._action_keys
+                or not left_arm_deadband_enabled()):
+            return
+        layout = self._robot.get_action_joint_limits(self._action_keys)
+        wanted = {f"arm_l_joint{i}" for i in range(1, 8)}
+        indices = [i for i, joint in enumerate(layout) if joint['name'] in wanted]
+        if len(indices) != 7 or {layout[i]['name'] for i in indices} != wanted:
+            raise ValueError("left arm deadband requires exactly seven named left arm joints")
+        radius = float(os.environ.get("CYCLO_LEFT_ARM_DEADBAND_RAD", "0.003"))
+        self._left_arm_deadband = PositionDeadband(
+            indices, radius, lower=[layout[i]['lower'] for i in indices],
+            upper=[layout[i]['upper'] for i in indices],
         )
-        if switching_from_rlt:
-            boundary_action = (
-                captured_prefix[-1]
-                if len(captured_prefix)
-                else getattr(processor, "last_action", None)
-            )
-            boundary_gripper = (
-                float(boundary_action[RIGHT_GRIPPER_ACTION_INDEX])
-                if boundary_action is not None
-                and len(boundary_action) > RIGHT_GRIPPER_ACTION_INDEX
-                else float("nan")
-            )
-            self._vla_right_gripper_hold_active = (
-                math.isfinite(boundary_gripper)
-                and boundary_gripper >= MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD
-                and boundary_gripper <= 1.0
-            )
-            if self._vla_right_gripper_hold_active:
-                logger.info(
-                    "MLP-to-VLA right gripper hold enabled: boundary=%.6f "
-                    "threshold=%.3f command=%.3f",
-                    boundary_gripper,
-                    MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD,
-                    MLP_TO_VLA_GRIPPER_HOLD_VALUE,
-                )
+        logger.info("Left arm position deadband enabled: radius=%.6frad joints=%s",
+                    radius, [layout[i]['name'] for i in indices])
 
-        if not self._vla_right_gripper_hold_active:
-            return postfix
-        held = postfix.copy()
-        held[:, RIGHT_GRIPPER_ACTION_INDEX] = MLP_TO_VLA_GRIPPER_HOLD_VALUE
-        return held
+    def _configure_arm_smoothing_locked(self) -> None:
+        self._arm_smoother = None
+        self._arm_smoothing_last_time = None
+        if self._robot_type != "ffw_sg2_rev1" or not smoothing_enabled():
+            return
+        layout = self._robot.get_action_joint_limits(self._action_keys)
+        names = {f"arm_{side}_joint{i}" for side in ("l", "r") for i in range(1, 8)}
+        indices = [i for i, item in enumerate(layout) if item['name'] in names]
+        if not indices:
+            return
+        config = ArmSmoothingConfig.from_environment()
+        if config.lookahead_s and not isinstance(self._processor, TTActionTimeline):
+            raise ValueError("arm trajectory lookahead requires a TT-RTC timeline")
+        if any(config.max_velocity_rad_s > layout[i]['velocity'] for i in indices):
+            raise ValueError("arm smoothing velocity exceeds configured URDF velocity")
+        self._arm_smoother = ArmCommandSmoother(
+            indices, config=config,
+            lower=[layout[i]['lower'] for i in indices],
+            upper=[layout[i]['upper'] for i in indices],
+        )
+        logger.info("SG2 independent arm smoothing enabled: %s", config)
 
-    def _apply_vla_right_gripper_command_hold_locked(
-        self,
-        action: np.ndarray,
+    def _reset_arm_smoothing_locked(self) -> None:
+        if self._left_pose_hold is not None:
+            self._left_pose_hold.clear()
+        if self._left_arm_deadband is not None:
+            self._left_arm_deadband.clear()
+        if self._arm_smoother is not None:
+            self._arm_smoother.clear()
+        self._arm_smoothing_last_time = None
+
+    def _smooth_arm_command_locked(self, action: np.ndarray) -> np.ndarray:
+        smoother = self._arm_smoother
+        if smoother is None:
+            return action
+        now = time.monotonic()
+        nominal_dt = 1.0 / self._processor.output_hz
+        if not smoother.initialized:
+            # Physical execution must start from fresh measured feedback.
+            # Preview starts from its first planned pose and sends no motion.
+            anchor = (self._robot.get_current_action_positions(self._action_keys)
+                      if self._publish_to_robot else action)
+            smoother.reset(anchor)
+            self._arm_smoothing_last_time = now
+            command = np.asarray(action, dtype=np.float64).copy()
+            command[smoother.indices] = np.asarray(anchor)[smoother.indices]
+            return command
+        elapsed = now - self._arm_smoothing_last_time
+        if elapsed <= 0:
+            raise RuntimeError("control clock did not advance")
+        if elapsed > 0.2:
+            raise RuntimeError("control command gap exceeded 200ms; fresh START/RESUME required")
+        # Never catch up a late control tick with one large position jump.
+        target = action
+        if smoother.config.lookahead_s:
+            future = self._processor.preview_action(smoother.config.lookahead_s)
+            if future is None:
+                raise RuntimeError("committed arm trajectory preview is unavailable")
+            # Grippers and other modalities retain their current source time.
+            target = np.asarray(action, dtype=np.float64).copy()
+            target[smoother.indices] = future[smoother.indices]
+        command = smoother.step(target, min(elapsed, nominal_dt))
+        self._arm_smoothing_last_time = now
+        return command
+
+    def _apply_gripper_command_threshold_locked(
+        self, action: np.ndarray,
     ) -> np.ndarray:
-        """Latch an executed VLA gripper command once it reaches the threshold."""
+        """Snap SG2 grippers after interpolation, for both preview and command.
 
-        if self._active_action_policy_mode != ACTION_POLICY_BASE:
+        This is a per-command rule, not a latch: values below 0.7 can reopen
+        the gripper. Keep the model-rate TT-RTC prefix untouched.
+        """
+        if self._robot_type != "ffw_sg2_rev1":
+            return action
+        # SG2 action group widths follow ffw_sg2_rev1_config.yaml. Resolve
+        # offsets in selected-key order, including single-arm policies.
+        widths = {
+            "arm_left": 8, "arm_right": 8, "head": 2,
+            "lift": 1, "mobile": 3, "odometry": 3,
+        }
+        if any(key not in widths for key in self._action_keys):
             return action
         command = np.asarray(action, dtype=np.float64)
-        if command.ndim != 1 or command.size <= RIGHT_GRIPPER_ACTION_INDEX:
-            return action
-
-        gripper = float(command[RIGHT_GRIPPER_ACTION_INDEX])
-        if (
-            not self._vla_right_gripper_hold_active
-            and math.isfinite(gripper)
-            and MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD <= gripper <= 1.0
+        if command.ndim != 1 or command.size != sum(
+            widths[key] for key in self._action_keys
         ):
-            self._vla_right_gripper_hold_active = True
-            logger.info(
-                "VLA right gripper hold enabled during inference: "
-                "command=%.6f threshold=%.3f fixed=%.3f",
-                gripper,
-                MLP_TO_VLA_GRIPPER_HOLD_THRESHOLD,
-                MLP_TO_VLA_GRIPPER_HOLD_VALUE,
-            )
-
-        if not self._vla_right_gripper_hold_active:
             return action
-        held = command.copy()
-        held[RIGHT_GRIPPER_ACTION_INDEX] = MLP_TO_VLA_GRIPPER_HOLD_VALUE
-        return held
+        result = command.copy()
+        offset = 0
+        for key in self._action_keys:
+            if key in ("arm_left", "arm_right"):
+                index = offset + 7
+                value = result[index]
+                if math.isfinite(value) and value >= GRIPPER_COMMAND_THRESHOLD:
+                    result[index] = GRIPPER_COMMAND_VALUE
+            offset += widths[key]
+        return result
 
     @staticmethod
     def _smooth_rlt_chunk_boundary(
@@ -1828,8 +1942,6 @@ class ControlLoop:
         if self._pending_action_policy_mode != action_policy_mode:
             return
         self._active_action_policy_mode = action_policy_mode
-        if action_policy_mode == ACTION_POLICY_RLT:
-            self._vla_right_gripper_hold_active = False
         self._active_rlt_robot_override = (
             bool(self._pending_rlt_robot_override)
             if action_policy_mode == ACTION_POLICY_RLT
@@ -1887,6 +1999,7 @@ class ControlLoop:
         Velocity-like robot modalities receive their existing idle command
         immediately because no subsequent control-loop tick runs while latched.
         """
+        self._reset_arm_smoothing_locked()
         self._record_rlt_event('buffer_cleared', reason=reason)
         message = str(reason or "TT-RTC request failed; inference paused")
         self._running = False
@@ -2018,8 +2131,8 @@ class ControlLoop:
         logger.info("action policy switched at chunk boundary: %s", target)
         self._mode_condition.notify_all()
 
-    def _tt_rtc_base_restart_pending(self) -> bool:
-        """One-shot zero-prefix restart owned by the pending MLP->VLA switch."""
+    def _tt_rtc_base_switch_pending(self) -> bool:
+        """An outstanding MLP->VLA switch must fail closed on timeout."""
         return (
             self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC
             and self._active_action_policy_mode == ACTION_POLICY_RLT
@@ -2041,8 +2154,6 @@ class ControlLoop:
         if self._action_request_mode == ACTION_REQUEST_MODE_SYNC:
             return processor.buffer_size <= 0
         if self._action_request_mode == ACTION_REQUEST_MODE_TT_RTC:
-            if self._tt_rtc_base_restart_pending():
-                return processor.buffer_size == 0
             return processor.buffer_size <= self._tt_rtc_refill_threshold(
                 action_policy_mode=action_policy_mode,
             )

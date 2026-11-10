@@ -80,6 +80,15 @@ def _write_groot(path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize("relative", ["Dongkkka/Grootn17_Drill_Into_Dynamixel_VT_5K", "groot/Dongkkka/legacy"])
+def test_checkpoint_supports_current_and_legacy_model_layouts(tmp_path, monkeypatch, relative):
+    model_root = tmp_path / "model"
+    checkpoint = _write_groot(model_root / relative)
+    assert Path("/workspace/model") in service.RLT_STAGE1_GROOT_ROOTS
+    monkeypatch.setattr(service, "RLT_STAGE1_GROOT_ROOTS", (model_root,))
+    assert service._resolve_groot_checkpoint(str(checkpoint)) == checkpoint
+
+
 def _write_completed_stage1_run(
     output_root: Path,
     *,

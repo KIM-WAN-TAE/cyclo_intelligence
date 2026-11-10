@@ -88,7 +88,7 @@ const renderSection = (props = {}) => {
   testStore.dispatch(selectRobotType('ffw_sg2_rev1'));
   const view = render(
     <Provider store={testStore}>
-      <OfflineRLTrainingSection {...props} />
+      <OfflineRLTrainingSection grootOnly={false} {...props} />
     </Provider>
   );
   return { ...view, testStore };
@@ -198,6 +198,26 @@ describe('OfflineRLTrainingSection', () => {
     expected
   ) => {
     expect(reconcileAlgorithmForPolicy('stale_algorithm', policyModel)).toBe(expected);
+  });
+
+  test('GR00T-only workspace recovers running tokens without offering other trainers', async () => {
+    getRLTStage1Status.mockResolvedValue({ status: 'running', phase: 'extracting', percentage: 40, completed_samples: 40, total_samples: 100, job_id: 'existing-token-job' });
+    renderSection({ grootOnly: true });
+    await waitFor(() => expect(getRLTStage1Status).toHaveBeenCalled());
+    const policies = within(screen.getByRole('group', { name: 'Policy model' }));
+    expect(policies.getByText('GR00T')).toBeVisible();
+    expect(policies.queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'RL algorithm' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'SAC' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'RL Token Training' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'ACT' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Diffusion Transformer' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pi0.5' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'TD3' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Critic Warm-up' })).not.toBeInTheDocument();
+    expect(startRLTStage1Training).not.toHaveBeenCalled();
+    expect(stopRLTStage1Training).not.toHaveBeenCalled();
+    expect(getOfflineRLStatus).not.toHaveBeenCalled();
   });
 
   beforeEach(() => {
@@ -2629,7 +2649,7 @@ describe('OfflineRLTrainingSection', () => {
     expect(screen.queryByTestId('rlt-architecture-diagram')).not.toBeInTheDocument();
   });
 
-  test('starts a new GR00T RLT lineage from the latest trained RL Token Encoder', async () => {
+  test.each(['success_only', 'all'])('starts a new GR00T RLT lineage with %s Actor warmup data', async (scope) => {
     const seedBundlePath = '/workspace/checkpoint/rlt/stage1/run';
     const encoderPath = '/workspace/checkpoint/rlt/stage1/run/artifacts/rl_token_encoder.pt';
     const grootPath = '/workspace/model/groot/showroom';
@@ -2665,6 +2685,13 @@ describe('OfflineRLTrainingSection', () => {
     await waitFor(() => expect(screen.getByLabelText('RLT weight initialization'))
       .toHaveValue('new'));
     expect(screen.getByLabelText('RLT training source')).toHaveTextContent(seedBundlePath);
+    expect(screen.getByLabelText('RLT Actor warmup data')).toHaveValue('success_only');
+    fireEvent.change(screen.getByLabelText('RLT training purpose'), { target: { value: 'critic_warmup' } });
+    fireEvent.change(screen.getByLabelText('RLT training purpose'), { target: { value: 'actor_warmup' } });
+    expect(screen.getByLabelText('RLT Actor warmup data')).toHaveValue('success_only');
+    if (scope === 'all') {
+      fireEvent.change(screen.getByLabelText('RLT Actor warmup data'), { target: { value: 'all' } });
+    }
     expect(screen.queryByRole('button', { name: 'New' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('RL Token Source')).not.toBeInTheDocument();
@@ -2681,7 +2708,7 @@ describe('OfflineRLTrainingSection', () => {
       initialization_mode: 'new',
       replay_bundle_path: replayBundlePath,
       training_phase: 'actor_warmup',
-      actor_warmup_data_scope: 'all',
+      actor_warmup_data_scope: scope,
       dataset_paths: ['/workspace/lerobot/data_epoch_0000/task_lerobot_v30'],
       groot_checkpoint: grootPath,
       rl_token_encoder_path: encoderPath,
@@ -2883,7 +2910,7 @@ describe('OfflineRLTrainingSection', () => {
       initialization_mode: 'resume',
       replay_bundle_path: '',
       training_phase: 'actor_warmup',
-      actor_warmup_data_scope: 'all',
+      actor_warmup_data_scope: 'success_only',
       dataset_paths: ['/workspace/lerobot/data_epoch_0001/task_lerobot_v30'],
       groot_checkpoint: '',
       expected_groot_checkpoint: '/workspace/model/groot/showroom',

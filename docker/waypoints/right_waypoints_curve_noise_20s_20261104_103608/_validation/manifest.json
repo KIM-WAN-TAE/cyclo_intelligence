@@ -1,0 +1,660 @@
+{
+  "files": 10,
+  "waypoints_per_file": 493,
+  "all_passed": true,
+  "max_total_error_s": 6.501466032204917e-13,
+  "max_insertion_xy_error_mm": 0.0016979253226950927,
+  "max_command_step_rad": 0.0313858367627223,
+  "records": [
+    {
+      "passed": true,
+      "variant": 1,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 0.7999999999999771,
+      "corner_offset_mm": [
+        0.7608452130361228,
+        0.24721359549995792,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "23c5d7346dfc77166fbfb605efd00c1798272f4ceef59c0507cc4bab246e5e16"
+    },
+    {
+      "passed": true,
+      "variant": 2,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 0.9333333333333392,
+      "corner_offset_mm": [
+        0.5485995688063082,
+        0.7550825280832842,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "8bb052ae5b496a38d75fa0afa33cc4d82b78f317c9d57c0f5811d046abf332f2"
+    },
+    {
+      "passed": true,
+      "variant": 3,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.066666666666667,
+      "corner_offset_mm": [
+        6.53144959545255e-17,
+        1.0666666666666667,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "9391c426a0d2fd95d36116b2485b5d916644a70b03e778b6540d035c20d9efc8"
+    },
+    {
+      "passed": true,
+      "variant": 4,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.2000000000000122,
+      "corner_offset_mm": [
+        -0.7053423027509677,
+        0.9708203932499369,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "efc4e13f015f34a8bccc354d14c66ad18c858b5800f68973a630281d85337e03"
+    },
+    {
+      "passed": true,
+      "variant": 5,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.3333333333333128,
+      "corner_offset_mm": [
+        -1.2680753550602049,
+        0.41202265916659675,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "26d9d519b281d12fc6b5ae4346bfbe325e69dc1d0fd28781c5f86400a6aa3f09"
+    },
+    {
+      "passed": true,
+      "variant": 6,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.4666666666666597,
+      "corner_offset_mm": [
+        -1.3948828905662254,
+        -0.45322492508325607,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 222,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "1c3f4375be1a80686d447c15584f36ae36b22e37b30bc99039f03686b4402faa"
+    },
+    {
+      "passed": true,
+      "variant": 7,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.6000000000000054,
+      "corner_offset_mm": [
+        -0.9404564036679572,
+        -1.2944271909999159,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 222,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "c084f0f24ac44a610e43f6f3dbac51da50ac51e7a3807a4fdcd3000fdd95601c"
+    },
+    {
+      "passed": true,
+      "variant": 8,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.7333333333333332,
+      "corner_offset_mm": [
+        -3.1840816777831187e-16,
+        -1.7333333333333334,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 222,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "7623df8a65806c6385f9f424718694ec198ee099ff37978706ff0a56c7b0e473"
+    },
+    {
+      "passed": true,
+      "variant": 9,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.8666666666666785,
+      "corner_offset_mm": [
+        1.097199137612616,
+        -1.5101650561665687,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "683fc7663e1016b6b2c34f4b81ee2a67674c545e1619d94030d6202791b2f257"
+    },
+    {
+      "passed": true,
+      "variant": 10,
+      "waypoints": 493,
+      "samples": 2014,
+      "total_s": 20.00000000000065,
+      "total_error_s": 6.501466032204917e-13,
+      "max_command_step_rad": 0.0313858367627223,
+      "max_insertion_xy_error_mm": 0.0016979253226950927,
+      "max_insertion_orientation_error_deg": 0.00016415701618938445,
+      "dwell_checks": [
+        {
+          "waypoint": 8,
+          "dwell_s": 1.0,
+          "samples": 99
+        },
+        {
+          "waypoint": 186,
+          "dwell_s": 0.5,
+          "samples": 49
+        },
+        {
+          "waypoint": 247,
+          "dwell_s": 1.5,
+          "samples": 149
+        },
+        {
+          "waypoint": 311,
+          "dwell_s": 0.5,
+          "samples": 49
+        }
+      ],
+      "max_position_deviation_mm": 1.9999999999999958,
+      "corner_offset_mm": [
+        1.902113032590307,
+        -0.6180339887498952,
+        0.0
+      ],
+      "fixed_insertion_targets_verified": true,
+      "all_targets_verified": true,
+      "isolated_ros_domain": 221,
+      "planner_sha256": "fea347e68cbf684e665e35f16df37ef842a4eba4c9e826d3f55877b964bcf198",
+      "publish_enabled": false,
+      "direct_action_enabled": false,
+      "robot_motion_executed": false,
+      "collision_check_performed": false,
+      "timing_result": {
+        "success": true,
+        "duration_s": 0.03353658536585366,
+        "updated": 492,
+        "excluded": 0,
+        "max_error_s": 5.528043300895291e-14,
+        "reference": "live_joint_state",
+        "verified": true,
+        "total_s": 20.00000000000065,
+        "target_total_s": 20.0,
+        "total_error_s": 6.501466032204917e-13,
+        "alignment_s": 0.13999999999999999,
+        "execution_total_s": 20.14000000000065,
+        "fixed_s": 3.5,
+        "mode": "scheduled",
+        "message": "전체 전송시간 검증 완료 · 첫 지점부터 마지막 지점까지 20.000초 / 목표 20.000초 · 492개 구간 배정 · 0개 구간 보존 · 첫 지점 정렬 0.140초 별도"
+      },
+      "output_sha256": "0163ea55304910985f9f764ca079d844fc3c315ebf46166b9a1c4c533a2e3231"
+    }
+  ]
+}

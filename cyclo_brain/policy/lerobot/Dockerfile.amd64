@@ -105,6 +105,10 @@ RUN uv pip install "eclipse-zenoh>=1.6.0,<1.7.0" rosbags>=0.11.0 GitPython>=3.1.
     && mkdir -p /zenoh_sdk /robot_client_sdk /action_chunk_processing_sdk /orchestrator_config \
                 /policy_runtime /app
 
+RUN printf 'scikit-build-core==0.9.10\n' > /tmp/ruckig-build-constraints.txt \
+    && CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install --no-cache \
+       --build-constraints /tmp/ruckig-build-constraints.txt ruckig==0.15.3
+
 # s6 unit files come from cyclo_brain/policy/common/. Generic across all
 # policy backends — never edited per-policy.
 COPY common/s6-services/ /etc/s6-overlay/s6-rc.d/

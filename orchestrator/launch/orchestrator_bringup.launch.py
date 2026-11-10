@@ -17,10 +17,11 @@
 # Author: Dongyun Kim
 
 import os
+import fcntl
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 
@@ -30,6 +31,30 @@ def _env_int(name, default):
         return int(os.environ.get(name, default))
     except (TypeError, ValueError):
         return int(default)
+
+
+def _acquire_instance_lock(path=None):
+    domain = os.environ.get('ROS_DOMAIN_ID', '0')
+    path = path or f'/tmp/cyclo-orchestrator-domain-{domain}.lock'
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise RuntimeError(
+            f'Cyclo bringup is already running in ROS_DOMAIN_ID={domain}. '
+            'Use the existing instance; stop it before restarting.') from exc
+    os.set_inheritable(fd, False)
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    # Keep this descriptor open in the launch process. Children do not inherit
+    # it, and the OS releases the lock when the launch process exits.
+    return fd
+
+
+def _lock_instance_on_launch(context):
+    _acquire_instance_lock()
+    return []
 
 
 def generate_launch_description():
@@ -78,6 +103,9 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        # ROS may load this description repeatedly while inspecting includes.
+        # Acquire the lock only when executing, before starting any nodes.
+        OpaqueFunction(function=_lock_instance_on_launch),
         orchestrator_launch,
         rosbridge_websocket_node,
         rosbag_recorder_node,

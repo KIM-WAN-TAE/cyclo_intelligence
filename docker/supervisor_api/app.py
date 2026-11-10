@@ -671,7 +671,10 @@ _REQUIRED_BACKEND_MOUNTS: Dict[str, tuple[str, ...]] = {
     ),
 }
 
-_GROOT_MODEL_ROOT = "/workspace/model/groot"
+# Manually installed checkpoints share /workspace/model with backend-scoped
+# downloads. The model picker/runtime accept both layouts, so TRT status and
+# build must use the same workspace boundary.
+_GROOT_MODEL_ROOT = "/workspace/model"
 _GROOT_TT_RTC_ENGINE_NAME = "dit_model_bf16_ttrtc.trt"
 _GROOT_LEGACY_TT_RTC_ENGINE_NAME = "dit_model_tt_rtc_bf16.trt"
 

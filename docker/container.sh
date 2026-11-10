@@ -100,6 +100,9 @@ prepare_host_mounts() {
     ensure_host_dir "${workspace_dir}/model"
     ensure_host_dir "${workspace_dir}/model/lerobot"
     ensure_host_dir "${workspace_dir}/model/groot"
+    # RLT file browsers must work before the first training run creates outputs.
+    ensure_host_dir "${workspace_dir}/checkpoint/rlt/stage1"
+    ensure_host_dir "${workspace_dir}/checkpoint/rlt/stage2"
     ensure_host_dir "$huggingface_dir"
 
     workspace_real="$(canonical_path "$workspace_dir")"

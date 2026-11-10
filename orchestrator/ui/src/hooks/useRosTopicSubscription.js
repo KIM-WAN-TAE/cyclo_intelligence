@@ -77,6 +77,7 @@ export function useRosTopicSubscription() {
   const hfStatusTopicRef = useRef(null);
   const actionEventTopicRef = useRef(null);
   const recordingMonitorTopicRef = useRef(null);
+  const commandSourceStatusTopicRef = useRef(null);
   const joystickModeTopicRef = useRef(null);
   // HOME only seeds task_info once. Record/Inference pages accept later
   // backend echoes so multiple browser tabs stay in sync.
@@ -207,6 +208,8 @@ export function useRosTopicSubscription() {
     unsubscribeFromTopic(hfStatusTopicRef, 'HF status');
     unsubscribeFromTopic(actionEventTopicRef, 'Action event');
     unsubscribeFromTopic(recordingMonitorTopicRef, 'Recording monitor');
+    unsubscribeFromTopic(commandSourceStatusTopicRef, 'Command source status');
+    dispatch(setRecordingMonitor({ arbiter: null }));
     unsubscribeFromTopic(joystickModeTopicRef, 'Joystick mode');
 
     // Reset transition trackers
@@ -736,6 +739,30 @@ export function useRosTopicSubscription() {
     try {
       const ros = await rosConnectionManager.getConnection(rosbridgeUrl);
       if (!ros) return;
+      if (!commandSourceStatusTopicRef.current) {
+        commandSourceStatusTopicRef.current = new ROSLIB.Topic({
+          ros,
+          name: '/command_source_arbiter/status',
+          messageType: 'std_msgs/msg/String',
+          queue_length: 1,
+          throttle_rate: 1000,
+        });
+        commandSourceStatusTopicRef.current.subscribe((msg) => {
+          try {
+            const status = JSON.parse(msg.data);
+            if (!status || typeof status.mode !== 'string') return;
+            dispatch(setRecordingMonitor({ arbiter: {
+              mode: status.mode,
+              fault: status.fault || '',
+              publisher_conflict: status.publisher_conflict || '',
+              receivedAtMs: Date.now(),
+            } }));
+          } catch (_) {
+            // A malformed status must never turn a missing command into Idle.
+            dispatch(setRecordingMonitor({ arbiter: null }));
+          }
+        });
+      }
       if (recordingMonitorTopicRef.current) return;
 
       recordingMonitorTopicRef.current = new ROSLIB.Topic({
