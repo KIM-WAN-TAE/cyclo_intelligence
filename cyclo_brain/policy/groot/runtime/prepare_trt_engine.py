@@ -117,6 +117,8 @@ def main() -> int:
     try:
         LOGGER.info("Loading GR00T policy from: %s", args.model_path)
         inference._sync_hf_token_for_gated_backbones()
+        from runtime.full_frame_processor import ensure_full_frame_processor_support
+        ensure_full_frame_processor_support(args.model_path)
         inference.policy = Gr00tPolicy(
             embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
             model_path=args.model_path,

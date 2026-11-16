@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import ast
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Mapping, Optional
 
@@ -43,6 +44,7 @@ import numpy as np
 import torch
 
 try:
+    from runtime.full_frame_processor import ensure_full_frame_processor_support
     from runtime.tt_rtc import (
         TT_RTC_ACTION_DIM,
         TT_RTC_ACTION_HORIZON,
@@ -55,6 +57,7 @@ try:
         validate_tt_rtc_model_contract,
     )
 except ModuleNotFoundError:  # pragma: no cover - repository-local import path.
+    from cyclo_brain.policy.groot.runtime.full_frame_processor import ensure_full_frame_processor_support
     from cyclo_brain.policy.groot.runtime.tt_rtc import (
         TT_RTC_ACTION_DIM,
         TT_RTC_ACTION_HORIZON,
@@ -235,9 +238,10 @@ def build_trt_engine(
                 policy.get_action(observation)
             else:
                 rtc = tt_rtc_capability.payload["training_time_rtc"]
+                capture_delay = rtc["max_delay_steps"]
                 policy.get_action_tt_rtc(
-                    observation, delay_steps=6, action_horizon=rtc["action_horizon"],
-                    committed_action_prefix=np.zeros((1, 6, rtc["action_dimension"]), dtype=np.float32),
+                    observation, delay_steps=capture_delay, action_horizon=rtc["action_horizon"],
+                    committed_action_prefix=np.zeros((1, capture_delay, rtc["action_dimension"]), dtype=np.float32),
                 )
     finally:
         hook.remove()
@@ -506,6 +510,7 @@ class GR00TInference:
             self._sync_hf_token_for_gated_backbones()
 
             self._tt_rtc_trt_ready = False
+            ensure_full_frame_processor_support(model_path)
             self.policy = Gr00tPolicy(
                 embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
                 model_path=model_path,
@@ -688,12 +693,19 @@ class GR00TInference:
             self._cuda_execution = None
             if getattr(request, "action_request_mode", "") == TT_RTC_REQUEST_MODE:
                 from runtime.tt_rtc_trt import install_tt_rtc_dit
-                install_tt_rtc_dit(self.policy, engine_path)
-                self._tt_rtc_trt_ready = True
                 if _env_flag("CYCLO_GROOT_DEDICATED_CUDA_STREAM", True):
                     from runtime.cuda_execution import InferenceStream
                     self._cuda_execution = InferenceStream()
                     self.logger.info("TT-RTC inference uses a dedicated CUDA stream")
+                execution = (self._cuda_execution.activate()
+                             if self._cuda_execution is not None else nullcontext())
+                with execution:
+                    install_tt_rtc_dit(
+                        self.policy, engine_path,
+                        use_cuda_graph=(bool(getattr(request, "rlt_enabled", False))
+                                        and _env_flag("CYCLO_GROOT_TRT_CUDA_GRAPH", True)),
+                    )
+                self._tt_rtc_trt_ready = True
             else:
                 replace_dit_with_tensorrt(self.policy, engine_path)
             self.logger.info("DiT accelerated with TensorRT: %s", engine_path)
@@ -1237,16 +1249,31 @@ class GR00TInference:
 
     def get_action_chunk(self, request) -> dict:
         adapter = self._rlt_adapter
-        if adapter is not None and hasattr(adapter, 'inference_slot'):
-            with adapter.inference_slot():
-                return self._get_action_chunk(request)
-        # RLT owns its training/inference synchronization separately. Keep
-        # the complete base request on one stream, including tensor creation
-        # and CPU action decoding, so TRT never enqueues on the default stream.
-        if adapter is None and self._cuda_execution is not None:
-            with self._cuda_execution.activate():
-                return self._get_action_chunk(request)
-        return self._get_action_chunk(request)
+        slot = (adapter.inference_slot()
+                if adapter is not None and hasattr(adapter, 'inference_slot')
+                else nullcontext())
+        # The RLT slot excludes training; it does not select a CUDA stream.
+        # Acquire it before ordering GPU work so the latest training writes
+        # precede either base or RLT inference. Restore stream dependencies
+        # before releasing the slot, including on inference failures.
+        with slot:
+            execution = (self._cuda_execution.activate()
+                         if self._cuda_execution is not None else nullcontext())
+            with execution:
+                head = getattr(getattr(self.policy, "model", None), "action_head", None)
+                graph = getattr(head, "_cyclo_tt_rtc_velocity_graph", None)
+                if graph is None:
+                    return self._get_action_chunk(request)
+                # Paced, recorded-observation comparisons supported RLT use;
+                # base-route tail latency did not improve consistently.
+                enabled = graph.enabled
+                graph.enabled = enabled and str(
+                    getattr(request, "action_policy_mode", "base") or "base"
+                ).strip().lower() == "rlt"
+                try:
+                    return self._get_action_chunk(request)
+                finally:
+                    graph.enabled = enabled
 
     def _get_action_chunk(self, request) -> dict:
         """Build observation from RobotClient, run inference, return action chunk."""

@@ -156,26 +156,55 @@ class GR00TEngineFactoryTests(unittest.TestCase):
         self.assertTrue(engine.get_action_chunk(object())['success'])
         self.assertEqual(calls, ['enter', 'infer', 'exit'])
 
-    def test_rlt_keeps_its_own_inference_synchronization(self):
+    def test_rlt_bundle_keeps_lock_and_cuda_stream_for_both_routes(self):
         spec = importlib.util.spec_from_file_location('groot_rlt_cuda_route_test', INFERENCE_ENGINE)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         engine = module.create_engine()
         calls = []
 
-        def forbidden():
-            self.fail('RLT must not enter the base CUDA stream')
+        @contextmanager
+        def activate():
+            calls.append('stream_enter')
+            try:
+                yield
+            finally:
+                calls.append('stream_exit')
 
         @contextmanager
         def slot():
-            calls.append('slot')
-            yield
+            calls.append('slot_enter')
+            try:
+                yield
+            finally:
+                calls.append('slot_exit')
 
-        engine._cuda_execution = types.SimpleNamespace(activate=forbidden)
+        engine._cuda_execution = types.SimpleNamespace(activate=activate)
         engine._rlt_adapter = types.SimpleNamespace(inference_slot=slot)
-        engine._get_action_chunk = lambda request: calls.append('infer') or {'success': True}
-        self.assertTrue(engine.get_action_chunk(object())['success'])
-        self.assertEqual(calls, ['slot', 'infer'])
+        graph = types.SimpleNamespace(enabled=True)
+        engine.policy = types.SimpleNamespace(model=types.SimpleNamespace(
+            action_head=types.SimpleNamespace(_cyclo_tt_rtc_velocity_graph=graph)))
+        def infer(request):
+            calls.append(request.action_policy_mode)
+            self.assertEqual(graph.enabled, request.graph_enabled and request.action_policy_mode == 'rlt')
+            if request.fail:
+                raise RuntimeError('inference failed')
+            return {'success': True}
+        engine._get_action_chunk = infer
+        for mode, graph_enabled in (('base', True), ('rlt', True), ('rlt', False)):
+            for fail in (False, True):
+                calls.clear()
+                graph.enabled = graph_enabled
+                request = types.SimpleNamespace(action_policy_mode=mode, fail=fail,
+                                                graph_enabled=graph_enabled)
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, 'inference failed'):
+                        engine.get_action_chunk(request)
+                else:
+                    self.assertTrue(engine.get_action_chunk(request)['success'])
+                self.assertEqual(calls, ['slot_enter', 'stream_enter', mode,
+                                         'stream_exit', 'slot_exit'])
+                self.assertEqual(graph.enabled, graph_enabled)
 
     def test_policy_update_commands_check_bundle_and_leave_action_route_unchanged(self):
         spec = importlib.util.spec_from_file_location('groot_policy_update_test', INFERENCE_ENGINE)
@@ -249,10 +278,15 @@ class GR00TEngineFactoryTests(unittest.TestCase):
                             remove=lambda: events.append('remove_hook'),
                         ),
                     )))
+                    def capture_tt_rtc(*args, **kwargs):
+                        self.assertEqual(kwargs['delay_steps'], 9)
+                        self.assertEqual(kwargs['committed_action_prefix'].shape, (1, 9, 16))
+                        events.append('capture_tt_rtc')
+
                     policy = types.SimpleNamespace(
                         model=model,
                         get_action=lambda *_: events.append('capture'),
-                        get_action_tt_rtc=lambda *a, **kw: events.append('capture_tt_rtc'),
+                        get_action_tt_rtc=capture_tt_rtc,
                     )
                     module.DiTInputCapture = lambda: types.SimpleNamespace(
                         captured=True, vl_embs=np.zeros((1, 20, 8)), hook_fn=lambda *a: None,
@@ -280,7 +314,7 @@ class GR00TEngineFactoryTests(unittest.TestCase):
                         ),
                     )
                     capability = types.SimpleNamespace(payload={'training_time_rtc': {
-                        'action_horizon': 32, 'action_dimension': 16,
+                        'action_horizon': 32, 'action_dimension': 16, 'max_delay_steps': 9,
                     }}) if tt_rtc else None
                     module.build_trt_engine(policy, {}, str(Path(temporary) / 'test.trt'),
                         workspace_mb=4096, tt_rtc_capability=capability,

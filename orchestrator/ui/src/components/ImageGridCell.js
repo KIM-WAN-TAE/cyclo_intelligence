@@ -14,11 +14,12 @@
 //
 // Author: Kiwoong Park
 
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { MdClose, MdScreenRotation } from 'react-icons/md';
 import { useSelector } from 'react-redux';
-import { CYCLO_WEB_VIDEO_SERVER_PORT } from '../config/runtimeConfig';
+import { CYCLO_UI_PORT } from '../config/runtimeConfig';
+import { startCameraPreview } from '../utils/cameraPreview';
 
 const normalizeRotationDegrees = (value) => {
   const numeric = Number(value);
@@ -113,8 +114,11 @@ export default function ImageGridCell({
   const normalizedImageFit = normalizeImageFit(imageFit);
   const containImage = normalizedImageFit === 'contain';
   const rosHost = useSelector((state) => state.ros.rosHost);
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden);
+  const streamActive = isActive && pageVisible;
   const containerRef = useRef(null);
   const currentImgRef = useRef(null);
+  const stopPreviewRef = useRef(null);
   const isCreatingRef = useRef(false);
   const cancelRef = useRef(false);
   const retryTimerRef = useRef(null);
@@ -144,29 +148,23 @@ export default function ImageGridCell({
   }, [aspectRatio, containImage, coverCell, swapsDimensions]);
 
   const destroyImage = useCallback(() => {
-    // Signal any in-flight createImage waiting on the staggered delay to bail.
+    // Prevent errors from a disconnected image from reviving its stream.
     cancelRef.current = true;
+    stopPreviewRef.current?.();
+    stopPreviewRef.current = null;
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
     if (currentImgRef.current) {
       const el = currentImgRef.current;
-      const img = el.tagName === 'IMG' ? el : el.querySelector('img');
-      if (img) {
-        // Detach handlers BEFORE clearing src so the late-fired onerror that
-        // src='' triggers can't schedule a retry that revives the stream.
-        img.onerror = null;
-        img.onload = null;
-        img.src = '';
-      }
       if (el.parentNode) el.parentNode.removeChild(el);
       currentImgRef.current = null;
     }
   }, []);
 
-  const createImage = useCallback(async () => {
-    if (!topic || !topic.trim() || !isActive || !containerRef.current) return;
+  const createImage = useCallback(() => {
+    if (!topic || !topic.trim() || !streamActive || !containerRef.current) return;
     if (isCreatingRef.current) return;
 
     isCreatingRef.current = true;
@@ -175,25 +173,13 @@ export default function ImageGridCell({
     cancelRef.current = false;
 
     try {
-      const staggeredDelay = (idx === 0 || idx === 2) ? 300 : 0;
-      if (staggeredDelay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, staggeredDelay));
-      }
-
-      if (cancelRef.current || !topic || !topic.trim() || !isActive || !containerRef.current) return;
-
-      const img = document.createElement('img');
-      const timestamp = Date.now();
-      // web_video_server expects base topic (e.g. .../image_raw); use default_transport=compressed to subscribe to CompressedImage
-      // Do not encode slashes: server rejects %2F and expects literal /
-      const streamTopic = topic.endsWith('/compressed') ? topic.slice(0, -11) : topic;
-      img.src = `http://${rosHost}:${CYCLO_WEB_VIDEO_SERVER_PORT}/stream?quality=50&type=ros_compressed&default_transport=compressed&topic=${streamTopic}&t=${timestamp}`;
-      img.alt = topic;
+      const img = document.createElement('canvas');
+      img.setAttribute('role', 'img');
+      img.setAttribute('aria-label', topic);
 
       img.onclick = (e) => e.stopPropagation();
-      img.onerror = () => {
-        // Late-fired error after destroyImage (src='' triggers onerror) must
-        // not schedule a retry — cancelRef tells us we're already torn down.
+      const onError = () => {
+        // An obsolete worker must not revive a disconnected camera.
         if (cancelRef.current) return;
         if (retryCountRef.current >= MAX_RETRIES) {
           console.error(`Image stream failed after ${MAX_RETRIES} retries for idx ${idx}, topic: ${topic}`);
@@ -204,16 +190,20 @@ export default function ImageGridCell({
         console.warn(`Image stream error for idx ${idx}, retrying in ${delay}ms (${retryCountRef.current}/${MAX_RETRIES})`);
         retryTimerRef.current = setTimeout(() => {
           if (cancelRef.current) return;
-          if (isActive && topic && containerRef.current) {
+          if (streamActive && topic && containerRef.current) {
             destroyImage();
             isCreatingRef.current = false;
             createImage();
           }
         }, delay);
       };
-      img.onload = () => {
+      const onLoad = () => {
+        if (cancelRef.current) return;
         retryCountRef.current = 0;
       };
+      stopPreviewRef.current = startCameraPreview(img, {
+        host: rosHost, port: CYCLO_UI_PORT, topic, onLoad, onError,
+      });
 
       if (rotate) {
         const wrapper = document.createElement('div');
@@ -253,7 +243,7 @@ export default function ImageGridCell({
     }
   }, [
     topic,
-    isActive,
+    streamActive,
     rosHost,
     idx,
     rotate,
@@ -263,6 +253,12 @@ export default function ImageGridCell({
     destroyImage,
     sizeRotatedWrapper,
   ]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => setPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   useEffect(() => {
     if (!(coverCell || containImage) || !rotate || typeof ResizeObserver === 'undefined') {
@@ -285,11 +281,13 @@ export default function ImageGridCell({
 
   useEffect(() => {
     retryCountRef.current = 0;
-    if (topic && topic.trim() !== '' && isActive) {
-      createImage().catch((error) => {
+    if (topic && topic.trim() !== '' && streamActive) {
+      try {
+        createImage();
+      } catch (error) {
         console.error(`Error creating image stream for idx ${idx}:`, error);
         isCreatingRef.current = false;
-      });
+      }
     } else {
       destroyImage();
     }
@@ -299,7 +297,7 @@ export default function ImageGridCell({
       retryCountRef.current = 0;
       destroyImage();
     };
-  }, [topic, isActive, rosHost, idx, createImage, destroyImage]);
+  }, [topic, streamActive, rosHost, idx, createImage, destroyImage]);
 
   useEffect(() => {
     return () => { destroyImage(); };

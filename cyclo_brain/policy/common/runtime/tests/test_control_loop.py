@@ -340,6 +340,91 @@ class ControlLoopSafetyTests(unittest.TestCase):
         self.assertEqual(len(robot.commands), 0)
         self.assertEqual(len(robot.previews), 0)
 
+    def _make_sync_hold_loop(self):
+        action = np.linspace(-0.2, 0.2, 16)
+        action[[7, 15]] = .95
+        robot = FakeRobot()
+        loop = self._make_loop(FakeProcessor(actions=[action], buffer_size=0), robot)
+        loop._publish_to_robot = True
+        loop._robot_type = "ffw_sg2_rev1"
+        loop._action_keys = ["arm_left", "arm_right"]
+        loop._action_request_mode = "sync"
+        loop._requester = SimpleNamespace(get_action_timeout_s=1.0)
+        loop._request_thread = SimpleNamespace(is_alive=lambda: True)
+        with patch("main_runtime.control_loop.time.monotonic", return_value=0.0):
+            loop.tick()
+        return loop, robot
+
+    def test_sync_slow_refill_keeps_exact_last_conditioned_positions_leased(self):
+        loop, robot = self._make_sync_hold_loop()
+        target = robot.commands[-1][0].copy()
+        self.assertEqual(target[7], .9)
+        self.assertEqual(target[15], .9)
+        # Reproduce a .85s refill exceeding the arbiter's .6s streaming lease.
+        # Every live control tick must publish the same target, including grips.
+        for now in np.arange(.05, .9, .05):
+            with patch("main_runtime.control_loop.time.monotonic", return_value=now):
+                loop.tick()
+            np.testing.assert_array_equal(robot.commands[-1][0], target)
+        self.assertEqual(len(robot.commands), 18)
+        self.assertEqual(len(robot.previews), 1)
+        self.assertTrue(loop._running)
+        self.assertEqual(loop._sync_position_hold[1], 0.0)
+
+    def test_sync_hold_deadline_pauses_and_invalidates_late_response(self):
+        loop, robot = self._make_sync_hold_loop()
+        generation = loop._generation
+        with patch("main_runtime.control_loop.time.monotonic", return_value=1.01):
+            loop.tick()
+        self.assertFalse(loop._running)
+        self.assertGreater(loop._generation, generation)
+        self.assertIsNone(loop._sync_position_hold)
+        self.assertEqual(len(robot.commands), 1)
+        loop._request_and_buffer("", generation, "sync")
+        self.assertEqual(loop._processor.pushed_chunks, [])
+
+    def test_sync_hold_does_not_survive_pause_or_failed_request(self):
+        for failure in [False, True]:
+            with self.subTest(failure=failure):
+                loop, robot = self._make_sync_hold_loop()
+                if failure:
+                    loop._handle_action_request_failure(
+                        loop._generation, "base", "engine failed",
+                        action_request_mode="sync",
+                    )
+                else:
+                    loop.pause()
+                    loop._running = True
+                with patch("main_runtime.control_loop.time.monotonic", return_value=.8):
+                    loop.tick()
+                self.assertEqual(len(robot.commands), 1)
+
+    def test_sync_hold_never_repeats_preview_or_velocity_modalities(self):
+        for mode in ["preview", "mixed", "tt_rtc", "old_generation"]:
+            with self.subTest(mode=mode):
+                loop, robot = self._make_sync_hold_loop()
+                if mode == "preview":
+                    loop._publish_to_robot = False
+                elif mode == "mixed":
+                    loop._action_keys.append("mobile")
+                elif mode == "tt_rtc":
+                    loop._action_request_mode = "tt_rtc"
+                else:
+                    loop._generation += 1
+                with patch("main_runtime.control_loop.time.monotonic", return_value=.8):
+                    loop.tick()
+                self.assertEqual(len(robot.commands), 1)
+
+    def test_sync_hold_publish_failure_pauses(self):
+        loop, robot = self._make_sync_hold_loop()
+        def fail(*args):
+            raise RuntimeError("transport unavailable")
+        robot.publish_action = fail
+        with patch("main_runtime.control_loop.time.monotonic", return_value=.8):
+            loop.tick()
+        self.assertFalse(loop._running)
+        self.assertIsNone(loop._sync_position_hold)
+
     def test_dry_run_does_not_publish_idle_when_action_buffer_is_empty(self) -> None:
         processor = FakeProcessor(actions=[], buffer_size=100)
         robot = FakeRobot()
@@ -689,6 +774,27 @@ class ControlLoopSafetyTests(unittest.TestCase):
                 self.assertTrue(loop._should_request_actions(processor))
                 processor.buffer_size = expected_threshold + 1
                 self.assertFalse(loop._should_request_actions(processor))
+
+    def test_model_configured_delay_ranges_and_fixed_prefixes(self):
+        for maximum in (6, 7, 8, 9):
+            for mode in ("model_max", "latency_adaptive", f"fixed_first_{maximum}"):
+                with self.subTest(maximum=maximum, mode=mode), patch(
+                    "main_runtime.control_loop.RobotClient", return_value=FakeRobot()
+                ):
+                    loop = ControlLoop(requester=object(), tt_rtc_prefix_mode=mode)
+                    loop.configure("f2", action_request_mode="tt_rtc", tt_rtc_horizon=32,
+                                   tt_rtc_action_dim=16, tt_rtc_min_delay_steps=0,
+                                   tt_rtc_max_delay_steps=maximum)
+                    self.assertEqual(loop._tt_rtc_prefix_steps(), maximum)
+                    loop._request_latency_ema_s = 10.0
+                    self.assertEqual(loop._tt_rtc_prefix_steps(), maximum)
+                    loop.deconfigure()
+        with patch("main_runtime.control_loop.RobotClient", return_value=FakeRobot()):
+            loop = ControlLoop(requester=object(), tt_rtc_prefix_mode="fixed_first_9")
+            with self.assertRaises(ValueError):
+                loop.configure("f2", action_request_mode="tt_rtc", tt_rtc_horizon=32,
+                               tt_rtc_action_dim=16, tt_rtc_min_delay_steps=0,
+                               tt_rtc_max_delay_steps=7)
 
     def test_tt_rtc_20x16_refill_threshold_stays_in_trained_delay_range(self):
         with patch(

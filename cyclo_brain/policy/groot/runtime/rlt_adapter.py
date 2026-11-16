@@ -20,8 +20,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 import json
+import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -519,18 +521,21 @@ class GR00TRLTInferenceAdapter:
         batched_states: Mapping[str, np.ndarray],
         *, apply_fixed: bool = True,
     ) -> dict[str, np.ndarray]:
-        if not bool(torch.isfinite(candidate).all()):
+        # Decoding needs a CPU array anyway. Validate that same transfer rather
+        # than synchronizing the GPU once for a scalar and again for the array.
+        candidate_values = candidate.float().cpu().numpy()
+        if not np.isfinite(candidate_values).all():
             raise FloatingPointError("RLT Action MLP returned non-finite actions")
 
         norm = getattr(getattr(self.shadow_policy, 'actor', None), 'mlp_normalization', None)
         if norm is None:
             decoded = self.policy.processor.decode_action(
-                candidate.float().cpu().numpy(), self.policy.embodiment_tag, batched_states,
+                candidate_values, self.policy.embodiment_tag, batched_states,
             )
         else:
             from cyclo_brain.algorithm.rl.rlt.normalization import denormalize, apply_fixed_actions
             from .rlt_provenance import rlt_action_group_names
-            values = denormalize(candidate.float().cpu().numpy(), norm)
+            values = denormalize(candidate_values, norm)
             if apply_fixed:
                 values = apply_fixed_actions(values, norm, self._mlp_hold_left)
             decoded = {}; offset = 0
@@ -596,11 +601,6 @@ class GR00TRLTInferenceAdapter:
                 raise RuntimeError(
                     f"TT-RTC RLT {name} must be a bool tensor with shape {token_shape}"
                 )
-        if not bool(token_valid.any(dim=1).all()):
-            raise RuntimeError("TT-RTC RLT token sequence is empty")
-        if not bool((token_valid & image_token).any(dim=1).all()):
-            raise RuntimeError("TT-RTC RLT context has no valid image token")
-
         expected_proprio = (1, self.spec.proprio_dim)
         if not isinstance(proprio, Tensor) or tuple(proprio.shape) != expected_proprio:
             raise RuntimeError(
@@ -627,26 +627,38 @@ class GR00TRLTInferenceAdapter:
                 "TT-RTC RLT normalized_committed_prefix must have shape "
                 f"{expected_prefix}"
             )
-        for tensor, name in (
+        checked_tensors = (
             (tokens, "tokens"),
             (proprio, "proprio"),
             (reference, "reference_actions"),
             (normalized_prefix, "normalized_committed_prefix"),
-        ):
+        )
+        for tensor, name in checked_tensors:
             if tensor.requires_grad:
                 raise RuntimeError(f"TT-RTC RLT {name} must be detached")
-            if not tensor.is_floating_point() or not bool(torch.isfinite(tensor).all()):
+            if not tensor.is_floating_point():
                 raise RuntimeError(f"TT-RTC RLT {name} must be finite and floating")
 
         expected_clean_prefix = normalized_prefix.to(
             device=reference.device,
             dtype=reference.dtype,
         )
-        if not torch.equal(reference[:, :delay_steps], expected_clean_prefix):
-            raise RuntimeError(
-                "TT-RTC GR00T reference does not preserve the exact normalized "
-                "committed prefix"
-            )
+        # Queue all value checks before reading their flags. Each check still
+        # fails closed, but GPU inference pays one host wait instead of seven.
+        checks = [
+            (token_valid.any(dim=1).all(), "TT-RTC RLT token sequence is empty"),
+            ((token_valid & image_token).any(dim=1).all(),
+             "TT-RTC RLT context has no valid image token"),
+            *((torch.isfinite(tensor).all(),
+               f"TT-RTC RLT {name} must be finite and floating")
+              for tensor, name in checked_tensors),
+            ((reference[:, :delay_steps] == expected_clean_prefix).all(),
+             "TT-RTC GR00T reference does not preserve the exact normalized committed prefix"),
+        ]
+        flags = torch.stack([flag.to(reference.device) for flag, _ in checks]).cpu().tolist()
+        for valid, (_, message) in zip(flags, checks):
+            if not valid:
+                raise RuntimeError(message)
         if not isinstance(batched_states, Mapping):
             raise RuntimeError("TT-RTC RLT batched_states must be a mapping")
         expected_state_keys = list(
@@ -793,6 +805,7 @@ class GR00TRLTInferenceAdapter:
                 "TT-RTC RLT requires Gr00tPolicy.get_action_tt_rtc with an "
                 "explicit normalized RLT context"
             )
+        vla_started = time.monotonic()
         result = runner(
             observation,
             committed_action_prefix=prefix.astype(np.float32, copy=False),
@@ -800,6 +813,7 @@ class GR00TRLTInferenceAdapter:
             action_horizon=action_horizon,
             return_rlt_context=True,
         )
+        vla_completed = time.monotonic()
         if not isinstance(result, tuple) or len(result) != 2:
             raise RuntimeError(
                 "TT-RTC GR00T policy must return (action, info) for RLT"
@@ -819,6 +833,7 @@ class GR00TRLTInferenceAdapter:
             context,
             delay_steps=delay_steps,
         )
+        validation_completed = time.monotonic()
 
         proprio, reference = self._mlp_inputs(proprio, reference, batched_states, prefix)
         output = self.shadow_policy(
@@ -836,6 +851,17 @@ class GR00TRLTInferenceAdapter:
             output.reference_prefix,
             batched_states,
             apply_fixed=False,
+        )
+        completed = time.monotonic()
+        # Wall times include existing GPU waits. Do not add CUDA synchronizes
+        # for instrumentation or mistake CPU enqueue time for GPU execution.
+        logging.getLogger(__name__).info(
+            "RLT TT-RTC stages: vla=%.3fs validation=%.3fs "
+            "mlp_and_decode=%.3fs total=%.3fs",
+            vla_completed - vla_started,
+            validation_completed - vla_completed,
+            completed - validation_completed,
+            completed - vla_started,
         )
         return action, {"tt_rtc_vla_reference_action": reference_action}
 

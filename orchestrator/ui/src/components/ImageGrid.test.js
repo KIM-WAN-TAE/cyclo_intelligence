@@ -5,6 +5,8 @@ import {
 } from './ImageGrid';
 import { getQuarterTurnCoverSize, normalizeImageFit } from './ImageGridCell';
 
+jest.mock('../workers/cameraPreviewProxy', () => ({ createCameraPreviewWorker: jest.fn() }));
+
 describe('ImageGrid rotation helpers', () => {
   test('normalizes camera rotations to css-friendly degrees', () => {
     expect(normalizeRotationDeg(0)).toBe(0);

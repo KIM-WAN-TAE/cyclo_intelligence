@@ -208,8 +208,11 @@ class RLTStage2Config:
     actor_gradient_clip_norm: float | None = None
     critic_gradient_clip_norm: float | None = None
     mlp_normalization: dict[str, Any] | None = None
+    actor_q_aggregation: str = "q1"
 
     def __post_init__(self) -> None:
+        if self.actor_q_aggregation not in ("q1", "min"):
+            raise ValueError("RLT Stage 2 actor_q_aggregation must be q1 or min")
         if self.mlp_normalization is not None:
             from .normalization import validate_normalization
             object.__setattr__(self, "mlp_normalization", validate_normalization(self.mlp_normalization))
@@ -252,6 +255,9 @@ def stage2_config_payload(config):
     result = asdict(config)
     if result.get("mlp_normalization") is None:
         result.pop("mlp_normalization", None)
+    # Preserve the exact construction contract of existing Q1 checkpoints.
+    if result["actor_q_aggregation"] == "q1":
+        result.pop("actor_q_aggregation")
     return result
 
 
@@ -935,7 +941,11 @@ class RLTStage2Learner:
                     * self._noise(tuple(action_mean.shape), self.actor_generator),
                     batch.committed_prefix,
                 )
-                policy_q = self.critic.q1(batch.z_rl, batch.proprio, sampled)
+                if self.config.actor_q_aggregation == "min":
+                    q1, q2 = self.critic(batch.z_rl, batch.proprio, sampled)
+                    policy_q = torch.minimum(q1, q2)
+                else:
+                    policy_q = self.critic.q1(batch.z_rl, batch.proprio, sampled)
                 negative_q = -policy_q.mean()
                 if batch.episode_success is None:
                     # Backward-compatible legacy RL checkpoints have no signed

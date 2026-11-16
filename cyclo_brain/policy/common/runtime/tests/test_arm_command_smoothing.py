@@ -31,6 +31,41 @@ class SmoothingRobot(FakeRobot):
 
 
 class ArmSmoothingTests(unittest.TestCase):
+    def test_lookahead_is_opt_in_and_bounded(self):
+        self.assertEqual(ArmSmoothingConfig().lookahead_s, 0)
+        for invalid in (-.01, .101, float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                ArmSmoothingConfig(lookahead_s=invalid)
+        with patch.dict(os.environ, {'CYCLO_ARM_LOOKAHEAD_S': '.06'}):
+            self.assertEqual(ArmSmoothingConfig.from_environment().lookahead_s, .06)
+
+    def test_lookahead_uses_only_committed_arms_and_preserves_prefix(self):
+        with patch.dict(os.environ, {'CYCLO_ARM_LOOKAHEAD_S': '.06'}):
+            loop, robot = self.make_loop()
+        source = np.repeat(np.linspace(0, .2, 32)[:, None], 16, axis=1)
+        source[:, [7, 15]] = 0
+        source[2:, [7, 15]] = .9
+        loop._processor.push_actions(source)
+        reference = TTActionTimeline()
+        reference.push_actions(source)
+        received = []
+        original = loop._arm_smoother.step
+        def observe(target, dt):
+            received.append(target.copy())
+            return original(target, dt)
+        with patch.object(loop, '_should_request_actions', return_value=False), patch.object(
+                loop._arm_smoother, 'step', side_effect=observe):
+            for i in range(100):
+                current = reference.pop_action()
+                with patch('main_runtime.control_loop.time.monotonic', return_value=10 + i * .01):
+                    loop.tick()
+                np.testing.assert_array_equal(loop._processor.peek_actions(), reference.peek_actions())
+                if i:
+                    np.testing.assert_allclose(received[-1][INDICES], reference.preview_action(.06)[INDICES])
+                    np.testing.assert_array_equal(received[-1][[7, 15]], current[[7, 15]])
+                self.assertLessEqual(np.max(np.abs(loop._arm_smoother.velocity)), 1.5 + 1e-9)
+                self.assertLessEqual(np.max(np.abs(loop._arm_smoother.acceleration)), 8 + 1e-9)
+
     def test_step_and_reversal_obey_velocity_acceleration_and_jerk(self):
         for dt in (.005, .01, .02):
             with self.subTest(dt=dt):

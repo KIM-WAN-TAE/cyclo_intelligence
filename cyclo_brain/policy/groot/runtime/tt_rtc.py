@@ -46,6 +46,8 @@ TT_RTC_PROCESSOR_ACTION_HORIZON = 40
 TT_RTC_PROCESSOR_ACTION_DIM = 132
 TT_RTC_NUM_INFERENCE_TIMESTEPS = 4
 TT_RTC_NUM_TIMESTEP_BUCKETS = 1000
+# Supported action shapes and legacy defaults; trained delay bounds are read
+# from each checkpoint rather than enforced by this table.
 TT_RTC_PROFILE_DELAY_RANGES = {
     (16, 19): (0, 6),
     (32, 16): (0, 6),
@@ -242,7 +244,20 @@ def _training_manifest_metadata(root: Path, payload: Mapping[str, Any]) -> dict:
         if delay_sampling.get("type") == "uniform_choice":
             min_delay = rtc.get("min_delay_steps", 0)
             max_delay = rtc.get("max_delay_steps")
+            if (
+                type(min_delay) is not int
+                or type(max_delay) is not int
+                or not 0 <= min_delay <= max_delay <= horizon - TT_RTC_RLT_CHUNK_LENGTH
+            ):
+                raise TTRTCContractError("Invalid training delay_sampling bounds")
             expected_values = list(range(min_delay, max_delay + 1))
+            if (
+                "tt_rtc_delay_choices" in config
+                and config["tt_rtc_delay_choices"] != expected_values
+            ):
+                raise TTRTCContractError(
+                    "Training config delay choices disagree with manifest bounds"
+                )
             values = delay_sampling.get("values")
             probabilities = delay_sampling.get("probabilities")
             expected_probability = 1.0 / len(expected_values)
@@ -317,7 +332,8 @@ def _read_manifest(model_path: str | os.PathLike[str]) -> tuple[Path, Mapping[st
     dedicated = root / TT_RTC_MANIFEST_NAME
     config = root / "config.json"
     training = root / "experiment_cfg" / "tt_rtc_training_manifest.json"
-    candidates = (dedicated, config, training)
+    root_training = root / "tt_rtc_training_manifest.json"
+    candidates = (dedicated, config, root_training, training)
     for path in candidates:
         if path.is_symlink():
             raise TTRTCContractError(f"TT-RTC manifest must not be a symlink: {path}")
@@ -336,7 +352,7 @@ def _read_manifest(model_path: str | os.PathLike[str]) -> tuple[Path, Mapping[st
             "training_time_rtc" not in payload or payload["training_time_rtc"] is True
         ):
             continue
-        if path == training:
+        if path in (root_training, training):
             payload = _training_manifest_metadata(root, payload)
         return path, payload
 
@@ -378,9 +394,16 @@ def load_tt_rtc_capability(
             "Unsupported TT-RTC action_horizon/action_dimension; expected one of "
             f"{supported}"
         )
-    expected_min_delay, expected_max_delay = profile_delay_range
+    max_delay_steps = rtc.get("max_delay_steps")
+    if (
+        type(max_delay_steps) is not int
+        or not 0 <= max_delay_steps <= horizon - TT_RTC_RLT_CHUNK_LENGTH
+    ):
+        raise TTRTCContractError(
+            "TT-RTC max_delay_steps must be a non-negative integer retaining "
+            f"at least {TT_RTC_RLT_CHUNK_LENGTH} postfix actions"
+        )
     _exact_number(rtc.get("action_hz"), TT_RTC_ACTION_HZ, "action_hz")
-    _exact_integer(rtc.get("max_delay_steps"), expected_max_delay, "max_delay_steps")
     _exact_integer(
         rtc.get("model_action_horizon"),
         TT_RTC_MODEL_ACTION_HORIZON,
@@ -429,23 +452,29 @@ def load_tt_rtc_capability(
         "min_delay_steps",
         delay_sampling.get("min_inclusive"),
     )
-    _exact_integer(min_delay_steps, expected_min_delay, "min_delay_steps")
+    if type(min_delay_steps) is not int or not 0 <= min_delay_steps <= max_delay_steps:
+        raise TTRTCContractError(
+            "TT-RTC min_delay_steps must be an integer in 0..max_delay_steps"
+        )
     _exact_integer(
         delay_sampling.get("min_inclusive"),
-        expected_min_delay,
+        min_delay_steps,
         "delay_sampling.min_inclusive",
     )
     _exact_integer(
         delay_sampling.get("max_inclusive"),
-        expected_max_delay,
+        max_delay_steps,
         "delay_sampling.max_inclusive",
     )
-    min_postfix_steps = horizon - expected_max_delay
-    if "min_postfix_steps" in rtc:
-        _exact_integer(
-            rtc.get("min_postfix_steps"),
-            min_postfix_steps,
-            "min_postfix_steps",
+    available_postfix_steps = horizon - max_delay_steps
+    min_postfix_steps = rtc.get("min_postfix_steps", available_postfix_steps)
+    if (
+        type(min_postfix_steps) is not int
+        or not TT_RTC_RLT_CHUNK_LENGTH <= min_postfix_steps <= available_postfix_steps
+    ):
+        raise TTRTCContractError(
+            "TT-RTC min_postfix_steps must be an integer between "
+            f"{TT_RTC_RLT_CHUNK_LENGTH} and action_horizon - max_delay_steps"
         )
 
     flow = _as_plain_mapping(rtc.get("flow_convention"), "flow_convention")
@@ -454,12 +483,6 @@ def load_tt_rtc_capability(
     if flow.get("velocity_target") != "action_minus_noise":
         raise TTRTCContractError(
             "TT-RTC manifest flow_convention.velocity_target must be 'action_minus_noise'"
-        )
-
-    if min_postfix_steps < TT_RTC_RLT_CHUNK_LENGTH:
-        raise TTRTCContractError(
-            "TT-RTC action horizon must retain at least "
-            f"{TT_RTC_RLT_CHUNK_LENGTH} postfix actions at max delay"
         )
 
     if require_rlt:
@@ -478,7 +501,7 @@ def load_tt_rtc_capability(
             )
 
     normalized_rtc = dict(rtc)
-    normalized_rtc["min_delay_steps"] = expected_min_delay
+    normalized_rtc["min_delay_steps"] = min_delay_steps
     normalized_rtc["min_postfix_steps"] = min_postfix_steps
     normalized_payload = {**payload, "training_time_rtc": normalized_rtc}
     return TTRTCCapability(source=source, payload=normalized_payload)

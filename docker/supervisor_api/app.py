@@ -108,6 +108,7 @@ _NAVIGATION_SPEC.loader.exec_module(_navigation_module)
 navigation_router = _navigation_module.router
 
 from supervisor_api.intervention import router as intervention_router
+from supervisor_api.camera_preview import router as camera_preview_router
 
 
 logger = logging.getLogger("supervisor_api")
@@ -5982,6 +5983,7 @@ app = FastAPI(
 
 _include_router_with_eager_routes(app, navigation_router)
 _include_router_with_eager_routes(app, intervention_router)
+_include_router_with_eager_routes(app, camera_preview_router)
 
 
 def _flow_sde_ppo_training_conflict() -> Optional[str]:

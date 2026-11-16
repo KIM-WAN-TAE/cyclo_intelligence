@@ -43,7 +43,7 @@ def export_tt_rtc_dit(policy, captured_inputs, output_path, use_bf16=True):
     verify_onnx_export(output_path)
 
 
-def install_tt_rtc_dit(policy, engine_path):
+def install_tt_rtc_dit(policy, engine_path, *, use_cuda_graph=False):
     from scripts.deployment.standalone_inference_script import TensorRTDiTWrapper
 
     runner = TensorRTDiTWrapper(engine_path)
@@ -51,15 +51,24 @@ def install_tt_rtc_dit(policy, engine_path):
     sa_shape = tuple(runner.engine.get_tensor_shape("sa_embs"))
     if len(timestep_shape) != 2 or timestep_shape != sa_shape[:2]:
         raise ValueError("Not a TT-RTC TensorRT engine: expected per-token timestep input")
+    def make_forward(active_runner):
+        def forward(hidden_states, encoder_hidden_states, timestep,
+                    encoder_attention_mask=None, return_all_hidden_states=False,
+                    image_mask=None, backbone_attention_mask=None):
+            if return_all_hidden_states:
+                raise ValueError("TT-RTC TensorRT exports only the final DiT output")
+            if tuple(timestep.shape) != tuple(hidden_states.shape[:2]):
+                raise ValueError("TT-RTC TensorRT requires per-token timesteps")
+            return active_runner(hidden_states, encoder_hidden_states, timestep,
+                                 image_mask=image_mask, backbone_attention_mask=backbone_attention_mask)
+        return forward
 
-    def forward(hidden_states, encoder_hidden_states, timestep,
-                encoder_attention_mask=None, return_all_hidden_states=False,
-                image_mask=None, backbone_attention_mask=None):
-        if return_all_hidden_states:
-            raise ValueError("TT-RTC TensorRT exports only the final DiT output")
-        if tuple(timestep.shape) != tuple(hidden_states.shape[:2]):
-            raise ValueError("TT-RTC TensorRT requires per-token timesteps")
-        return runner(hidden_states, encoder_hidden_states, timestep,
-                      image_mask=image_mask, backbone_attention_mask=backbone_attention_mask)
-
-    policy.model.action_head.model.forward = forward
+    head = policy.model.action_head
+    head.model.forward = make_forward(runner)
+    head.model._cyclo_tt_rtc_runner = runner
+    if use_cuda_graph and callable(getattr(head, '_predict_tt_rtc_velocity', None)):
+        from .trt_cuda_graph import TTVelocityCudaGraph
+        graph = TTVelocityCudaGraph(head, runner, make_forward)
+        if graph.prepare():
+            head._predict_tt_rtc_velocity = graph
+            head._cyclo_tt_rtc_velocity_graph = graph

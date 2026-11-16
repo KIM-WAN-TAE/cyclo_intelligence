@@ -155,6 +155,57 @@ def _write_20x16_training_checkpoint(root: Path) -> None:
 
 
 class ExternalTrainingMetadataTests(unittest.TestCase):
+    def test_root_training_record_uses_model_delay_bounds(self):
+        for maximum in (6, 7, 8, 9):
+            with self.subTest(maximum=maximum), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                _write_training_checkpoint(root)
+                old = root / "experiment_cfg/tt_rtc_training_manifest.json"
+                payload = json.loads(old.read_text())
+                rtc = payload["training_time_rtc"]
+                rtc.update(min_delay_steps=0, max_delay_steps=maximum, min_postfix_steps=10,
+                           delay_sampling={"type": "uniform_choice", "values": list(range(maximum + 1)),
+                                           "probabilities": [1 / (maximum + 1)] * (maximum + 1)})
+                path = root / "tt_rtc_training_manifest.json"
+                path.write_text(json.dumps(payload))
+                old.unlink()
+                config = json.loads((root / "config.json").read_text())
+                config.update(tt_rtc_min_delay_steps=0, tt_rtc_max_delay_steps=maximum,
+                              tt_rtc_min_postfix_steps=10)
+                (root / "config.json").write_text(json.dumps(config))
+                capability = load_tt_rtc_capability(root)
+                self.assertEqual(capability.source, path)
+                self.assertEqual(capability.payload["training_time_rtc"]["max_delay_steps"], maximum)
+                validate_tt_rtc_model_contract(capability, _loaded_contract(
+                    max_delay_steps=maximum, action_horizon=32, action_dimension=16))
+                for delay in range(maximum + 2):
+                    request = SimpleNamespace(action_request_mode="tt_rtc", rtc_delay_steps=delay,
+                                              rtc_action_dim=16, rtc_prefix_action_list=[0.] * (delay * 16))
+                    if delay <= maximum:
+                        self.assertEqual(parse_tt_rtc_request(request, action_dim=16,
+                            max_delay_steps=maximum).delay_steps, delay)
+                    else:
+                        with self.assertRaises(TTRTCContractError):
+                            parse_tt_rtc_request(request, action_dim=16, max_delay_steps=maximum)
+                config["tt_rtc_max_delay_steps"] = maximum + 1
+                (root / "config.json").write_text(json.dumps(config))
+                with self.assertRaises(TTRTCContractError):
+                    load_tt_rtc_capability(root)
+
+    def test_dynamic_bounds_reject_invalid_ranges_and_postfix(self):
+        for minimum, maximum, postfix in ((0, True, 10), (-1, 7, 10), (8, 7, 10),
+                                          (0, 23, 10), (0, 7, 26), (0, 7, 9)):
+            with self.subTest(bounds=(minimum, maximum, postfix)), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                payload = _manifest(include_rlt=False)
+                payload["training_time_rtc"].update(action_horizon=32, action_dimension=16,
+                    min_delay_steps=minimum, max_delay_steps=maximum, min_postfix_steps=postfix,
+                    delay_sampling={"type": "uniform_integer", "min_inclusive": minimum,
+                                    "max_inclusive": maximum})
+                (root / "tt_rtc_manifest.json").write_text(json.dumps(payload))
+                with self.assertRaises(TTRTCContractError):
+                    load_tt_rtc_capability(root)
+
     def test_uniform_choice_training_record_is_adapted_to_uniform_integer(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

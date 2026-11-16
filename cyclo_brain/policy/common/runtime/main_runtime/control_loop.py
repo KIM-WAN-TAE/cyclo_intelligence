@@ -74,16 +74,18 @@ TT_RTC_PREFIX_MODE_ENV = "CYCLO_TT_RTC_PREFIX_MODE"
 TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX = "fixed_first_6"
 TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT = "fixed_first_8"
 TT_RTC_PREFIX_MODE_LATENCY_ADAPTIVE = "latency_adaptive"
-TT_RTC_PREFIX_MODES = {
-    TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX,
-    TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT,
-    TT_RTC_PREFIX_MODE_LATENCY_ADAPTIVE,
-}
+TT_RTC_PREFIX_MODE_MODEL_MAX = "model_max"
+# Configure checks the selected length against the loaded model's trained bounds.
 TT_RTC_FIXED_PREFIX_STEPS = {
-    TT_RTC_PREFIX_MODE_FIXED_FIRST_SIX: 6,
-    TT_RTC_PREFIX_MODE_FIXED_FIRST_EIGHT: 8,
+    f"fixed_first_{steps}": steps for steps in range(1, 33)
+}
+TT_RTC_PREFIX_MODES = {
+    *TT_RTC_FIXED_PREFIX_STEPS,
+    TT_RTC_PREFIX_MODE_LATENCY_ADAPTIVE,
+    TT_RTC_PREFIX_MODE_MODEL_MAX,
 }
 TT_RTC_TEMPORAL_OVERLAP_STEPS_ENV = "CYCLO_TT_RTC_TEMPORAL_OVERLAP_STEPS"
+# Used only for older LOAD responses without explicit model delay bounds.
 TT_RTC_PROFILE_DELAY_RANGES = {
     (16, 19): (0, 6),
     (32, 16): (0, 6),
@@ -216,6 +218,7 @@ class ControlLoop:
         self._generation = 0
         self._shutdown = threading.Event()
         self._request_thread: Optional[threading.Thread] = None
+        self._sync_position_hold = None
         self._thread: Optional[threading.Thread] = None
         self._rlt_enabled = False
         self._rlt_trace = None
@@ -288,11 +291,12 @@ class ControlLoop:
                 if (
                     type(resolved_min_delay) is not int
                     or type(resolved_max_delay) is not int
-                    or (resolved_min_delay, resolved_max_delay)
-                    != profile_delay_range
+                    or not 0 <= resolved_min_delay <= resolved_max_delay
+                    or resolved_max_delay > tt_rtc_horizon - TT_RTC_RLT_CHUNK_SIZE
                 ):
                     raise ValueError(
-                        "TT-RTC delay range does not match the model action shape"
+                        "TT-RTC delay range must be ordered, non-negative integers "
+                        "and retain at least 10 postfix actions"
                     )
             else:
                 resolved_min_delay = 0
@@ -842,6 +846,16 @@ class ControlLoop:
                     try:
                         robot.publish_action(action, action_keys)
                         publish_success = True
+                        if (
+                            action_request_mode == ACTION_REQUEST_MODE_SYNC
+                            and self._robot_type == "ffw_sg2_rev1"
+                            and action_keys == ["arm_left", "arm_right"]
+                            and np.asarray(action).shape == (16,)
+                        ):
+                            self._sync_position_hold = (
+                                self._generation, time.monotonic(),
+                                np.asarray(action, dtype=np.float64).copy(),
+                            )
                     except Exception as e:
                         publish_error = f"{type(e).__name__}: {e}"
                         logger.error("failed to publish robot action: %s", e)
@@ -872,6 +886,8 @@ class ControlLoop:
                     remaining_control_samples=processor.buffer_size,
                 )
             elif publish_to_robot:
+                if self._publish_sync_position_hold_locked():
+                    return
                 idle = getattr(robot, "publish_idle_action", None)
                 if callable(idle):
                     try:
@@ -936,6 +952,49 @@ class ControlLoop:
                 daemon=True,
             )
             self._request_thread.start()
+
+    def _publish_sync_position_hold_locked(self) -> bool:
+        """Keep a live SG2 sync request's last position target leased, bounded.
+
+        Sync deliberately drains its buffer before requesting the next chunk.
+        The joint controllers hold that target, but the command-source arbiter
+        also needs fresh commands during the computation. Never replay mixed
+        velocity modalities, renew the wait budget from a hold, or retain a
+        target across pause/reconfigure. A stalled inference must still stop.
+        """
+        hold = self._sync_position_hold
+        if (
+            hold is None
+            or hold[0] != self._generation
+            or self._action_request_mode != ACTION_REQUEST_MODE_SYNC
+            or self._robot_type != "ffw_sg2_rev1"
+            or self._action_keys != ["arm_left", "arm_right"]
+            or self._request_thread is None
+            or not self._request_thread.is_alive()
+        ):
+            return False
+        budget = float(getattr(self._requester, "get_action_timeout_s", 5.0))
+        age = time.monotonic() - hold[1]
+        if not math.isfinite(budget) or budget <= 0 or age >= budget:
+            self._latch_tt_rtc_failure_locked(
+                "Sync inference wait expired; inference paused; explicit START/RESUME required"
+            )
+            return True
+        try:
+            self._robot.publish_action(hold[2].copy(), list(self._action_keys))
+            self._record_rlt_event(
+                "sync_position_hold",
+                arrays={"commanded_action": hold[2].reshape(1, -1)},
+                publish_to_robot=True, publish_success=True,
+                wait_age_s=age, wait_budget_s=budget,
+                action_policy_mode=self._active_action_policy_mode,
+                action_request_mode=ACTION_REQUEST_MODE_SYNC,
+            )
+        except Exception as error:
+            self._latch_tt_rtc_failure_locked(
+                f"Sync position hold failed; inference paused: {error}"
+            )
+        return True
 
     def _request_initial_pose_action(self, task_instruction: str, mode: str):
         """Request a disposable base-policy chunk for initial pose sync."""
@@ -1777,6 +1836,7 @@ class ControlLoop:
         logger.info("SG2 independent arm smoothing enabled: %s", config)
 
     def _reset_arm_smoothing_locked(self) -> None:
+        self._sync_position_hold = None
         if self._left_pose_hold is not None:
             self._left_pose_hold.clear()
         if self._left_arm_deadband is not None:
@@ -2057,6 +2117,9 @@ class ControlLoop:
         action_request_mode: str = ACTION_REQUEST_MODE_ASYNC,
     ) -> None:
         logger.warning("%s", reason)
+        with self._lock:
+            if generation == self._generation:
+                self._sync_position_hold = None
         if (
             normalize_action_request_mode(action_request_mode)
             == ACTION_REQUEST_MODE_TT_RTC
@@ -2165,6 +2228,8 @@ class ControlLoop:
         fixed_steps = TT_RTC_FIXED_PREFIX_STEPS.get(self._tt_rtc_prefix_mode)
         if fixed_steps is not None:
             return fixed_steps
+        if self._tt_rtc_prefix_mode == TT_RTC_PREFIX_MODE_MODEL_MAX:
+            return self._tt_rtc_max_delay_steps
         if self._request_latency_ema_s is None:
             return self._tt_rtc_max_delay_steps
         return min(self._tt_rtc_max_delay_steps, max(

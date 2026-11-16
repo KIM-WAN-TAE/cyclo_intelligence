@@ -143,7 +143,8 @@ class SG2TTRTCSimulationTests(unittest.TestCase):
                 self.assertGreater(len(robot.previews), hz * 3)
                 self.assertGreaterEqual(len(engine.requests), 3)
                 self.assertEqual(engine.requests[0].rtc_delay_steps, 0)
-                expected_delay = int(prefix_mode.rsplit("_", 1)[1])
+                expected_delay = (delay_range[1] if prefix_mode == "model_max"
+                                  else int(prefix_mode.rsplit("_", 1)[1]))
                 self.assertTrue(all(r.rtc_delay_steps == expected_delay
                                     for r in engine.requests[1:]))
                 self.assertTrue(np.isfinite(robot.previews).all())
@@ -173,6 +174,11 @@ class SG2TTRTCSimulationTests(unittest.TestCase):
         for horizon, dimension, delay_range, prefix_mode in (
             (16, 19, (0, 6), "fixed_first_6"),
             (32, 16, (0, 6), "fixed_first_6"),
+            (32, 16, (0, 7), "fixed_first_7"),
+            (32, 16, (0, 8), "fixed_first_8"),
+            (32, 16, (0, 9), "fixed_first_9"),
+            (32, 16, (0, 7), "model_max"),
+            (32, 16, (0, 9), "model_max"),
             (20, 16, (6, 8), "fixed_first_6"),
             (20, 16, (6, 8), "fixed_first_8"),
         ):
