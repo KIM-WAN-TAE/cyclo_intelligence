@@ -5,6 +5,18 @@ conversion, policy training, inference, and robot execution with AI Worker.
 For detailed usage instructions, please refer to the documentation below.
   - [Documentation for AI Worker Imitation Learning](https://docs.robotis.com/docs/systems/aiworker/imitation_learning/)
 
+## K1 FetchMan + XR-1
+
+K1이 선반의 상자를 양손으로 들어 테이블까지 옮기는 MuJoCo 실험입니다. FetchMan은 머리 카메라 영상 두 장과 로봇 상태 28개 값으로 이동 경로와 선반 앞 정렬 목표를 계산합니다. SONIC이 보행을 제어하고 XR-1이 양팔을 움직여 상자를 들고 내려놓습니다.
+
+**Case 02 · 무작위 상자 배치 · 2배속**
+
+[![K1 Case 02 in MuJoCo at 2× speed](examples/k1_fetchman_xr1/videos/k1-case02.gif)](examples/k1_fetchman_xr1/videos/k1-case02.mp4)
+
+[한국어 실행 가이드](examples/k1_fetchman_xr1/README.md) · [로봇 상태 28개 입력](examples/k1_fetchman_xr1/README.md#statejson에-넣는-28개-값) · [FetchMan 모델 구조](examples/k1_fetchman_xr1/README.md#fetchman이-이동-목표를-계산하는-과정) · [Case 02 원속도 영상](examples/k1_fetchman_xr1/videos/k1-case02.mp4)
+
+## Cyclo Intelligence installation
+
 To install Cyclo Intelligence:
 
 ```bash
