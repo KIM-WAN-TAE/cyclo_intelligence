@@ -2,11 +2,21 @@
 
 ## K1 walking and grasping in MuJoCo
 
-FetchMan predicts the next approach target from camera frames and robot state. SONIC handles locomotion. XR-1 takes over the arms for the lift and placement.
+Use this example to test a K1 robot walking to a shelf, gripping a box with both arms and carrying it to a destination in MuJoCo.
+
+> **Example** · If the robot reaches the shelf but an arm shifts at takeover, check the joint names. The two controllers can describe the same pose with different array orders.
+
+## How it works
+
+| Source by feature | What the code does |
+| --- | --- |
+| [Predict the approach](examples/k1_fetchman_xr1/demo.py) | Use two camera frames and robot state to predict a local movement target for locomotion. |
+| [Preserve the pose](examples/k1_fetchman_xr1/robot_state.py) | Match 23 joint values by name and carry over the foot contacts at the transition to manipulation. |
+| [Evaluate the task](examples/k1_fetchman_xr1/simulation/README.md) | Inspect approach, lift, carry and placement separately to locate the first failed stage. |
 
 **Fork and contribution** · I connected the walking and grasping interfaces, mapped joint order by name and recorded the Case 02 walkthrough. The sample below isolates the state conversion.
 
-[`robot_state.py`](examples/k1_fetchman_xr1/robot_state.py) · [`demo.py`](examples/k1_fetchman_xr1/demo.py) · [`simulation/README.md`](examples/k1_fetchman_xr1/simulation/README.md)
+[Architecture](#system-architecture) · [Quick start](#quick-start)
 
 ## System architecture
 
@@ -20,6 +30,13 @@ flowchart TD
     D --> E["XR-1 grasp"]
     E --> F["Carry and place"]
 ```
+
+<details>
+<summary>Source files</summary>
+
+[`robot_state.py`](examples/k1_fetchman_xr1/robot_state.py) · [`demo.py`](examples/k1_fetchman_xr1/demo.py) · [`simulation/README.md`](examples/k1_fetchman_xr1/simulation/README.md)
+
+</details>
 
 ## Quick start
 
