@@ -2,11 +2,21 @@
 
 ## TT-RTC inference and RL Token training
 
-The control loop consumes commands faster than the policy produces them. This branch keeps committed actions intact and trains on the commands that actually ran.
+Use this branch to train from robot sessions where a slow policy can miss a control deadline or an operator can correct a proposed action.
+
+> **Example** · If the policy proposes moving left and the operator moves right, the resulting observation follows a rightward motion. Pairing it with the original prediction would teach the wrong transition.
+
+## How it works
+
+| Source by feature | What the code does |
+| --- | --- |
+| [Schedule targets](cyclo_brain/policy/common/runtime/main_runtime/tt_rtc_timeline.py) | Preserve the committed prefix when a prediction arrives and hold the last target when the queue runs dry. |
+| [Record what ran](cyclo_data/cyclo_data/recorder/rlt_recorder.py) | Save the executed action with the corresponding transition so replay includes operator corrections. |
+| [Train in stages](cyclo_brain/algorithm/rl/rlt/stage2.py) | First imitate recorded actions. Then use a critic to score actions while retaining a demonstration loss on successful examples. |
 
 **Fork and contribution** · I worked on TT-RTC inference, RL Token training and camera previews. The replay contract distinguishes proposed actions from executed actions during intervention.
 
-[`rlt_recorder.py`](cyclo_data/cyclo_data/recorder/rlt_recorder.py) · [`stage2.py`](cyclo_brain/algorithm/rl/rlt/stage2.py) · [`tt_rtc_timeline.py`](cyclo_brain/policy/common/runtime/main_runtime/tt_rtc_timeline.py)
+[Architecture](#system-architecture) · [Quick start](#quick-start)
 
 ## System architecture
 
@@ -21,6 +31,13 @@ flowchart TD
     E --> F["Critic and RL updates"]
     F --> G["Updated policy"]
 ```
+
+<details>
+<summary>Source files</summary>
+
+[`rlt_recorder.py`](cyclo_data/cyclo_data/recorder/rlt_recorder.py) · [`stage2.py`](cyclo_brain/algorithm/rl/rlt/stage2.py) · [`tt_rtc_timeline.py`](cyclo_brain/policy/common/runtime/main_runtime/tt_rtc_timeline.py)
+
+</details>
 
 ## Quick start
 
