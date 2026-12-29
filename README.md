@@ -2,11 +2,21 @@
 
 ## Recording, policy inference and execution
 
-Cyclo Intelligence coordinates robot sessions, records demonstrations and serves learned policies. Which component to inspect depends on whether the failure is in the task sequence, recorded data or model execution.
+Use Cyclo Intelligence to record a robot demonstration or run a trained policy in a managed session. The three packages below separate task sequencing, data capture and inference.
+
+> **Example** · If a recording appears to finish but the next training run has no examples, first check whether the session reached recording, then look for the recorded and converted data.
+
+## How it works
+
+| Source by feature | What the code does |
+| --- | --- |
+| [Manage a session](orchestrator/README.md) | Follow the behavior tree to see when recording or inference starts and stops. |
+| [Prepare examples](cyclo_data/README.md) | Capture demonstrations and convert them into the representation used for training. |
+| [Run a policy](cyclo_brain/README.md) | Load a checkpoint, process observations and return action targets to the runtime. |
 
 **Fork and contribution** · The default branch follows upstream. My contributions are on [TT-RTC and RL Token training](https://github.com/KIM-WAN-TAE/cyclo_intelligence/tree/feature/rl_playground_simplify) and [K1 walking and manipulation](https://github.com/KIM-WAN-TAE/cyclo_intelligence/tree/feature/k1-fetchman-xr1).
 
-[`orchestrator/README.md`](orchestrator/README.md) · [`cyclo_data/README.md`](cyclo_data/README.md) · [`cyclo_brain/README.md`](cyclo_brain/README.md) · [`interfaces/`](interfaces/)
+[Architecture](#system-architecture) · [Quick start](#quick-start)
 
 ## System architecture
 
@@ -22,6 +32,13 @@ flowchart TD
     B -->|inference session| F
     F --> G["Action targets"]
 ```
+
+<details>
+<summary>Source files</summary>
+
+[`orchestrator/README.md`](orchestrator/README.md) · [`cyclo_data/README.md`](cyclo_data/README.md) · [`cyclo_brain/README.md`](cyclo_brain/README.md) · [`interfaces/`](interfaces/)
+
+</details>
 
 ## Quick start
 
