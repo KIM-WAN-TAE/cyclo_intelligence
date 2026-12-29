@@ -1,5 +1,53 @@
 # Cyclo Intelligence
 
+## K1 walking and grasping in MuJoCo
+
+FetchMan predicts the next approach target from camera frames and robot state. SONIC handles locomotion. XR-1 takes over the arms for the lift and placement.
+
+**Fork and contribution** · I connected the walking and grasping interfaces, mapped joint order by name and recorded the Case 02 walkthrough. The sample below isolates the state conversion.
+
+[`robot_state.py`](examples/k1_fetchman_xr1/robot_state.py) · [`demo.py`](examples/k1_fetchman_xr1/demo.py) · [`simulation/README.md`](examples/k1_fetchman_xr1/simulation/README.md)
+
+## System architecture
+
+The exported joint dictionary preserves the same physical pose while changing the order expected by the arm policy. Conversion is independent of the simulation runtime.
+
+```mermaid
+flowchart TD
+    A["Two frames and robot state"] --> B["FetchMan"]
+    B --> C["SONIC approach"]
+    C --> D["Reorder 23 joints"]
+    D --> E["XR-1 grasp"]
+    E --> F["Carry and place"]
+```
+
+## Quick start
+
+<details>
+<summary>Get this branch</summary>
+
+```bash
+git clone --branch feature/k1-fetchman-xr1 --single-branch https://github.com/KIM-WAN-TAE/cyclo_intelligence.git
+cd cyclo_intelligence
+```
+
+</details>
+
+Run from the repository root.
+
+```bash
+cd examples/k1_fetchman_xr1
+python3 robot_state.py state.json --output outputs/joints.json
+```
+
+Using Python 3.12, expect 23 joints in radians and two contact flags. No checkpoint is needed for this step.
+
+### Run the system
+
+Stay in the example directory. Follow the [setup guide](examples/k1_fetchman_xr1/README.md), then run `bash get_weights.sh fetchman` with authorized access before `python3 demo.py`. The local `check_results.py` also reads the FetchMan checkpoint to verify its identity.
+
+---
+
 Cyclo Intelligence is a Physical AI platform for data recording, dataset
 conversion, policy training, inference, and robot execution with AI Worker.
 For detailed usage instructions, please refer to the documentation below.
