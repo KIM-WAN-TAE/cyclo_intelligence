@@ -32,6 +32,12 @@ flowchart TD
     D --> E["Actor warm-up"]
     E --> F["Critic and RL updates"]
     F --> G["Updated policy"]
+    classDef source fill:#f3f7fb,stroke:#96b9de,color:#18324e,stroke-width:2px
+    class A source
+    classDef operation fill:#e0eaf5,stroke:#709fd2,color:#18324e,stroke-width:2px
+    class B,C,D,E,F operation
+    classDef result fill:#22466d,stroke:#22466d,color:#ffffff,stroke-width:2px
+    class G result
 ```
 
 </details>
