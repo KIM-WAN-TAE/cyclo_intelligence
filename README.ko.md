@@ -18,7 +18,7 @@ MuJoCo에서 [`left_0004` 시연 기록](https://github.com/KIM-WAN-TAE/k1-mujoc
 
 개발 평가 24건에서 완주가 늘어도 확장 평가 48건에서 줄면 기존 최고 모델을 유지합니다. **실제로 개발 평가에서는 21/24에서 22/24로 늘었지만, 확장 평가에서는 36/48에서 35/48로 줄었습니다.** 이 경우 목표 달성 기록은 남기고 모델은 교체하지 않습니다.
 
-[![K1 HX4 · 물 따르기 정책 학습과 모델 채택 기준](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+[![K1 HX4 · 물 따르기 정책 학습과 모델 채택 기준](docs/architecture/k1-hx4-training.ko.svg)](docs/architecture/k1-hx4-training.ko.svg)
 
 [실행 환경과 인수인계](cyclo_brain/policy/k1_auto_onpolicy/README.md) · [실험 기록과 판정 규칙](cyclo_brain/policy/k1_auto_onpolicy/BC_RULES.md) · [후보 채택 코드](cyclo_brain/policy/k1_auto_onpolicy/k1_auto/progression.py#L115-L175)
 

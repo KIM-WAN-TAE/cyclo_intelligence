@@ -18,7 +18,7 @@ This MuJoCo replay shows the [`left_0004` teacher demonstration](https://github.
 
 A candidate must improve completion on 24 development trials without losing ground on 48 extended trials. **In a recorded comparison, completions rose from 21/24 to 22/24 but fell from 36/48 to 35/48 on the extended set.** The selection rule keeps the previous best model in this case.
 
-[![K1 HX4 · Training and selecting a water-pouring policy](docs/architecture/system.svg)](docs/architecture/system.svg)
+[![K1 HX4 · Training and selecting a water-pouring policy](docs/architecture/k1-hx4-training.svg)](docs/architecture/k1-hx4-training.svg)
 
 [Handoff guide](cyclo_brain/policy/k1_auto_onpolicy/README.md) · [Recorded comparison and rules](cyclo_brain/policy/k1_auto_onpolicy/BC_RULES.md) · [Selection code](cyclo_brain/policy/k1_auto_onpolicy/k1_auto/progression.py#L115-L175)
 
