@@ -10,9 +10,19 @@
 
 정책이 제안한 행동과 로봇이 실제로 실행한 행동이 다르면, 다음 관측을 만든 행동을 기준으로 학습해야 합니다. 이 브랜치는 실행 시각부터 학습 데이터까지 그 연결을 유지합니다.
 
+[![Cyclo · RL · 실제로 실행한 동작으로 정책 개선하기](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+
+<details>
+<summary>단계별 동작 설명</summary>
+
 1. **실행 시각 조정** · TT-RTC가 이미 확정된 동작은 남겨 두고 새 예측으로 이후 구간을 갱신합니다. 새 목표가 늦으면 마지막 목표를 유지했다가 같은 위치에서 보간을 재개합니다.
 2. **경험 기록** · 작업자가 제안 동작을 수정했다면 수정된 실행값을 기록합니다. 기록기는 이 값과 관측 변화, 결과를 함께 저장해 다음 학습에 사용합니다.
 3. **정책 갱신** · 먼저 행동 모델이 기록된 동작을 모방합니다. 이후 두 가치 모델이 행동의 결과를 평가하고 성공 시범을 따르는 학습 항을 함께 사용해 정책을 갱신합니다. 새 체크포인트는 다음 추론에 사용할 수 있습니다.
+
+</details>
+
+<details>
+<summary>세부 처리 흐름 보기 · Mermaid</summary>
 
 ```mermaid
 flowchart TD
@@ -23,6 +33,8 @@ flowchart TD
     E --> F["Critic and RL updates"]
     F --> G["Updated policy"]
 ```
+
+</details>
 
 <details>
 <summary>관련 소스와 인터페이스</summary>

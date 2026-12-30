@@ -24,9 +24,19 @@ Use this branch to train from robot sessions where a slow policy can miss a cont
 
 If the policy proposal and the executed motion differ, training must use the action that caused the next observation. This branch preserves that connection from scheduling to replay.
 
+[![Cyclo · RL · Learning from the actions actually executed](docs/architecture/system.svg)](docs/architecture/system.svg)
+
+<details>
+<summary>How each step works</summary>
+
 1. **Schedule the action** · TT-RTC preserves committed actions and updates the remaining horizon from a new prediction. During a gap, hold the last target and resume interpolation from that position.
 2. **Record the transition** · When an operator corrects a proposal, store the executed correction. The recorder pairs that action with the observation transition and outcome for replay.
 3. **Update the policy** · First train the actor to imitate recorded actions. Then use twin critics to evaluate actions and keep a demonstration objective on successful examples. The updated checkpoint can supply the next inference run.
+
+</details>
+
+<details>
+<summary>View detailed flow · Mermaid</summary>
 
 ```mermaid
 flowchart TD
@@ -37,6 +47,8 @@ flowchart TD
     E --> F["Critic and RL updates"]
     F --> G["Updated policy"]
 ```
+
+</details>
 
 <details>
 <summary>Source files</summary>
