@@ -10,9 +10,19 @@
 
 K1이 걸어서 선반에 접근하고 양손으로 물체를 옮기는 예제입니다. 두 정책이 같은 관절을 같은 자세로 해석하는 것이 전환의 핵심입니다.
 
+[![Cyclo · K1 · 보행과 파지 사이에 전달할 관절값](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+
+<details>
+<summary>단계별 동작 설명</summary>
+
 1. **이동 목표 생성** · FetchMan이 연속 영상 두 장과 28개 상태값을 읽어 몸체 기준 이동 목표를 예측합니다. SONIC이 목표를 따라 선반까지 걸어갑니다.
 2. **자세 전달** · 변환기가 각속도 3개와 발 접촉값 2개를 관절각과 구분합니다. 두 모델의 관절 이름이 정확히 일치하는지 검사하고 관절각 23개만 XR-1 순서로 저장합니다.
 3. **운반과 배치** · 전체 시뮬레이션에서는 XR-1이 팔을 제어해 물체를 들고, 보행 후 테이블에 내려놓습니다. 아래 단독 실행은 연결 지점인 관절 변환까지만 확인합니다.
+
+</details>
+
+<details>
+<summary>세부 처리 흐름 보기 · Mermaid</summary>
 
 ```mermaid
 flowchart TD
@@ -22,6 +32,8 @@ flowchart TD
     D --> E["XR-1 grasp"]
     E --> F["Carry and place"]
 ```
+
+</details>
 
 <details>
 <summary>관련 소스와 인터페이스</summary>

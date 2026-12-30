@@ -24,9 +24,19 @@ Use this example to test a K1 robot walking to a shelf, gripping a box with both
 
 K1 walks to a shelf and moves an object with both hands. The handoff depends on both policies interpreting the same physical joint pose.
 
+[![Cyclo · K1 · Passing joint angles from walking to grasping](docs/architecture/system.svg)](docs/architecture/system.svg)
+
+<details>
+<summary>How each step works</summary>
+
 1. **Generate waypoints** · FetchMan reads two successive images and 28 state values to predict body-relative targets. SONIC follows them to the shelf.
 2. **Transfer the pose** · The converter separates three angular rates and two contact flags from the joint angles. It checks that both models name the same joints and exports only the 23 angles in XR-1 order.
 3. **Carry and place** · In the full simulation XR-1 controls the arms for lifting and placement with a walking phase between them. The standalone command below checks the joint conversion at the handoff.
+
+</details>
+
+<details>
+<summary>View detailed flow · Mermaid</summary>
 
 ```mermaid
 flowchart TD
@@ -36,6 +46,8 @@ flowchart TD
     D --> E["XR-1 grasp"]
     E --> F["Carry and place"]
 ```
+
+</details>
 
 <details>
 <summary>Source files</summary>
