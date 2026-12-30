@@ -24,9 +24,19 @@ Use Cyclo Intelligence to record a robot demonstration or run a trained policy i
 
 Recording and inference sessions start at the same coordinator. A checkpoint trained from recorded demonstrations connects the two paths.
 
+[![Cyclo · From recorded demonstrations to policy execution](docs/architecture/system.svg)](docs/architecture/system.svg)
+
+<details>
+<summary>How each step works</summary>
+
 1. **Select a session** · The orchestrator handles user requests and session state. When a behavior tree drives the task, a separate process communicates with the coordinator through ROS 2 services.
 2. **Record demonstrations** · Cyclo Data captures observations and actions and converts the recording for training. A training run consumes those examples and saves a policy checkpoint.
 3. **Run inference** · Cyclo Brain loads the selected checkpoint and converts fresh observations into action targets. Execution produces the next observation, and the orchestrator coordinates session shutdown.
+
+</details>
+
+<details>
+<summary>View detailed flow · Mermaid</summary>
 
 ```mermaid
 flowchart TD
@@ -38,6 +48,8 @@ flowchart TD
     B -->|inference session| F
     F --> G["Action targets"]
 ```
+
+</details>
 
 <details>
 <summary>Source files</summary>

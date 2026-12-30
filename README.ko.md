@@ -10,9 +10,19 @@
 
 시연을 녹화하는 세션과 학습된 정책을 실행하는 세션은 같은 관리 노드에서 시작합니다. 녹화 데이터가 학습을 거쳐 체크포인트가 되면 두 경로가 연결됩니다.
 
+[![Cyclo · 시연 녹화에서 학습한 정책 실행까지](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+
+<details>
+<summary>단계별 동작 설명</summary>
+
 1. **세션 선택** · 오케스트레이터가 사용자 요청과 세션 상태를 관리합니다. 작업 순서를 행동 트리로 실행할 때는 별도 프로세스가 ROS 2 서비스로 관리 노드와 통신합니다.
 2. **시연 저장** · 녹화 세션에서 Cyclo Data가 관측과 행동을 기록하고 학습용 데이터로 변환합니다. 학습 단계에서 이 데이터로 모델을 갱신해 체크포인트를 저장합니다.
 3. **정책 실행** · 추론 세션에서는 Cyclo Brain이 선택한 체크포인트를 읽고 새 관측에서 행동 목표를 계산합니다. 실행 결과가 다음 관측이 되고 세션 종료는 관리 노드가 조율합니다.
+
+</details>
+
+<details>
+<summary>세부 처리 흐름 보기 · Mermaid</summary>
 
 ```mermaid
 flowchart TD
@@ -24,6 +34,8 @@ flowchart TD
     B -->|inference session| F
     F --> G["Action targets"]
 ```
+
+</details>
 
 <details>
 <summary>관련 소스와 인터페이스</summary>
