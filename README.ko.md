@@ -8,9 +8,9 @@
 
 **한국어** · [English](README.md#system-architecture)
 
-정책이 제안한 행동과 로봇이 실제로 실행한 행동이 다르면, 다음 관측을 만든 행동을 기준으로 학습해야 합니다. 이 브랜치는 실행 시각부터 학습 데이터까지 그 연결을 유지합니다.
+작업자가 예측을 수정했다면 다음 관측을 만든 것은 수정된 동작입니다. 기록기는 **실제로 실행한 값과 그 결과를 함께 저장**해, 정책이 제안했지만 실행되지 않은 동작에 보상이 연결되는 일을 피합니다.
 
-[![Cyclo · RL · 실제로 실행한 동작으로 정책 개선하기](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+[![Cyclo · RL · 실행된 동작과 다음 관측을 연결한 학습](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
 
 <details>
 <summary>단계별 동작 설명</summary>

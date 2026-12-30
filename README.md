@@ -22,9 +22,9 @@ Use this branch to train from robot sessions where a slow policy can miss a cont
 
 [한국어](README.ko.md#시스템-아키텍처) · **English**
 
-If the policy proposal and the executed motion differ, training must use the action that caused the next observation. This branch preserves that connection from scheduling to replay.
+When an operator intervenes, the corrected action produces the next observation. The recorder **pairs the executed action with its outcome** so training does not credit an unexecuted prediction.
 
-[![Cyclo · RL · Learning from the actions actually executed](docs/architecture/system.svg)](docs/architecture/system.svg)
+[![Cyclo · RL · Learning from executed actions and their outcomes](docs/architecture/system.svg)](docs/architecture/system.svg)
 
 <details>
 <summary>How each step works</summary>
