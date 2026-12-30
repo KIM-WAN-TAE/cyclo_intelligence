@@ -1,0 +1,54 @@
+# Cyclo Intelligence · 실시간 추론과 RL Token 학습
+
+`cyclo_intelligence` · `feature/rl_playground_simplify` · [영문 README](README.md) · [빠른 실행](#빠른-실행)
+
+<a name="system-architecture"></a>
+
+## 시스템 아키텍처
+
+**한국어** · [English](README.md#system-architecture)
+
+정책이 제안한 행동과 로봇이 실제로 실행한 행동이 다르면, 다음 관측을 만든 행동을 기준으로 학습해야 합니다. 이 브랜치는 실행 시각부터 학습 데이터까지 그 연결을 유지합니다.
+
+1. **실행 시각 조정** · TT-RTC가 이미 확정된 동작은 남겨 두고 새 예측으로 이후 구간을 갱신합니다. 새 목표가 늦으면 마지막 목표를 유지했다가 같은 위치에서 보간을 재개합니다.
+2. **경험 기록** · 작업자가 제안 동작을 수정했다면 수정된 실행값을 기록합니다. 기록기는 이 값과 관측 변화, 결과를 함께 저장해 다음 학습에 사용합니다.
+3. **정책 갱신** · 먼저 행동 모델이 기록된 동작을 모방합니다. 이후 두 가치 모델이 행동의 결과를 평가하고 성공 시범을 따르는 학습 항을 함께 사용해 정책을 갱신합니다. 새 체크포인트는 다음 추론에 사용할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["Policy prediction"] --> B["Action timeline"]
+    B --> C["Executed actions"]
+    C --> D["Replay with outcomes"]
+    D --> E["Actor warm-up"]
+    E --> F["Critic and RL updates"]
+    F --> G["Updated policy"]
+```
+
+<details>
+<summary>관련 소스와 인터페이스</summary>
+
+[`rlt_recorder.py`](cyclo_data/cyclo_data/recorder/rlt_recorder.py) · [`stage2.py`](cyclo_brain/algorithm/rl/rlt/stage2.py) · [`tt_rtc_timeline.py`](cyclo_brain/policy/common/runtime/main_runtime/tt_rtc_timeline.py)
+
+</details>
+
+## 빠른 실행
+
+<details>
+<summary>이 브랜치 내려받기</summary>
+
+```bash
+git clone --branch feature/rl_playground_simplify --single-branch https://github.com/KIM-WAN-TAE/cyclo_intelligence.git
+cd cyclo_intelligence
+```
+
+</details>
+
+저장소 루트에서 실행합니다.
+
+```bash
+python3 -m pytest -q cyclo_brain/policy/common/runtime/tests/test_tt_rtc_timeline.py
+```
+
+Python 3, NumPy, pytest로 동작 큐 테스트 11개를 실행합니다. 예측 지연과 확정된 구간의 보존을 확인하며 모델은 학습하지 않습니다.
+
+[전체 실행 환경과 기여 내역](README.md)
