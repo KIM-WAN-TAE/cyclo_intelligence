@@ -16,11 +16,17 @@ Use this example to test a K1 robot walking to a shelf, gripping a box with both
 
 **Fork and contribution** · I connected the walking and grasping interfaces, mapped joint order by name and recorded the Case 02 walkthrough. The sample below isolates the state conversion.
 
-[Architecture](#system-architecture) · [Quick start](#quick-start)
+[한국어 구조 설명](README.ko.md#시스템-아키텍처) · [Architecture](#system-architecture) · [Quick start](#quick-start)
 
 ## System architecture
 
-The exported joint dictionary preserves the same physical pose while changing the order expected by the arm policy. Conversion is independent of the simulation runtime.
+[한국어](README.ko.md#시스템-아키텍처) · **English**
+
+K1 walks to a shelf and moves an object with both hands. The handoff depends on both policies interpreting the same physical joint pose.
+
+1. **Generate waypoints** · FetchMan reads two successive images and 28 state values to predict body-relative targets. SONIC follows them to the shelf.
+2. **Transfer the pose** · The converter separates three angular rates and two contact flags from the joint angles. It checks that both models name the same joints and exports only the 23 angles in XR-1 order.
+3. **Carry and place** · In the full simulation XR-1 controls the arms for lifting and placement with a walking phase between them. The standalone command below checks the joint conversion at the handoff.
 
 ```mermaid
 flowchart TD
