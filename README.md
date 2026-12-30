@@ -16,11 +16,17 @@ Use Cyclo Intelligence to record a robot demonstration or run a trained policy i
 
 **Fork and contribution** · The default branch follows upstream. My contributions are on [TT-RTC and RL Token training](https://github.com/KIM-WAN-TAE/cyclo_intelligence/tree/feature/rl_playground_simplify) and [K1 walking and manipulation](https://github.com/KIM-WAN-TAE/cyclo_intelligence/tree/feature/k1-fetchman-xr1).
 
-[Architecture](#system-architecture) · [Quick start](#quick-start)
+[한국어 구조 설명](README.ko.md#시스템-아키텍처) · [Architecture](#system-architecture) · [Quick start](#quick-start)
 
 ## System architecture
 
-The orchestrator manages session state. Cyclo Data owns recording and conversion. Cyclo Brain loads the selected policy and handles inference. The checkpoint bridges offline training and runtime execution.
+[한국어](README.ko.md#시스템-아키텍처) · **English**
+
+Recording and inference sessions start at the same coordinator. A checkpoint trained from recorded demonstrations connects the two paths.
+
+1. **Select a session** · The orchestrator handles user requests and session state. When a behavior tree drives the task, a separate process communicates with the coordinator through ROS 2 services.
+2. **Record demonstrations** · Cyclo Data captures observations and actions and converts the recording for training. A training run consumes those examples and saves a policy checkpoint.
+3. **Run inference** · Cyclo Brain loads the selected checkpoint and converts fresh observations into action targets. Execution produces the next observation, and the orchestrator coordinates session shutdown.
 
 ```mermaid
 flowchart TD
