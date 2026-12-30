@@ -1,5 +1,13 @@
 # K1 물 따르기 On-policy 학습
 
+**[학습 코드](k1_auto/)** · [정책 갱신](k1_auto/learner.py) · [실행 환경](#인수인계와-실행-환경)
+
+[![K1이 양손으로 물병을 열고 컵에 물을 따른 뒤 뚜껑을 다시 닫는 MuJoCo 시연](../../../docs/media/water_pouring_demo.gif)](../../../docs/media/water_pouring_demo.mp4)
+
+**[MP4 영상 보기](../../../docs/media/water_pouring_demo.mp4)** · 27초 · 무음
+
+MuJoCo에서 [`left_0004` 시연 기록](https://github.com/KIM-WAN-TAE/k1-mujoco-water-pouring/blob/74657250d8c1a2a984805ef19368aa716b82ff7a/docs/media/provenance.json)을 재생한 영상입니다. 학습한 정책의 성능은 별도의 무보조 평가로 측정합니다.
+
 K1 시뮬레이터의 50,000스텝 BC와 검증된 원본 시연 48개에서 출발한다. 현재 정책으로 탐색 데이터를 새로 생성하고, 학습 후보를 별도의 물체 배치에서 무보조로 평가한다. [데이터 생성과 학습 판정 규칙](BC_RULES.md)
 
 ## 인수인계와 실행 환경

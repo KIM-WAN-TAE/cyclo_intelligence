@@ -4,6 +4,14 @@ This branch adds the training loop and model selection tests for a simulated K1 
 
 [Training architecture](#system-architecture) · [한국어](README.ko.md#시스템-아키텍처) · [Quick start](#quick-start)
 
+**[Training code](cyclo_brain/policy/k1_auto_onpolicy/k1_auto/)** · [Policy updates](cyclo_brain/policy/k1_auto_onpolicy/k1_auto/learner.py) · [Training rules](cyclo_brain/policy/k1_auto_onpolicy/BC_RULES.md)
+
+[![K1 opens a bottle, pours water into a cup and screws the cap back on in MuJoCo](docs/media/water_pouring_demo.gif)](docs/media/water_pouring_demo.mp4)
+
+**[Watch MP4](docs/media/water_pouring_demo.mp4)** · 27 seconds · Silent
+
+This MuJoCo replay shows the [`left_0004` teacher demonstration](https://github.com/KIM-WAN-TAE/k1-mujoco-water-pouring/blob/74657250d8c1a2a984805ef19368aa716b82ff7a/docs/media/provenance.json). The model selection results below come from separate, unassisted trials.
+
 ## System architecture
 
 [한국어](README.ko.md#시스템-아키텍처) · **English**

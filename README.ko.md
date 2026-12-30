@@ -2,6 +2,14 @@
 
 `cyclo_intelligence` · `feature/k1-hx4-water-pouring-handoff` · [영문 README](README.md) · [빠른 실행](#빠른-실행)
 
+**[학습 코드](cyclo_brain/policy/k1_auto_onpolicy/k1_auto/)** · [인수인계 및 실행 방법](cyclo_brain/policy/k1_auto_onpolicy/README.md) · [학습 규칙](cyclo_brain/policy/k1_auto_onpolicy/BC_RULES.md)
+
+[![K1이 양손으로 물병을 열고 컵에 물을 따른 뒤 뚜껑을 다시 닫는 MuJoCo 시연](docs/media/water_pouring_demo.gif)](docs/media/water_pouring_demo.mp4)
+
+**[MP4 영상 보기](docs/media/water_pouring_demo.mp4)** · 27초 · 무음
+
+MuJoCo에서 [`left_0004` 시연 기록](https://github.com/KIM-WAN-TAE/k1-mujoco-water-pouring/blob/74657250d8c1a2a984805ef19368aa716b82ff7a/docs/media/provenance.json)을 재생한 영상입니다. 학습한 정책의 성능은 별도의 무보조 평가로 측정합니다.
+
 <a name="system-architecture"></a>
 
 ## 시스템 아키텍처
