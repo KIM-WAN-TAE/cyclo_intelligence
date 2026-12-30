@@ -1,0 +1,26 @@
+# Local experiments and handoff files
+/runs/
+/outputs/
+/artifacts/
+/data/
+/environment/
+/K1_water_RL_handoff/
+/검증보고서.md
+
+# Model weights and rollout arrays
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.npy
+
+# Local runtime files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+.env
+.env.*
+*.log
+MUJOCO_LOG.TXT
