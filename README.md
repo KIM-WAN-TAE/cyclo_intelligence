@@ -1,4 +1,69 @@
-# Cyclo Intelligence
+# Cyclo Intelligence · K1 HX4 water pouring
+
+This branch adds the training loop and model selection tests for a simulated K1 HX4. The [handoff guide](cyclo_brain/policy/k1_auto_onpolicy/README.md) lists the separately supplied simulator, demonstrations and checkpoints.
+
+[Training architecture](#system-architecture) · [한국어](README.ko.md#시스템-아키텍처) · [Quick start](#quick-start)
+
+## System architecture
+
+[한국어](README.ko.md#시스템-아키텍처) · **English**
+
+A candidate must improve completion on 24 development trials without losing ground on 48 extended trials. **In a recorded comparison, completions rose from 21/24 to 22/24 but fell from 36/48 to 35/48 on the extended set.** The selection rule keeps the previous best model in this case.
+
+[![K1 HX4 · Training and selecting a water-pouring policy](docs/architecture/system.svg)](docs/architecture/system.svg)
+
+[Handoff guide](cyclo_brain/policy/k1_auto_onpolicy/README.md) · [Recorded comparison and rules](cyclo_brain/policy/k1_auto_onpolicy/BC_RULES.md) · [Selection code](cyclo_brain/policy/k1_auto_onpolicy/k1_auto/progression.py#L115-L175)
+
+<details>
+<summary>How each step works</summary>
+
+1. **Start from the same baseline.** Verify the 50,000-step behavior cloning checkpoint and 48 original demonstrations. Collect new trajectories with the current policy in MuJoCo.
+2. **Train a candidate.** Use paired exploration and demonstrations for DAPG. When a task stage repeatedly fails, target that stage and verify any recovery before adding it to training.
+3. **Check for regressions.** Run the parent and candidate without assistance from matched initial states. Check cap removal, the amount poured, cap seating, fastening and full completion separately under normal and disturbed conditions.
+4. **Select the best model.** Use layouts reserved for evaluation. Development completions must increase, and neither normal nor disturbed completions may decrease on either set. Both sets inform model selection.
+
+</details>
+
+<details>
+<summary>Training decisions · Mermaid</summary>
+
+```mermaid
+flowchart TD
+    A["BC checkpoint and 48 demonstrations"] --> B["Collect fresh MuJoCo trials"]
+    B --> C["Train a DAPG candidate"]
+    C --> D{"Matched check without assistance"}
+    D -->|Stage regression| R["Restore the last accepted training state"]
+    R --> B
+    D -->|Continue training| B
+    D -->|Evaluate| E["24 development trials"]
+    E -->|Eligible or first target reached| F["48 extended trials"]
+    E -->|Otherwise| G["Keep the best model"]
+    F --> H{"More development completions and no decline by condition on either set?"}
+    H -->|Yes| I["Replace the best model"]
+    H -->|No| G
+```
+
+</details>
+
+<details>
+<summary>Cyclo platform overview · recording and inference</summary>
+
+Recording and inference sessions start at the same coordinator. A checkpoint trained from recorded demonstrations connects the two paths.
+
+```mermaid
+flowchart TD
+    A["Session request"] --> B["Orchestrator"]
+    B -->|record| C["Cyclo Data"]
+    C --> D["Demonstrations"]
+    D -->|training| E["Policy checkpoint"]
+    E --> F["Cyclo Brain"]
+    B -->|inference session| F
+    F --> G["Action targets"]
+```
+
+[`orchestrator/README.md`](orchestrator/README.md) · [`cyclo_data/README.md`](cyclo_data/README.md) · [`cyclo_brain/README.md`](cyclo_brain/README.md) · [`interfaces/`](interfaces/)
+
+</details>
 
 ## Recording, policy inference and execution
 
@@ -16,55 +81,13 @@ Use Cyclo Intelligence to record a robot demonstration or run a trained policy i
 
 **Fork and contribution** · The default branch follows upstream. My contributions are on [TT-RTC and RL Token training](https://github.com/KIM-WAN-TAE/cyclo_intelligence/tree/feature/rl_playground_simplify) and [K1 walking and manipulation](https://github.com/KIM-WAN-TAE/cyclo_intelligence/tree/feature/k1-fetchman-xr1).
 
-[한국어 구조 설명](README.ko.md#시스템-아키텍처) · [Architecture](#system-architecture) · [Quick start](#quick-start)
-
-## System architecture
-
-[한국어](README.ko.md#시스템-아키텍처) · **English**
-
-Recording and inference sessions start at the same coordinator. A checkpoint trained from recorded demonstrations connects the two paths.
-
-[![Cyclo · From recorded demonstrations to policy execution](docs/architecture/system.svg)](docs/architecture/system.svg)
-
-<details>
-<summary>How each step works</summary>
-
-1. **Select a session** · The orchestrator handles user requests and session state. When a behavior tree drives the task, a separate process communicates with the coordinator through ROS 2 services.
-2. **Record demonstrations** · Cyclo Data captures observations and actions and converts the recording for training. A training run consumes those examples and saves a policy checkpoint.
-3. **Run inference** · Cyclo Brain loads the selected checkpoint and converts fresh observations into action targets. Execution produces the next observation, and the orchestrator coordinates session shutdown.
-
-</details>
-
-<details>
-<summary>View detailed flow · Mermaid</summary>
-
-```mermaid
-flowchart TD
-    A["Session request"] --> B["Orchestrator"]
-    B -->|record| C["Cyclo Data"]
-    C --> D["Demonstrations"]
-    D -->|training| E["Policy checkpoint"]
-    E --> F["Cyclo Brain"]
-    B -->|inference session| F
-    F --> G["Action targets"]
-```
-
-</details>
-
-<details>
-<summary>Source files</summary>
-
-[`orchestrator/README.md`](orchestrator/README.md) · [`cyclo_data/README.md`](cyclo_data/README.md) · [`cyclo_brain/README.md`](cyclo_brain/README.md) · [`interfaces/`](interfaces/)
-
-</details>
-
 ## Quick start
 
 <details>
 <summary>Get this branch</summary>
 
 ```bash
-git clone --branch main --single-branch https://github.com/KIM-WAN-TAE/cyclo_intelligence.git
+git clone --branch feature/k1-hx4-water-pouring-handoff --single-branch https://github.com/KIM-WAN-TAE/cyclo_intelligence.git
 cd cyclo_intelligence
 ```
 
