@@ -22,9 +22,9 @@ Use this example to test a K1 robot walking to a shelf, gripping a box with both
 
 [한국어](README.ko.md#시스템-아키텍처) · **English**
 
-K1 walks to a shelf and moves an object with both hands. The handoff depends on both policies interpreting the same physical joint pose.
+Of the 28 state values, three are angular rates and two are foot contacts. The adapter **reorders only the 23 joint angles by name**. The standalone check covers that conversion. The full simulation also runs the grasp and carry.
 
-[![Cyclo · K1 · Passing joint angles from walking to grasping](docs/architecture/system.svg)](docs/architecture/system.svg)
+[![Cyclo · K1 · Extracting grasp joint angles from walking state](docs/architecture/system.svg)](docs/architecture/system.svg)
 
 <details>
 <summary>How each step works</summary>

@@ -8,9 +8,9 @@
 
 **한국어** · [English](README.md#system-architecture)
 
-K1이 걸어서 선반에 접근하고 양손으로 물체를 옮기는 예제입니다. 두 정책이 같은 관절을 같은 자세로 해석하는 것이 전환의 핵심입니다.
+보행 상태 28개 중 각속도 3개와 발 접촉값 2개를 제외하고 **관절각 23개만 이름으로 재정렬**합니다. 단독 실행은 이 변환을 확인하며, 양팔로 상자를 옮기는 동작은 전체 시뮬레이션에서 실행합니다.
 
-[![Cyclo · K1 · 보행과 파지 사이에 전달할 관절값](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+[![Cyclo · K1 · 보행 상태에서 파지용 관절각 분리](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
 
 <details>
 <summary>단계별 동작 설명</summary>
