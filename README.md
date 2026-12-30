@@ -49,6 +49,14 @@ flowchart TD
     F --> H{"More development completions and no decline by condition on either set?"}
     H -->|Yes| I["Replace the best model"]
     H -->|No| G
+    classDef source fill:#f3f7fb,stroke:#96b9de,color:#18324e,stroke-width:2px
+    class A source
+    classDef operation fill:#e0eaf5,stroke:#709fd2,color:#18324e,stroke-width:2px
+    class B,C,R operation
+    classDef decision fill:#bdd3ea,stroke:#3c7bbe,color:#162d46,stroke-width:2px
+    class D,E,F,H decision
+    classDef result fill:#22466d,stroke:#22466d,color:#ffffff,stroke-width:2px
+    class G,I result
 ```
 
 </details>
@@ -67,6 +75,12 @@ flowchart TD
     E --> F["Cyclo Brain"]
     B -->|inference session| F
     F --> G["Action targets"]
+    classDef source fill:#f3f7fb,stroke:#96b9de,color:#18324e,stroke-width:2px
+    class A source
+    classDef operation fill:#e0eaf5,stroke:#709fd2,color:#18324e,stroke-width:2px
+    class B,C,D,E,F operation
+    classDef result fill:#22466d,stroke:#22466d,color:#ffffff,stroke-width:2px
+    class G result
 ```
 
 [`orchestrator/README.md`](orchestrator/README.md) · [`cyclo_data/README.md`](cyclo_data/README.md) · [`cyclo_brain/README.md`](cyclo_brain/README.md) · [`interfaces/`](interfaces/)
