@@ -8,9 +8,9 @@
 
 **한국어** · [English](README.md#system-architecture)
 
-시연을 녹화하는 세션과 학습된 정책을 실행하는 세션은 같은 관리 노드에서 시작합니다. 녹화 데이터가 학습을 거쳐 체크포인트가 되면 두 경로가 연결됩니다.
+시연 녹화와 추론은 별도 세션입니다. Cyclo Data가 관측과 행동을 짝지어 기록하고, 학습이 만든 **체크포인트**를 Cyclo Brain이 읽어 새 관측에 맞는 행동을 예측합니다.
 
-[![Cyclo · 시연 녹화에서 학습한 정책 실행까지](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
+[![Cyclo · 시연 데이터에서 정책 실행까지](docs/architecture/system.ko.svg)](docs/architecture/system.ko.svg)
 
 <details>
 <summary>단계별 동작 설명</summary>

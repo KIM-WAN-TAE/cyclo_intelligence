@@ -22,7 +22,7 @@ Use Cyclo Intelligence to record a robot demonstration or run a trained policy i
 
 [한국어](README.ko.md#시스템-아키텍처) · **English**
 
-Recording and inference sessions start at the same coordinator. A checkpoint trained from recorded demonstrations connects the two paths.
+Recording and inference run in separate sessions. Cyclo Data pairs observations with actions for training. Cyclo Brain loads the resulting **checkpoint** and predicts actions from fresh observations.
 
 [![Cyclo · From recorded demonstrations to policy execution](docs/architecture/system.svg)](docs/architecture/system.svg)
 
